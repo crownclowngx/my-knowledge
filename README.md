@@ -12,7 +12,8 @@
 ├─ assets/                        总站与分类页共用的 portal.css / portal.js
 ├─ java-gc/                       分类：Java 垃圾回收
 │  ├─ index.html                  分类页（该分类下的小册列表）
-│  └─ zgc/                        小册：ZGC 知识梳理（自包含，自带 assets/）
+│  ├─ zgc/                        小册：ZGC 知识梳理（自包含，自带 assets/）
+│  └─ g1/                         小册：G1 知识梳理（自包含，自带 assets/）
 ├─ .github/workflows/pages.yml    推送 main 自动部署 GitHub Pages
 └─ .nojekyll
 ```

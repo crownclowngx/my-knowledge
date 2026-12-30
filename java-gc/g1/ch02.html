@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 G1 全景图：Region 堆与回收周期鸟瞰 · G1 知识梳理</title>
+<meta name="description" content="第 2 章：G1 全景图——Region 五种角色与逻辑分代，Young / Mixed / Full 三种回收与并发标记周期鸟瞰，JDK 7 到 27 演进年表，六个核心名词与六个常见误解。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="G1 知识梳理 · 导读">
+      <span class="brand-mark">G1</span>
+      <span class="brand-text">
+        <span class="brand-name">G1 知识梳理</span>
+        <span class="brand-sub">图解版 · 把停顿装进预算里</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html" class="active" aria-current="page">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html">第 9 章</a>
+      <a href="ch10.html">第 10 章</a>
+      <a href="ch11.html">第 11 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 G1</span></a></li>
+        <li><a href="ch02.html" class="active" aria-current="page"><span class="num">02</span><span>G1 全景：Region 与周期</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：Region 与 Humongous</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>记忆集与写屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发标记与 SATB</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>停顿预测与收集集</span></a></li>
+        <li><a href="ch07.html"><span class="num">07</span><span>疏散与失败处理</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>完整周期与日志解读</span></a></li>
+        <li><a href="ch09.html"><span class="num">09</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch10.html"><span class="num">10</span><span>参数、调优与排障</span></a></li>
+        <li><a href="ch11.html"><span class="num">11</span><span>实验、前沿与附录</span></a></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 1 篇 · 为什么</div>
+      <h1>第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</h1>
+      <p class="lead">
+        上一章说了 G1 要解决什么问题；这一章先不钻细节，鸟瞰整台机器长什么样：堆怎么分、Region 有几种角色、一次回收从哪开始到哪结束、名词们怎么串成一条线。
+        先把地图装进脑子，第 3–7 章再逐个拆零件。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：入门</span>
+        <span class="chip">约 15 分钟</span>
+        <span class="chip">前置：第 1 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 2.1 ============ -->
+      <h2 id="s2-1"><span class="h-num">2.1</span><span class="h-text">一句话、三根支柱</span></h2>
+
+      <div class="thesis">
+        <span class="thesis-tag">先用一句话记住</span>
+        <p>G1 把堆切成许多 <strong>Region</strong>，用<strong>并发标记</strong>找出「最值得收」的 Region，再在<strong>停顿预算</strong>内分批把存活对象复制到新的 Region——用局部压缩代替整堆压缩，用可调预算代替不可控停顿。</p>
+      </div>
+
+      <p>这句话里的每个词后面都有机关。拆开看，是支撑 G1 的三根支柱：</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">支柱一</span>
+          <h4>化整为零：Region 化堆</h4>
+          <p>堆是约 2048 个等大 Region 的网格；每个 Region 可以扮演 Eden、Survivor、Old、Humongous 或 Free 角色，随回收动态流转。年轻代与老年代只是对当前角色集合的<strong>逻辑称呼</strong>，不要求地址连续。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">支柱二</span>
+          <h4>先算账再挑活：并发标记 + 记忆集</h4>
+          <p>与应用并发的 SATB 标记算出每个 Region 的存活率；写屏障与 RSet 记住跨 Region 引用，让「收一个 Region」只需要看「谁引用了我」，而不必扫描整个堆。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">支柱三</span>
+          <h4>按预算动手：停顿预测 + 复制式疏散</h4>
+          <p>每次 STW 只疏散 Collection Set 里的少数 Region；挑哪些、挑多少由停顿预测模型在 <code>MaxGCPauseMillis</code>（默认 200ms 软目标）内决定。万一疏散失败或回收赶不上，则退化为 Full GC 兜底。</p>
+        </div>
+      </div>
+
+      <p>三根支柱合起来，就是 G1 的完整工作流：<strong>并发标记先给每个 Region「打分」→ 停顿预测模型在预算内挑出最划算的一批 → STW 疏散复制 → 原 Region 变成空闲，回到池子里等下一轮。</strong>后面每一章只是在放大其中一段。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 270" role="img" aria-label="G1 机制链条四步：Region 化堆，并发标记与记忆集，停顿预测模型挑选 Collection Set，复制式疏散把存活对象搬到空闲 Region；预算 MaxGCPauseMillis 贯穿全程">
+            <text x="22" y="28" font-size="12.5" font-weight="800" class="svg-ink">G1 的机制链条：四步走完一次「收哪些、搬多少」</text>
+
+            <!-- card 1 -->
+            <rect x="22" y="52" width="196" height="150" rx="12" class="svg-panel"/>
+            <circle cx="48" cy="78" r="12" fill="#2563eb" fill-opacity=".13"/>
+            <text x="48" y="82" text-anchor="middle" font-size="12" font-weight="800" class="svg-blue">1</text>
+            <text x="68" y="82" font-size="12" font-weight="800" class="svg-ink">Region 化堆</text>
+            <text x="38" y="102" font-size="10.5" class="svg-muted">化整为零</text>
+            <text x="38" y="126" font-size="11" class="svg-ink2">约 2048 个 Region</text>
+            <text x="38" y="146" font-size="11" class="svg-ink2">Eden / Survivor / Old</text>
+            <text x="38" y="166" font-size="11" class="svg-ink2">Humongous / Free</text>
+            <text x="38" y="188" font-size="9.5" font-weight="700" class="svg-violet">→ 第 3 章</text>
+
+            <!-- card 2 -->
+            <rect x="232" y="52" width="196" height="150" rx="12" class="svg-panel"/>
+            <circle cx="258" cy="78" r="12" fill="#2563eb" fill-opacity=".13"/>
+            <text x="258" y="82" text-anchor="middle" font-size="12" font-weight="800" class="svg-blue">2</text>
+            <text x="278" y="82" font-size="12" font-weight="800" class="svg-ink">并发标记 + 记忆集</text>
+            <text x="248" y="102" font-size="10.5" class="svg-muted">边跑边找</text>
+            <text x="248" y="126" font-size="11" class="svg-ink2">SATB 并发标记</text>
+            <text x="248" y="146" font-size="11" class="svg-ink2">写屏障记脏卡</text>
+            <text x="248" y="166" font-size="11" class="svg-ink2">RSet：谁引用我</text>
+            <text x="248" y="188" font-size="9.5" font-weight="700" class="svg-violet">→ 第 4、5 章</text>
+
+            <!-- card 3 -->
+            <rect x="442" y="52" width="196" height="150" rx="12" class="svg-panel"/>
+            <circle cx="468" cy="78" r="12" fill="#2563eb" fill-opacity=".13"/>
+            <text x="468" y="82" text-anchor="middle" font-size="12" font-weight="800" class="svg-blue">3</text>
+            <text x="488" y="82" font-size="12" font-weight="800" class="svg-ink">停顿预测模型</text>
+            <text x="458" y="102" font-size="10.5" class="svg-muted">先算账再动手</text>
+            <text x="458" y="126" font-size="11" class="svg-ink2">估算 Region 疏散成本</text>
+            <text x="458" y="146" font-size="11" class="svg-ink2">按垃圾率挑 CSet</text>
+            <text x="458" y="166" font-size="11" class="svg-ink2">IHOP 决定何时标记</text>
+            <text x="458" y="188" font-size="9.5" font-weight="700" class="svg-violet">→ 第 6 章</text>
+
+            <!-- card 4 -->
+            <rect x="652" y="52" width="196" height="150" rx="12" class="svg-panel"/>
+            <circle cx="678" cy="78" r="12" fill="#2563eb" fill-opacity=".13"/>
+            <text x="678" y="82" text-anchor="middle" font-size="12" font-weight="800" class="svg-blue">4</text>
+            <text x="698" y="82" font-size="12" font-weight="800" class="svg-ink">复制式疏散</text>
+            <text x="668" y="102" font-size="10.5" class="svg-muted">局部压缩</text>
+            <text x="668" y="126" font-size="11" class="svg-ink2">STW 复制存活对象</text>
+            <text x="668" y="146" font-size="11" class="svg-ink2">Young GC / Mixed GC</text>
+            <text x="668" y="166" font-size="11" class="svg-ink2">失败回退 Full GC</text>
+            <text x="668" y="188" font-size="9.5" font-weight="700" class="svg-violet">→ 第 7 章</text>
+
+            <!-- arrows -->
+            <line x1="220" y1="127" x2="226" y2="127" class="svg-line" stroke-width="2"/>
+            <polygon points="231,127 225,123.5 225,130.5" class="svg-muted"/>
+            <line x1="430" y1="127" x2="436" y2="127" class="svg-line" stroke-width="2"/>
+            <polygon points="441,127 435,123.5 435,130.5" class="svg-muted"/>
+            <line x1="640" y1="127" x2="646" y2="127" class="svg-line" stroke-width="2"/>
+            <polygon points="651,127 645,123.5 645,130.5" class="svg-muted"/>
+
+            <text x="22" y="232" font-size="11.5" class="svg-ink2">预算约束贯穿全程：-XX:MaxGCPauseMillis（默认 200ms，软目标）决定每轮最多搬多少。</text>
+            <text x="22" y="254" font-size="10.5" class="svg-muted">并发标记只算账不搬对象；搬对象的疏散始终 STW。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-1</span>
+          <span>G1 的四步机制链条：Region 化堆提供「可挑选的粒度」，并发标记与记忆集算出「该挑谁」，停顿预测决定「挑多少」，复制式疏散完成「搬走」，预算贯穿始终。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout note">
+        <span class="c-label">两个容易忽略的细节</span>
+        <p>① G1 仍然是<strong>分代收集器</strong>——只是分代是逻辑概念，Region 的角色随回收动态变化；② G1 的「并发」主要覆盖老年代标记，真正搬对象的 Young GC 与 Mixed GC 始终是 <strong>STW</strong>。</p>
+      </div>
+
+      <!-- ============ 2.2 ============ -->
+      <h2 id="s2-2"><span class="h-num">2.2</span><span class="h-text">堆的全景：Region 与五种角色</span></h2>
+      <p>先看堆长什么样。G1 把连续的堆地址空间切成大小相等的 <strong>Region</strong>。Region 大小默认由堆大小推导：目标是让整个堆大约有 2048 个 Region，取 2 的幂，范围限制在 <strong>1MB–32MB</strong>；也可以用 <code>-XX:G1HeapRegionSize</code> 手动指定。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>堆大小（约）</th><th>默认 Region 大小</th><th>Region 个数（约）</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>1GB</td><td>1MB</td><td>1024</td><td>触到下限 1MB，Region 数少于 2048</td></tr>
+            <tr><td>2GB</td><td>1MB</td><td>2048</td><td>刚好命中目标</td></tr>
+            <tr><td>8GB</td><td>4MB</td><td>2048</td><td>按 2048 个均分</td></tr>
+            <tr><td>32GB</td><td>16MB</td><td>2048</td><td>按 2048 个均分</td></tr>
+            <tr><td>64GB</td><td>32MB</td><td>2048</td><td>触到上限 32MB</td></tr>
+            <tr><td>128GB</td><td>32MB</td><td>4096</td><td>超过上限后 Region 数随堆变大</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>每个 Region 在同一时刻扮演一种角色，一共五种：</p>
+      <ul>
+        <li><strong>Eden</strong>：新对象分配在这里（对象先落在 Region 内部的 TLAB）；Young GC 后存活的被复制走，整个 Region 被清空。</li>
+        <li><strong>Survivor</strong>：Young GC 存活者的暂存区；每轮回收时，存活对象在 Survivor 之间复制、年龄加 1，放不下或年龄达标就晋升。</li>
+        <li><strong>Old</strong>：老年代 Region，存放晋升对象与长期存活对象；Mixed GC 会从 Old Region 里挑出垃圾率高的加入收集集。</li>
+        <li><strong>Humongous</strong>：当对象大小达到或超过 <strong>半个 Region</strong>（Region 大小 ÷ 2）时判为 Humongous 大对象，直接分配在一个或连续多个 Region 上，整体算作老年代；释放时整块归还，通常不参与疏散复制。</li>
+        <li><strong>Free</strong>：空闲 Region 池，既用来分配给新的 Eden / Survivor / Old，也作为疏散时的目标空间（to-space）。</li>
+      </ul>
+      <p>关键点是<strong>角色动态</strong>：一次 Young GC 之后，原来装 Eden 对象的 Region 可能变成 Free，下一次回收它又可能被划成 Old 或 Survivor。年轻代（Eden + Survivor）与老年代（Old + Humongous）只是对当前 Region 角色集合的<strong>逻辑称呼</strong>，G1 不需要为年轻代预留一整块连续内存。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 365" role="img" aria-label="G1 堆全景示意：32 个 Region 组成网格，分别扮演 Eden、Survivor、Old、Humongous 和 Free 角色；其中 H1 与 H2 是同一个 Humongous 对象占用的连续两块 Region；年轻代与老年代只是逻辑集合，不要求地址连续">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">G1 堆的全景：约 2048 个 Region，角色动态变化（32 个 Region 示意）</text>
+
+            <!-- row 0 -->
+            <rect x="54" y="72" width="92" height="44" rx="8" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="100" y="99" text-anchor="middle" font-size="10.5" class="svg-ink">Eden</text>
+            <rect x="154" y="72" width="92" height="44" rx="8" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="200" y="99" text-anchor="middle" font-size="10.5" class="svg-ink">Eden</text>
+            <rect x="254" y="72" width="92" height="44" rx="8" fill="#d97706" fill-opacity=".16" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="300" y="99" text-anchor="middle" font-size="10.5" class="svg-ink">S0</text>
+            <rect x="354" y="72" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="400" y="99" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="454" y="72" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="500" y="99" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="554" y="72" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="600" y="99" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="654" y="72" width="92" height="44" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-dasharray="4 4"/>
+            <text x="700" y="99" text-anchor="middle" font-size="10.5" class="svg-muted">Free</text>
+            <rect x="754" y="72" width="92" height="44" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-dasharray="4 4"/>
+            <text x="800" y="99" text-anchor="middle" font-size="10.5" class="svg-muted">Free</text>
+
+            <!-- row 1 -->
+            <rect x="54" y="124" width="92" height="44" rx="8" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="100" y="151" text-anchor="middle" font-size="10.5" class="svg-ink">Eden</text>
+            <rect x="154" y="124" width="92" height="44" rx="8" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="200" y="151" text-anchor="middle" font-size="10.5" class="svg-ink">Eden</text>
+            <rect x="254" y="124" width="92" height="44" rx="8" fill="#d97706" fill-opacity=".16" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="300" y="151" text-anchor="middle" font-size="10.5" class="svg-ink">S1</text>
+            <rect x="354" y="124" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="400" y="151" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="454" y="124" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="500" y="151" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="554" y="124" width="92" height="44" rx="8" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="600" y="151" text-anchor="middle" font-size="10.5" class="svg-ink">H1</text>
+            <rect x="654" y="124" width="92" height="44" rx="8" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="700" y="151" text-anchor="middle" font-size="10.5" class="svg-ink">H2</text>
+            <rect x="754" y="124" width="92" height="44" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-dasharray="4 4"/>
+            <text x="800" y="151" text-anchor="middle" font-size="10.5" class="svg-muted">Free</text>
+
+            <!-- row 2 -->
+            <rect x="54" y="176" width="92" height="44" rx="8" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="100" y="203" text-anchor="middle" font-size="10.5" class="svg-ink">Eden</text>
+            <rect x="154" y="176" width="92" height="44" rx="8" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="200" y="203" text-anchor="middle" font-size="10.5" class="svg-ink">Eden</text>
+            <rect x="254" y="176" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="300" y="203" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="354" y="176" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="400" y="203" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="454" y="176" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="500" y="203" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="554" y="176" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="600" y="203" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="654" y="176" width="92" height="44" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-dasharray="4 4"/>
+            <text x="700" y="203" text-anchor="middle" font-size="10.5" class="svg-muted">Free</text>
+            <rect x="754" y="176" width="92" height="44" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-dasharray="4 4"/>
+            <text x="800" y="203" text-anchor="middle" font-size="10.5" class="svg-muted">Free</text>
+
+            <!-- row 3 -->
+            <rect x="54" y="228" width="92" height="44" rx="8" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="100" y="255" text-anchor="middle" font-size="10.5" class="svg-ink">Eden</text>
+            <rect x="154" y="228" width="92" height="44" rx="8" fill="#d97706" fill-opacity=".16" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="200" y="255" text-anchor="middle" font-size="10.5" class="svg-ink">S0</text>
+            <rect x="254" y="228" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="300" y="255" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="354" y="228" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="400" y="255" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="454" y="228" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="500" y="255" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="554" y="228" width="92" height="44" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="600" y="255" text-anchor="middle" font-size="10.5" class="svg-ink">Old</text>
+            <rect x="654" y="228" width="92" height="44" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-dasharray="4 4"/>
+            <text x="700" y="255" text-anchor="middle" font-size="10.5" class="svg-muted">Free</text>
+            <rect x="754" y="228" width="92" height="44" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-dasharray="4 4"/>
+            <text x="800" y="255" text-anchor="middle" font-size="10.5" class="svg-muted">Free</text>
+
+            <!-- legend -->
+            <rect x="40" y="288" width="14" height="14" rx="3" fill="#2563eb" fill-opacity=".55"/>
+            <text x="60" y="300" font-size="11" class="svg-ink2">Eden</text>
+            <rect x="124" y="288" width="14" height="14" rx="3" fill="#d97706" fill-opacity=".6"/>
+            <text x="144" y="300" font-size="11" class="svg-ink2">Survivor</text>
+            <rect x="228" y="288" width="14" height="14" rx="3" fill="#7c3aed" fill-opacity=".6"/>
+            <text x="248" y="300" font-size="11" class="svg-ink2">Old</text>
+            <rect x="296" y="288" width="14" height="14" rx="3" fill="#0d9488" fill-opacity=".65"/>
+            <text x="316" y="300" font-size="11" class="svg-ink2">Humongous（连续 Region）</text>
+            <rect x="516" y="288" width="14" height="14" rx="3" fill="none" stroke="#94a3b8" stroke-dasharray="3 3"/>
+            <text x="536" y="300" font-size="11" class="svg-ink2">Free（空闲）</text>
+
+            <text x="40" y="328" font-size="11" class="svg-ink2">H1、H2 是同一个 Humongous 对象（≥ Region/2）占用的连续两块；Region 角色随回收动态变化，</text>
+            <text x="40" y="348" font-size="11" class="svg-ink2">年轻代（Eden + Survivor）与老年代（Old + Humongous）只是逻辑集合，不要求地址连续。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-2</span>
+          <span>G1 的堆：32 个 Region 的示意布局。五种角色混在一起，Eden 可以分散在多处；大对象独占连续 Region；Free 是分配与疏散的目标池。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Region 角色</th><th>装什么</th><th>什么时候变</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Eden</td><td>新对象（经 TLAB 分配）</td><td>Young GC 后存活对象被复制走，整块 Region 变 Free</td></tr>
+            <tr><td>Survivor</td><td>Young GC 存活者</td><td>下一次 Young GC 再复制或晋升；空出的 Region 回收为 Free</td></tr>
+            <tr><td>Old</td><td>晋升对象、长期存活对象</td><td>Mixed GC 中被选入收集集并疏散后，变 Free</td></tr>
+            <tr><td>Humongous</td><td>≥ Region 一半的大对象</td><td>直接按连续 Region 分配进老年代，释放时整块归还；通常不参与疏散</td></tr>
+            <tr><td>Free</td><td>空闲 Region</td><td>被分配为新 Region，或作为疏散的 to-space</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">为什么这样设计</span>
+        <p>不要求年轻代连续 → 不必提前为年轻代划固定大小，Region 可以随负载在角色间流动；Region 越小，挑选粒度越细、停顿越可控；但 Region 越小，对象跨 Region 引用越多，记忆集与卡表的开销就越大——这个矛盾会在第 4、10 章展开。</p>
+      </div>
+
+      <!-- ============ 2.3 ============ -->
+      <h2 id="s2-3"><span class="h-num">2.3</span><span class="h-text">三种回收与一次完整的周期</span></h2>
+      <p>G1 的回收动作看起来多，其实只要分清三个名词，再加一个兜底：</p>
+
+      <h3>Young GC：只收年轻代</h3>
+      <p>Eden 空间耗尽、装不下新对象时触发，只回收年轻代 Region。STW，把 Eden 与 Survivor 中的存活对象复制到新的 Survivor，年龄达标或放不下的晋升为 Old。日志里通常写作 <code>Pause Young (Normal)</code>。</p>
+
+      <h3>并发标记周期：给老年代「算账」</h3>
+      <p>它不是一次回收，而是为后面的老年代回收做准备——算出每个 Region 的存活率。分五步：<strong>初始标记</strong>（借道一次 Young GC 的暂停完成，日志 <code>Pause Young (Concurrent Start)</code>）→ <strong>并发根区间扫描</strong>（Concurrent Root Region Scanning，扫描存活的 Survivor 区，找出指向老年代的引用）→ <strong>并发标记</strong>（与应用线程并发，通常耗时最长；日志中整个并发周期记为 <code>Concurrent Mark Cycle</code>）→ <strong>重新标记 Remark</strong>（STW，<code>Pause Remark</code>，处理 SATB 缓冲里剩余的引用）→ <strong>清理 Cleanup</strong>（STW，<code>Pause Cleanup</code>，回收完全空的 Region、清理记忆集、统计各 Region 的存活率，并决定后续是否进入 Mixed 阶段）。</p>
+
+      <h3>Mixed GC：混合回收</h3>
+      <p>并发标记完成后的若干次疏散回收里，除了年轻代，还会把一部分<strong>高垃圾率的老年代 Region</strong> 加入收集集。一次只收一部分：候选老年代 Region 的目标是在有限轮次内收完（由 <code>-XX:G1MixedGCCountTarget</code> 等参数约束，默认 8 轮左右），每轮挑多少仍由停顿预算决定。日志里写作 <code>Pause Young (Mixed)</code>。</p>
+
+      <h3>Full GC：兜底回收</h3>
+      <p>当疏散失败、并发标记赶不上分配、或 Humongous 对象找不到连续空间时，G1 会退化为整堆 STW 的标记-压缩；JDK 10 起并行执行（JEP 307）。日志里写作 <code>Pause Full</code>。这是最不希望出现的慢路径，正常回收不应该走到这里。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 285" role="img" aria-label="G1 回收周期时间线：先若干次 Young GC，然后初始标记借道 Young GC、并发标记、Remark、Cleanup，接着 1 到 8 次 Mixed GC（每次收年轻代加一部分老年代），再回到 Young GC；Full GC 是异常兜底">
+            <rect x="30" y="72" width="840" height="40" rx="10" class="svg-panel"/>
+
+            <!-- STW blocks -->
+            <rect x="80" y="64" width="12" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="140" y="64" width="12" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="220" y="64" width="18" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="476" y="64" width="18" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="530" y="64" width="18" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="590" y="64" width="22" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="670" y="64" width="22" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="750" y="64" width="22" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="832" y="64" width="12" height="56" rx="4" fill="#ef4444" opacity=".92"/>
+
+            <!-- concurrent mark -->
+            <rect x="238" y="72" width="230" height="40" rx="6" fill="#0d9488" fill-opacity=".18" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="353" y="97" text-anchor="middle" font-size="11.5" class="svg-ink">根区间扫描 · 并发标记（与业务并发）</text>
+
+            <!-- labels -->
+            <text x="86" y="42" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-red">Young GC</text>
+            <text x="86" y="56" text-anchor="middle" font-size="9.5" class="svg-muted">STW</text>
+            <text x="229" y="42" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-red">初始标记</text>
+            <text x="229" y="56" text-anchor="middle" font-size="9.5" class="svg-muted">借道 Young GC</text>
+            <text x="485" y="42" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-red">Remark</text>
+            <text x="539" y="42" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-red">Cleanup</text>
+            <text x="601" y="42" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-red">Mixed GC</text>
+            <text x="601" y="56" text-anchor="middle" font-size="9.5" class="svg-muted">STW</text>
+            <text x="838" y="42" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-red">Young GC</text>
+
+            <text x="30" y="132" font-size="10.5" class="svg-muted">长条表示应用线程运行时间；红色块是 STW 暂停点，青色块是并发阶段（不暂停应用线程）。</text>
+
+            <text x="30" y="158" font-size="11.5" class="svg-ink2">节奏：Young GC ×N → 初始标记 → 根区间扫描 → 并发标记 → Remark → Cleanup → Mixed GC ×1~8 → 回到 Young GC</text>
+            <text x="30" y="180" font-size="11" class="svg-muted">并发标记只算账（存活率、全空 Region）；真正腾出老年代空间靠后面的 Mixed GC；Full GC 是失败兜底，不在正常节奏里。</text>
+
+            <rect x="30" y="194" width="840" height="42" rx="10" fill="#ef4444" fill-opacity=".07" stroke="#dc2626" stroke-opacity=".35"/>
+            <text x="450" y="220" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-red">异常兜底：Full GC（整堆 STW 压缩；JDK 10+ 并行）——疏散失败 / 并发标记跟不上 / Humongous 分配失败时触发</text>
+
+            <rect x="30" y="256" width="14" height="14" rx="3" fill="#ef4444" opacity=".92"/>
+            <text x="50" y="268" font-size="11" class="svg-ink2">STW 暂停</text>
+            <rect x="160" y="256" width="14" height="14" rx="3" fill="#0d9488" fill-opacity=".5"/>
+            <text x="180" y="268" font-size="11" class="svg-ink2">并发工作（GC 线程与业务线程一起跑）</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-3</span>
+          <span>G1 一次完整周期的鸟瞰：平时是 Young GC；老年代占用升高后插入一轮并发标记（初始标记借道 Young GC），随后做 1~8 次 Mixed GC；Full GC 只是异常兜底。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>阶段</th><th>是否 STW</th><th>主要工作</th><th>日志关键词（第 8 章详解）</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Young GC</td><td>是</td><td>疏散 Eden / Survivor 里的存活对象</td><td><code>Pause Young (Normal)</code></td></tr>
+            <tr><td>初始标记</td><td>是（借道 Young GC）</td><td>标记 GC Roots 直接引用，开启 SATB 快照</td><td><code>Pause Young (Concurrent Start)</code></td></tr>
+            <tr><td>并发根区间扫描</td><td>否</td><td>扫描存活的 Survivor 区，找出指向老年代的引用</td><td>—（并发阶段，第 8 章详解）</td></tr>
+            <tr><td>并发标记</td><td>否</td><td>遍历对象图标记存活、跟踪引用变化</td><td><code>Concurrent Mark Cycle</code></td></tr>
+            <tr><td>Remark</td><td>是</td><td>处理剩余 SATB 引用、弱引用等</td><td><code>Pause Remark</code></td></tr>
+            <tr><td>Cleanup</td><td>是</td><td>回收全空 Region、清理记忆集、统计存活率</td><td><code>Pause Cleanup</code></td></tr>
+            <tr><td>Mixed GC</td><td>是</td><td>年轻代 + 一部分高垃圾率老年代 Region 疏散</td><td><code>Pause Young (Mixed)</code></td></tr>
+            <tr><td>Full GC</td><td>是</td><td>整堆标记-压缩（失败兜底）</td><td><code>Pause Full</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">最容易混的三句话</span>
+        <p>① 并发标记只管「算账」（算存活率、回收全空 Region），不搬老年代对象；② 腾出老年代空间靠后面的 Mixed GC 疏散；③ Mixed GC 不是一次收完老年代，而是分多次、每次在预算内挑一部分。</p>
+      </div>
+
+      <!-- ============ 2.4 ============ -->
+      <h2 id="s2-4"><span class="h-num">2.4</span><span class="h-text">版本演进年表：从实验特性到全环境默认</span></h2>
+      <p>G1 不是一款「新」收集器：它从 JDK 7 一路走到 JDK 27 成为所有环境的默认收集器，用了十几年，大致经历「证明自己 → 补齐短板 → 减开销铺默认」三个阶段。下表列出与 G1 直接相关的关键节点（其中 JDK 24–27 的条目与《ZGC 知识梳理》时间线一致）：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 355" role="img" aria-label="G1 版本演进时间线：JDK 7 引入 G1 可选开启；JDK 9 JEP 248 成为服务端默认、JEP 291 弃用 CMS；JDK 10 JEP 307 并行 Full GC；JDK 12 JEP 344 可中止 Mixed Collections、JEP 346 归还已提交内存；JDK 14 JEP 345 NUMA 感知、JEP 363 移除 CMS；JDK 22 JEP 423 Region Pinning；JDK 24 JEP 475 晚屏障扩展；JDK 26 JEP 522 减同步；JDK 27 JEP 523 全环境默认与 JEP 534 紧凑对象头默认">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">G1 版本演进：从 JDK 7 可选到 JDK 27 全环境默认</text>
+            <text x="30" y="46" font-size="10.5" class="svg-muted">基准 JDK 25 LTS / JDK 27；JDK 28 截至 2026-12-30 仍为早期访问（EA），尚未 GA</text>
+
+            <line x1="36" y1="158" x2="862" y2="158" class="svg-line" stroke-width="2.2"/>
+            <polygon points="870,158 860,154 860,162" class="svg-muted"/>
+
+            <!-- node 1 -->
+            <text x="70" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2011</text>
+            <text x="70" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 7</text>
+            <circle cx="70" cy="158" r="6" fill="#2563eb"/>
+            <text x="70" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">G1 正式提供</text>
+            <text x="70" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">可选开启</text>
+
+            <!-- node 2 -->
+            <text x="165" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2017</text>
+            <text x="165" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 9</text>
+            <circle cx="165" cy="158" r="6" fill="#2563eb"/>
+            <text x="165" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 248：默认</text>
+            <text x="165" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 291：CMS 弃用</text>
+            <text x="165" y="216" text-anchor="middle" font-size="9.3" class="svg-muted">服务端默认换代</text>
+
+            <!-- node 3 -->
+            <text x="260" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2018</text>
+            <text x="260" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 10</text>
+            <circle cx="260" cy="158" r="6" fill="#2563eb"/>
+            <text x="260" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 307：</text>
+            <text x="260" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">并行 Full GC</text>
+            <text x="260" y="216" text-anchor="middle" font-size="9.3" class="svg-muted">兜底停顿缩短</text>
+
+            <!-- node 4 -->
+            <text x="355" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2019</text>
+            <text x="355" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 12</text>
+            <circle cx="355" cy="158" r="6" fill="#2563eb"/>
+            <text x="355" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 344：可中止</text>
+            <text x="355" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">Mixed Collections</text>
+            <text x="355" y="216" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 346：空闲</text>
+            <text x="355" y="231" text-anchor="middle" font-size="9.3" class="svg-ink2">归还已提交内存</text>
+
+            <!-- node 5 -->
+            <text x="450" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2020</text>
+            <text x="450" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 14</text>
+            <circle cx="450" cy="158" r="6" fill="#2563eb"/>
+            <text x="450" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 345：NUMA</text>
+            <text x="450" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">感知分配</text>
+            <text x="450" y="216" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 363：移除 CMS</text>
+
+            <!-- node 6 -->
+            <text x="545" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2024</text>
+            <text x="545" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 22</text>
+            <circle cx="545" cy="158" r="6" fill="#2563eb"/>
+            <text x="545" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 423：</text>
+            <text x="545" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">Region Pinning</text>
+            <text x="545" y="216" text-anchor="middle" font-size="9.3" class="svg-ink2">JNI 临界区不再</text>
+            <text x="545" y="231" text-anchor="middle" font-size="9.3" class="svg-ink2">全局停 GC</text>
+
+            <!-- node 7 -->
+            <text x="640" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2025</text>
+            <text x="640" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 24</text>
+            <circle cx="640" cy="158" r="6" fill="#2563eb"/>
+            <text x="640" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 475：</text>
+            <text x="640" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">晚屏障扩展</text>
+            <text x="640" y="216" text-anchor="middle" font-size="9.3" class="svg-ink2">Late Barrier</text>
+            <text x="640" y="231" text-anchor="middle" font-size="9.3" class="svg-ink2">Expansion</text>
+
+            <!-- node 8 -->
+            <text x="735" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2026-03</text>
+            <text x="735" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">JDK 26</text>
+            <circle cx="735" cy="158" r="6" fill="#2563eb"/>
+            <text x="735" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 522：减同步</text>
+            <text x="735" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">开销、提吞吐</text>
+            <text x="735" y="216" text-anchor="middle" font-size="9.3" class="svg-muted">为全环境默认铺路</text>
+
+            <!-- node 9 -->
+            <text x="830" y="124" text-anchor="middle" font-size="9.5" class="svg-muted">2026-09</text>
+            <text x="830" y="142" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-teal">JDK 27</text>
+            <circle cx="830" cy="158" r="6" fill="#0d9488"/>
+            <text x="830" y="186" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 523：全环境</text>
+            <text x="830" y="201" text-anchor="middle" font-size="9.3" class="svg-ink2">默认 G1</text>
+            <text x="830" y="216" text-anchor="middle" font-size="9.3" class="svg-ink2">JEP 534：紧凑</text>
+            <text x="830" y="231" text-anchor="middle" font-size="9.3" class="svg-ink2">对象头默认</text>
+
+            <text x="36" y="290" font-size="10.5" class="svg-ink2">三段式：JDK 7–9 证明自己并成为默认 → JDK 10–22 补齐短板（并行 Full GC、可中止 Mixed、归还内存、NUMA、Region Pinning）</text>
+            <text x="36" y="308" font-size="10.5" class="svg-ink2">→ JDK 24–27 减开销并铺向全环境默认（晚屏障扩展、减同步、JEP 523 / JEP 534）。</text>
+            <text x="36" y="334" font-size="9.8" class="svg-muted">注：仅列与 G1 直接相关的关键节点；JDK 28（EA）的变化围绕 ZGC（JEP 545 / 546）与 Shenandoah（JEP 535），不改变 G1 默认地位。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-4</span>
+          <span>G1 的关键版本节点：JDK 7 引入 → JDK 9 成默认 → JDK 10–22 补短板 → JDK 24–27 减开销并成为全环境默认（JDK 27 / JEP 523）。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>版本（时间）</th><th>JEP / 变化</th><th>对 G1 用户意味着什么</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>JDK 7（2011）</td><td>G1 随 HotSpot 提供，可选开启（<code>-XX:+UseG1GC</code>）</td><td>分区 + 并发标记 + 停顿目标的方案落地</td></tr>
+            <tr><td>JDK 9（2017）</td><td>JEP 248 让 G1 成为服务端默认；JEP 291 弃用 CMS</td><td>新服务端默认就是 G1；CMS 进入倒计时</td></tr>
+            <tr><td>JDK 10（2018）</td><td>JEP 307 Parallel Full GC for G1</td><td>Full GC 并行化，兜底停顿缩短</td></tr>
+            <tr><td>JDK 12（2019）</td><td>JEP 344 Abortable Mixed Collections；JEP 346 Promptly Return Unused Committed Memory</td><td>混合回收超预算时可中止；空闲时自动把未用堆内存还给操作系统</td></tr>
+            <tr><td>JDK 14（2020）</td><td>JEP 345 NUMA-Aware Memory Allocation；JEP 363 移除 CMS</td><td>多路 NUMA 机器分配更友好；CMS 时代结束</td></tr>
+            <tr><td>JDK 22（2024）</td><td>JEP 423 Region Pinning for G1</td><td>JNI 临界区不再全局禁用 GC，而是钉住相关 Region</td></tr>
+            <tr><td>JDK 24（2025）</td><td>JEP 475 Late Barrier Expansion for G1</td><td>C2 更晚展开写屏障，生成更干净的代码、降低屏障开销</td></tr>
+            <tr><td>JDK 26（2026-03）</td><td>JEP 522 减少 G1 同步开销、提升吞吐（为全环境默认铺路）</td><td>G1 自身继续变快；含引用的 Humongous 对象可更早回收</td></tr>
+            <tr><td>JDK 27（2026-09-15 GA）</td><td>JEP 523 G1 成为所有环境默认；JEP 534 紧凑对象头默认</td><td>小容器 / 低核机器也默认 G1，Serial 不再被自动选中；对象头 12 → 8 字节</td></tr>
+            <tr><td>JDK 28（EA，截至 2026-12-30 未 GA）</td><td>主要变化围绕 ZGC（JEP 545 / 546）与 Shenandoah（JEP 535）</td><td>不改变 G1 默认地位；生产继续用 JDK 25 LTS 或 JDK 27</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout note">
+        <span class="c-label">一句话读年表</span>
+        <p>JDK 7–9 证明自己并成为默认；JDK 10–22 补齐短板（并行 Full GC、可中止 Mixed、归还内存、NUMA、Region Pinning）；JDK 24–27 减开销、铺默认（晚屏障扩展、减同步、全环境默认）。</p>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">注意默认值的历史差异</span>
+        <p>「JDK 9 起 G1 是默认收集器」不等于「所有环境都是 G1」：JDK 9–26 在极小容器、低核数开发机等小规格环境里仍可能自动退回 Serial；直到 JDK 27 的 JEP 523 才取消回退。升级或迁移时，用 <code>-XX:+PrintCommandLineFlags</code> 或启动日志确认实际选中的收集器（第 11 章有对应实验）。</p>
+      </div>
+
+      <!-- ============ 2.5 ============ -->
+      <h2 id="s2-5"><span class="h-num">2.5</span><span class="h-text">六个核心名词（先混个脸熟）</span></h2>
+      <p>后面的章节会反复用到这几个词。这里先给最短的定义，能对上号即可，不必现在就深究——每个词都标了展开的章节。</p>
+
+      <div class="grid-3">
+        <div class="mini-card term-card">
+          <h4>Region</h4>
+          <p>堆的最小管理单元：1–32MB、2 的幂，约 2048 个；角色有 Eden / Survivor / Old / Humongous / Free，随回收动态流转。年轻代与老年代只是 Region 角色的逻辑集合。</p>
+          <span class="where">第 3 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Collection Set <span class="en">CSet · 收集集</span></h4>
+          <p>一次 STW 回收中被选中要疏散的 Region 集合：Young GC 的 CSet 是年轻代；Mixed GC 还会加入一部分高垃圾率 Old Region；这一轮收几个 Region 由停顿预测模型决定。</p>
+          <span class="where">第 6 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>记忆集 <span class="en">RSet</span></h4>
+          <p>每个 Region 一份「谁引用了我」的索引（内部是 Per-Region Table，PRT）：记录哪些外部 Region / 卡可能指向本 Region 的对象。GC 收一个 Region 时只扫它的 RSet，不必扫整个堆。</p>
+          <span class="where">第 4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>卡表与写屏障 <span class="en">Card Table / Write Barrier</span></h4>
+          <p>写屏障在引用赋值处插入检查：写后屏障给「脏卡」打标，Refine 线程再把脏卡里的引用细化进 RSet；写前屏障还负责把被覆盖的旧引用报告给 SATB 缓冲。</p>
+          <span class="where">第 4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>SATB <span class="en">Snapshot-At-The-Beginning</span></h4>
+          <p>并发标记的并发正确性协议：把标记开始时仍然可达的对象都当作存活。被覆盖的旧引用由写前屏障记录进 SATB 缓冲，稍后补标——这样并发标记不会漏掉「开始时还活着」的对象。</p>
+          <span class="where">第 5 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>停顿预测模型与 IHOP</h4>
+          <p>前者用每个 Region 的疏散历史代价估算「这一轮能收几个」，据此挑 CSet；后者（Initiating Heap Occupancy Percent，堆占用触发阈值）决定何时启动并发标记，JDK 10+ 默认自适应（<code>-XX:+G1UseAdaptiveIHOP</code>）。</p>
+          <span class="where">第 6 章展开</span>
+        </div>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 305" role="img" aria-label="G1 机制串联图：Region 堆、记忆集 RSet、并发标记、停顿预测模型、疏散 STW 五步首尾相连；记忆集与并发标记负责算出存活率，停顿预测在 MaxGCPauseMillis 预算内挑 Collection Set，疏散后原 Region 变回 Free 回到分配池">
+            <text x="20" y="34" font-size="12.5" font-weight="800" class="svg-ink">一本小册的名词怎么串成一条线（对应各章）</text>
+
+            <!-- box 1 -->
+            <rect x="20" y="64" width="160" height="126" rx="12" class="svg-panel"/>
+            <text x="100" y="88" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">① Region 堆</text>
+            <text x="100" y="112" text-anchor="middle" font-size="10.2" class="svg-ink2">Eden / Survivor</text>
+            <text x="100" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">Old / Humongous</text>
+            <text x="100" y="152" text-anchor="middle" font-size="10.2" class="svg-ink2">Free；角色动态</text>
+            <text x="100" y="176" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-violet">→ 第 3 章</text>
+
+            <!-- box 2 -->
+            <rect x="195" y="64" width="160" height="126" rx="12" class="svg-panel"/>
+            <text x="275" y="88" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">② 记忆集 RSet</text>
+            <text x="275" y="112" text-anchor="middle" font-size="10.2" class="svg-ink2">写屏障标脏卡</text>
+            <text x="275" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">Refine 线程细化</text>
+            <text x="275" y="152" text-anchor="middle" font-size="10.2" class="svg-ink2">记录跨 Region 引用</text>
+            <text x="275" y="176" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-violet">→ 第 4 章</text>
+
+            <!-- box 3 -->
+            <rect x="370" y="64" width="160" height="126" rx="12" class="svg-panel"/>
+            <text x="450" y="88" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">③ 并发标记</text>
+            <text x="450" y="112" text-anchor="middle" font-size="10.2" class="svg-ink2">SATB 写前屏障</text>
+            <text x="450" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">算出每个 Region</text>
+            <text x="450" y="152" text-anchor="middle" font-size="10.2" class="svg-ink2">存活率 / 垃圾率</text>
+            <text x="450" y="176" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-violet">→ 第 5 章</text>
+
+            <!-- box 4 -->
+            <rect x="545" y="64" width="160" height="126" rx="12" class="svg-panel"/>
+            <text x="625" y="88" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">④ 停顿预测模型</text>
+            <text x="625" y="112" text-anchor="middle" font-size="10.2" class="svg-ink2">估算疏散成本</text>
+            <text x="625" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">按垃圾率挑 CSet</text>
+            <text x="625" y="152" text-anchor="middle" font-size="10.2" class="svg-ink2">受停顿预算约束</text>
+            <text x="625" y="176" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-violet">→ 第 6 章</text>
+
+            <!-- box 5 -->
+            <rect x="720" y="64" width="160" height="126" rx="12" class="svg-panel"/>
+            <text x="800" y="88" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">⑤ 疏散（STW）</text>
+            <text x="800" y="112" text-anchor="middle" font-size="10.2" class="svg-ink2">存活对象复制到</text>
+            <text x="800" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">Free Region</text>
+            <text x="800" y="152" text-anchor="middle" font-size="10.2" class="svg-ink2">原 Region 变空闲</text>
+            <text x="800" y="176" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-violet">→ 第 7 章</text>
+
+            <!-- arrows -->
+            <line x1="182" y1="127" x2="188" y2="127" class="svg-line" stroke-width="2"/>
+            <polygon points="194,127 188,123.5 188,130.5" class="svg-muted"/>
+            <line x1="357" y1="127" x2="363" y2="127" class="svg-line" stroke-width="2"/>
+            <polygon points="369,127 363,123.5 363,130.5" class="svg-muted"/>
+            <line x1="532" y1="127" x2="538" y2="127" class="svg-line" stroke-width="2"/>
+            <polygon points="544,127 538,123.5 538,130.5" class="svg-muted"/>
+            <line x1="707" y1="127" x2="713" y2="127" class="svg-line" stroke-width="2"/>
+            <polygon points="719,127 713,123.5 713,130.5" class="svg-muted"/>
+
+            <!-- feedback loop -->
+            <path d="M 800 190 L 800 214 L 100 214 L 100 196" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4"/>
+            <polygon points="100,188 95,198 105,198" class="svg-muted"/>
+            <text x="450" y="234" text-anchor="middle" font-size="10.5" class="svg-muted">原 Region 变 Free → 回到分配池，进入下一轮</text>
+
+            <text x="20" y="268" font-size="11.5" class="svg-ink2">预算约束：-XX:MaxGCPauseMillis（默认 200ms，软目标）贯穿 ④、⑤ 两步；算不准或空间不够时回退 Full GC。</text>
+            <text x="20" y="290" font-size="10.5" class="svg-muted">Young GC 只走 ①→⑤（年轻代）；Mixed GC 还会带上 ③④ 选出的高垃圾率 Old Region。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-5</span>
+          <span>六个名词串成的闭环：Region 堆 → 记忆集 → 并发标记 → 停顿预测挑 CSet → 疏散，原 Region 回到 Free 池进入下一轮；预算约束贯穿挑选与疏散。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout note">
+        <span class="c-label">和 ZGC 的 Region 别混</span>
+        <p>两本小册都讲 Region，但含义不同：ZGC 的 Region 是固定尺寸的页（小 / 中 / 大页），分代后每页归属于某一代，靠染色指针与读屏障并发搬对象；G1 的 Region 是 1–32MB 的等大网格，角色动态流转，靠对象头上的转发信息做 STW 疏散。对照细节见第 9 章与《ZGC 知识梳理》第 3 章。</p>
+      </div>
+
+      <!-- ============ 2.6 ============ -->
+      <h2 id="s2-6"><span class="h-num">2.6</span><span class="h-text">先破除六个常见误解</span></h2>
+      <p>关于 G1 的传言很多，下面六条几乎每次讨论都会出现。先把它们纠正过来，后面读原理会顺很多。</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">误解 1</span>
+          <h4>「G1 不分代。」</h4>
+          <p>错。G1 是分代收集器；只是把年轻代、老年代打散到不连续的 Region 里，角色随回收动态变化——年轻代（Eden + Survivor）和老年代（Old + Humongous）是逻辑集合。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 2</span>
+          <h4>「G1 全程并发、几乎没有停顿。」</h4>
+          <p>错。G1 的并发主要是老年代标记；Young GC 与 Mixed GC 都是 STW 的复制 / 疏散，停顿仍在几十到几百毫秒级，只是可以设目标。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 3</span>
+          <h4>「设置 MaxGCPauseMillis=50 就能保证不超过 50ms。」</h4>
+          <p>错。它是软目标：Humongous 大对象、疏散失败、并发标记跟不上、Full GC 回退都会击穿；而且它不包含并发阶段屏障慢路径等带来的应用线程延迟。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 4</span>
+          <h4>「G1 一定比 Parallel 快。」</h4>
+          <p>不一定。吞吐上 Parallel 往往更高；G1 用一部分吞吐换停顿可预期与无碎片。离线批处理、纯吞吐负载可能仍该选 Parallel（第 9 章）。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 5</span>
+          <h4>「老年代一满，G1 就 Full GC。」</h4>
+          <p>不准确。G1 先并发标记算存活率，再用 1~8 次 Mixed GC 分批回收老年代；只有疏散失败、并发标记赶不上分配、Humongous 找不到连续空间等回收失败时才退化为 Full GC。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 6</span>
+          <h4>「ZGC 出来了，G1 就没用了。」</h4>
+          <p>错。ZGC 用更多 CPU 与堆余量换亚毫秒停顿；4–16GB 堆、尾延迟需求 50–500ms 的常见服务里 G1 往往更省 CPU，且 JDK 27 起 G1 仍是所有环境默认。两者是分工不是替代。</p>
+        </div>
+      </div>
+
+      <!-- ============ 要点回顾 ============ -->
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li>一句话：G1 = <strong>Region 化堆 + 并发标记 + 记忆集 + 停顿预测模型 + 复制式疏散</strong>——局部压缩代替整堆压缩，可调预算代替不可控停顿。</li>
+          <li>堆被切成约 2048 个等大 Region（1–32MB，2 的幂）；五种角色 Eden / Survivor / Old / Humongous / Free 动态流转，年轻代 / 老年代只是逻辑集合；≥ 半个 Region 的对象是 Humongous，独占连续 Region。</li>
+          <li>三种回收：Young GC（只收年轻代，STW 复制）；并发标记周期（初始标记借道 Young GC → 并发根区间扫描 → 并发标记 → Remark → Cleanup，只算账不搬老年代）；Mixed GC（分多次、每次在预算内收年轻代 + 一部分高垃圾率老年代）；Full GC 是失败兜底。</li>
+          <li>演进：JDK 7 引入 → JDK 9 默认（JEP 248）→ JDK 10 并行 Full GC（307）→ JDK 12 可中止 Mixed / 归还内存（344 / 346）→ JDK 14 NUMA（345）+ 移除 CMS（363）→ JDK 22 Region Pinning（423）→ JDK 24 晚屏障扩展（475）→ JDK 26 减同步（522）→ JDK 27 全环境默认（523）+ 紧凑对象头默认（534）。</li>
+          <li>六个名词：Region、CSet、RSet、卡表 / 写屏障、SATB、停顿预测模型 / IHOP——第 3–7 章逐个拆开。</li>
+        </ol>
+      </section>
+
+      <h2 id="s2-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么 G1 可以把「压缩」做成 STW 可接受的短操作，而 Parallel 一压缩老年代就要很久？</summary>
+          <div class="answer">
+            <p>G1 以 Region 为单位做局部压缩：每次 STW 只把 Collection Set 里少量 Region 的存活对象复制到 Free Region，工作量按停顿预算裁剪；Parallel 的老年代回收是整堆 STW 标记-压缩，工作量正比于全部存活对象。注意 G1 一旦回退到 Full GC，同样是整堆压缩，停顿也会很长。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一次并发标记周期结束后，老年代空间立刻空出来了吗？</summary>
+          <div class="answer">
+            <p>没有。并发标记只负责算账：统计每个 Region 的存活率、回收完全为空的 Region；真正腾出老年代空间靠后续 1~8 次左右的 Mixed GC 疏散（受 <code>-XX:G1MixedGCCountTarget</code> 等参数影响），每次只收一部分高垃圾率 Old Region。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一个 600MB 的对象，在 Region 大小为 4MB 的 G1 堆里怎么分配？有什么代价？</summary>
+          <div class="answer">
+            <p>600MB ≥ 4MB ÷ 2 = 2MB，被判为 Humongous，需要连续 150 个 Region 直接分配在老年代。代价：按 Region 取整最多浪费近一个 Region（约 4MB）；通常不参与疏散复制，释放不及时容易造成碎片；一旦找不到连续 Region 就会触发 Full GC。</p>
+          </div>
+        </details>
+        <details>
+          <summary>「JDK 9 起 G1 是默认收集器」，那么 JDK 25 的极小容器里不显式指定收集器也一定是 G1 吗？</summary>
+          <div class="answer">
+            <p>不一定。JDK 9–26 在极小容器、低核开发机等小规格环境仍可能自动退回 Serial；直到 JDK 27 的 JEP 523 才取消回退、让 G1 成为所有环境默认。可以用 <code>-XX:+PrintCommandLineFlags</code> 或启动日志确认实际选中的收集器。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch01.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</span>
+      </a>
+      <a class="nav-card next" href="ch03.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 3 章　地基：Region 堆布局、对象分配与 Humongous</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《G1 知识梳理》图解版 · 第 1 篇 · 第 2 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

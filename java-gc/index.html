@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Java 垃圾回收 · 知识梳理</title>
-<meta name="description" content="Java 垃圾回收分类：从 GC 停顿的根源到染色指针、读屏障、并发标记与重定位，再到分代 ZGC、选型与调优。">
+<meta name="description" content="Java 垃圾回收分类：从 GC 停顿的根源到 ZGC 的染色指针、读屏障与并发重定位，再到 G1 的 Region、记忆集、停顿预测与疏散，以及选型与调优。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='34' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3E%E7%9F%A5%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="../assets/portal.css">
@@ -43,11 +43,11 @@
   <h1>Java 垃圾回收</h1>
   <p class="hero-lead">
     把 JVM 垃圾回收从「为什么会停顿」一路讲到「怎么选、怎么调」：
-    先弄懂停顿的根源与度量口径，再拆开收集器内部机制，最后落到选型、参数与排障。
+    先弄懂停顿的根源与度量口径，再分别拆开 ZGC 与 G1 两套收集器的内部机制，最后落到选型、参数与排障。
   </p>
   <div class="meta-row">
-    <span class="chip chip-blue">1 本小册</span>
-    <span class="chip chip-teal">10 章已完结</span>
+    <span class="chip chip-blue">2 本小册</span>
+    <span class="chip chip-teal">10 章已完结 · 11 章连载中</span>
     <span class="chip chip-violet">持续更新</span>
   </div>
 </div>
@@ -80,11 +80,33 @@
         </a>
       </div>
     </article>
+    <article class="book-card">
+      <div class="book-head">
+        <span class="book-badge">Java 垃圾回收</span>
+        <span class="book-status">已发布 2 / 11 章 · 连载中</span>
+      </div>
+      <h3 class="book-title">G1 知识梳理<span class="book-edition">图解版</span></h3>
+      <p class="book-sub">把停顿装进预算里：Region · 记忆集与写屏障 · SATB 并发标记 · 停顿预测与疏散</p>
+      <p class="book-desc">
+        从 CMS 的碎片与 Parallel 的停顿讲起，拆开 Region 堆、记忆集与写屏障、SATB 并发标记、停顿预测模型与复制式疏散，
+        再落到 GC 日志、横向选型、调优排障与动手实验。全书规划 4 篇 11 章，目前第 1 篇（第 1–2 章）已发布，配手绘 SVG 图解，纯本地离线可读。
+      </p>
+      <div class="book-tags">
+        <span class="chip chip-blue">基准 JDK 25 LTS / JDK 27</span>
+        <span class="chip chip-teal">手绘 SVG 图解</span>
+        <span class="chip chip-amber">更新于 2026-12-30</span>
+      </div>
+      <div class="btn-row">
+        <a class="btn btn-primary" href="g1/index.html">开始阅读 · G1 知识梳理
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </a>
+      </div>
+    </article>
   </div>
 
   <div class="callout note">
     <span class="c-label">小册状态</span>
-    <p>《ZGC 知识梳理》已完整发布：导读 + 4 篇 10 章，覆盖停顿根源、染色指针与屏障、并发标记与重定位、完整周期与日志、分代 ZGC、横向选型、调优排障、动手实验与附录。</p>
+    <p>《ZGC 知识梳理》已完整发布：导读 + 4 篇 10 章，覆盖停顿根源、染色指针与屏障、并发标记与重定位、完整周期与日志、分代 ZGC、横向选型、调优排障、动手实验与附录。《G1 知识梳理》连载中：规划 4 篇 11 章，目前第 1 篇（第 1–2 章）已发布，其余章节陆续更新。</p>
   </div>
 </div>
 </main>

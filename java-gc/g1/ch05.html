@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 章 并发标记周期：SATB 与边跑边找 · G1 知识梳理</title>
+<meta name="description" content="第 5 章（编写中）：三色标记与 SATB；初始标记、并发标记、Remark、Cleanup 各阶段；并发标记线程与辅助标记；一个标记周期留下的「账本」怎么交给 Mixed GC。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="G1 知识梳理 · 导读">
+      <span class="brand-mark">G1</span>
+      <span class="brand-text">
+        <span class="brand-name">G1 知识梳理</span>
+        <span class="brand-sub">图解版 · 把停顿装进预算里</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html" class="active" aria-current="page">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html">第 9 章</a>
+      <a href="ch10.html">第 10 章</a>
+      <a href="ch11.html">第 11 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 G1</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>G1 全景：Region 与周期</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：Region 与 Humongous</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>记忆集与写屏障</span></a></li>
+        <li><a href="ch05.html" class="active" aria-current="page"><span class="num">05</span><span>并发标记与 SATB</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>停顿预测与收集集</span></a></li>
+        <li><a href="ch07.html"><span class="num">07</span><span>疏散与失败处理</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>完整周期与日志解读</span></a></li>
+        <li><a href="ch09.html"><span class="num">09</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch10.html"><span class="num">10</span><span>参数、调优与排障</span></a></li>
+        <li><a href="ch11.html"><span class="num">11</span><span>实验、前沿与附录</span></a></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 2 篇 · 原理</div>
+      <h1>第 5 章　并发标记周期：SATB 与边跑边找</h1>
+      <p class="lead">三色标记与 SATB；初始标记、并发标记、Remark、Cleanup 各阶段；并发标记线程与辅助标记；一个标记周期留下的「账本」怎么交给 Mixed GC。</p>
+      <div class="meta-row">
+        <span class="chip chip-amber">编写中</span>
+        <span class="chip">第 5 / 11 章</span>
+        <span class="chip">占位页</span>
+      </div>
+    </header>
+
+    <article class="article">
+      <div class="callout note">
+        <span class="c-label">连载中</span>
+        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
+      </div>
+      <p>可以先阅读已发布的内容：</p>
+      <ul>
+        <li><a href="index.html">导读与阅读路线</a></li>
+        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
+        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+      </ul>
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch04.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 4 章　记忆集与写屏障：跨 Region 引用怎么被记住</span>
+      </a>
+      <a class="nav-card next" href="ch06.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 6 章　停顿预测模型与收集集：MaxGCPauseMillis 如何兑现</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《G1 知识梳理》图解版 · 第 5 章（编写中）</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,622 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 为什么需要 G1：CMS 的碎片与 Parallel 的停顿 · G1 知识梳理</title>
+<meta name="description" content="第 1 章：分代回收的基本盘，CMS 的碎片与并发模式失败，Parallel 的停顿代价，吞吐/延迟/内存不可能三角，G1 的设计目标、核心思路与代价。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="G1 知识梳理 · 导读">
+      <span class="brand-mark">G1</span>
+      <span class="brand-text">
+        <span class="brand-name">G1 知识梳理</span>
+        <span class="brand-sub">图解版 · 把停顿装进预算里</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html" class="active" aria-current="page">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html">第 9 章</a>
+      <a href="ch10.html">第 10 章</a>
+      <a href="ch11.html">第 11 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html" class="active" aria-current="page"><span class="num">01</span><span>为什么需要 G1</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>G1 全景：Region 与周期</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：Region 与 Humongous</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>记忆集与写屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发标记与 SATB</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>停顿预测与收集集</span></a></li>
+        <li><a href="ch07.html"><span class="num">07</span><span>疏散与失败处理</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>完整周期与日志解读</span></a></li>
+        <li><a href="ch09.html"><span class="num">09</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch10.html"><span class="num">10</span><span>参数、调优与排障</span></a></li>
+        <li><a href="ch11.html"><span class="num">11</span><span>实验、前沿与附录</span></a></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 1 篇 · 为什么</div>
+      <h1>第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</h1>
+      <p class="lead">
+        你写的业务代码跑得好好的，接口却偶尔冒出几百毫秒甚至几秒的毛刺；日志里没有慢 SQL，下游也没有超时。
+        打开 GC 日志，多半会看到一次 200ms 的 Mixed GC，或者更糟——一次把整个堆停下来压缩的 Full GC。
+        G1（Garbage-First）就是 HotSpot 为了同时解决「老年代碎片」和「停顿不可控」而设计的收集器，从 JDK 9 起成为默认，JDK 27 起更是所有环境的默认收集器。要理解 G1 的每一个设计，先要知道它接过的是怎样一个烂摊子。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：入门</span>
+        <span class="chip">约 15 分钟</span>
+        <span class="chip">前置：了解堆与 STW 的基本概念</span>
+        <span class="chip chip-teal">配图 5 张</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 1.1 ============ -->
+      <h2 id="s1-1"><span class="h-num">1.1</span><span class="h-text">分代回收的基本盘：一次 Minor GC 里发生了什么</span></h2>
+      <p>本书讲的是 G1，而 G1 首先是一款<strong>分代收集器</strong>。所以先把分代的基本盘对齐——这是后面所有取舍的起点。</p>
+      <p>经过大量实测，工程师们发现一个规律：绝大多数对象<strong>朝生夕灭</strong>（创建出来很快就没人引用），只有少数对象会活很久。基于这个观察，HotSpot 把堆划分为两个逻辑区域：</p>
+      <ul>
+        <li><strong>年轻代（Young）</strong>：由一块 Eden 和两块 Survivor（通常记作 S0、S1）组成。新对象默认先分配在 Eden，分配动作走线程本地的 <strong>TLAB</strong>（Thread Local Allocation Buffer，线程本地分配缓冲），几乎无锁、非常快。</li>
+        <li><strong>老年代（Old）</strong>：存放长期存活的对象。体积通常比年轻代大得多，因为「活得久」的对象会越积越多。</li>
+      </ul>
+      <p>一次 Minor GC（在 G1 里叫 Young GC）的过程可以概括成五步：</p>
+      <ol>
+        <li>Eden 装不下新对象时触发，本轮回收只针对年轻代；</li>
+        <li>暂停所有业务线程（<strong>STW</strong>，Stop-The-World），从 GC Roots 出发标记 Eden 与正在使用的 Survivor 里的存活对象；</li>
+        <li>把存活对象<strong>复制（Evacuate）</strong>到另一块 Survivor（G1 里是集中复制到空闲 Region），每复制一轮，「年龄」加 1；</li>
+        <li>年龄达到阈值（<code>-XX:MaxTenuringThreshold</code>，默认 15）或 Survivor 放不下时，对象<strong>晋升（Promote）</strong>到老年代；</li>
+        <li>原来 Eden 和 From Survivor 的空间可以整体清空复用——存活对象被紧挨着复制，没有碎片。</li>
+      </ol>
+      <p>为什么年轻代用复制？因为<strong>存活对象少</strong>：Eden 里 95% 以上是马上要死的垃圾，复制少数幸存者比逐个清理便宜得多，还顺手完成了压缩。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 280" role="img" aria-label="分代堆示意图：Eden 与 Survivor 组成年轻代，新对象在 Eden 分配，Minor GC 把 Eden 与 From Survivor 的存活对象复制到 To Survivor，年龄达标或空间不足时晋升老年代；老年代存活对象多，回收方式决定碎片与停顿">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">分代堆：年轻代复制（便宜），老年代才是难题（示意）</text>
+            <!-- copy arrow -->
+            <path d="M150 56 C 260 22, 420 22, 505 50" fill="none" class="svg-stroke-red" stroke-width="2"/>
+            <polygon points="514,54 501,46 503,57" class="svg-red"/>
+            <text x="566" y="20" text-anchor="middle" font-size="11" font-weight="700" class="svg-red">Minor GC：复制 / 晋升</text>
+
+            <!-- Eden -->
+            <rect x="30" y="58" width="230" height="112" rx="10" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="44" y="80" font-size="12" font-weight="800" class="svg-blue">Eden（新对象）</text>
+            <rect x="44" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="57" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="76" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="89" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="108" y="92" width="26" height="26" rx="5" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="121" y="109" text-anchor="middle" font-size="10" class="svg-muted">垃圾</text>
+            <rect x="140" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="153" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="172" y="92" width="26" height="26" rx="5" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="185" y="109" text-anchor="middle" font-size="10" class="svg-muted">垃圾</text>
+            <rect x="44" y="124" width="26" height="26" rx="5" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="57" y="141" text-anchor="middle" font-size="10" class="svg-muted">垃圾</text>
+            <rect x="76" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="89" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="108" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="121" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="140" y="124" width="26" height="26" rx="5" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 3"/>
+            <text x="153" y="141" text-anchor="middle" font-size="10" class="svg-muted">垃圾</text>
+            <rect x="172" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="185" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+
+            <!-- S0 -->
+            <rect x="276" y="58" width="130" height="112" rx="10" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="290" y="80" font-size="11.5" font-weight="800" class="svg-amber">S0（From）</text>
+            <rect x="290" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="303" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="322" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="335" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="290" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="303" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+
+            <!-- S1 -->
+            <rect x="422" y="58" width="170" height="112" rx="10" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="436" y="80" font-size="11.5" font-weight="800" class="svg-amber">S1（To：新家）</text>
+            <rect x="436" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="449" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="468" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="481" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="500" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="513" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="436" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="449" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="468" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="481" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <text x="436" y="163" font-size="9.5" class="svg-muted">存活对象复制到这里</text>
+
+            <!-- Old -->
+            <rect x="622" y="58" width="250" height="112" rx="10" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="636" y="80" font-size="12" font-weight="800" class="svg-violet">Old（老年代）</text>
+            <rect x="636" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="649" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="668" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="681" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="700" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="713" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="732" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="745" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="764" y="92" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="777" y="109" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="636" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="649" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="668" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="681" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <rect x="700" y="124" width="26" height="26" rx="5" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.3"/>
+            <text x="713" y="141" text-anchor="middle" font-size="10" class="svg-ink">活</text>
+            <text x="764" y="144" font-size="9.5" class="svg-muted">长期存活 / 晋升对象</text>
+
+            <!-- explanations -->
+            <text x="30" y="196" font-size="11.5" class="svg-ink2">① Eden 满 → STW 执行 Minor GC</text>
+            <text x="276" y="196" font-size="11.5" class="svg-ink2">② 存活者复制到 To 区，年龄 +1</text>
+            <text x="622" y="196" font-size="11.5" class="svg-ink2">③ 年龄达标 / To 放不下 → 晋升 Old</text>
+            <text x="30" y="228" font-size="12" class="svg-ink2">年轻代：绝大多数对象朝生夕灭 → 复制少量存活者，便宜且无碎片；老年代：存活多，回收方式决定碎片与停顿。</text>
+            <text x="30" y="254" font-size="10.5" class="svg-muted">对象默认经 TLAB（线程本地分配缓冲）分配在 Eden，这里为示意画成方块；Survivor 在 G1 中同样由 Region 充当（第 2、3 章）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-1</span>
+          <span>分代堆与一次 Minor GC：存活对象从 Eden / From 区复制到 To 区，年龄达标或空间不足则晋升老年代；年轻代复制便宜，老年代怎么收才是真难题。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout key">
+        <span class="c-label">记住分工</span>
+        <p><strong>年轻代「勤快但便宜」</strong>：对象朝生夕灭，复制少量幸存者，顺带压缩；<strong>老年代「难得一收但很贵」</strong>：存活对象多，回收方式（并发清除还是停机压缩）直接决定「碎片」与「停顿」之间的取舍。后面 CMS、Parallel、G1 的分歧，几乎都出在怎么收老年代。</p>
+      </div>
+
+      <!-- ============ 1.2 ============ -->
+      <h2 id="s1-2"><span class="h-num">1.2</span><span class="h-text">CMS 的遗产：低停顿路线为什么会翻车</span></h2>
+      <p><strong>CMS</strong>（Concurrent Mark-Sweep，并发标记清除）是 HotSpot 第一款真正面向低停顿的老年代收集器，诞生于 JDK 5 时代。它的思路很直接：老年代回收最耗时的是「标记」和「清除」，那就别停着，让它们和业务线程<strong>并发</strong>跑。四个阶段如下：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>阶段</th><th>是否 STW</th><th>做什么</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>初始标记</td><td>是</td><td>只标记 GC Roots 直接引用的对象，速度很快</td></tr>
+            <tr><td>并发标记</td><td>否</td><td>从直接引用出发遍历对象图，同时业务线程继续运行、继续分配对象</td></tr>
+            <tr><td>重新标记</td><td>是</td><td>修正并发标记期间发生的引用变动（CMS 用增量更新写屏障记录新引用）</td></tr>
+            <tr><td>并发清除</td><td>否</td><td>并发清除垃圾对象；<strong>不移动对象</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>CMS 的优点是停顿短：在中小堆、内存充足的服务上，它把日常 GC 停顿压到了几十毫秒量级。但它有三个绕不过去的硬伤。</p>
+
+      <h3>硬伤一：不压缩 → 碎片化、晋升失败</h3>
+      <p>CMS 的「清除」只是把垃圾对象占的位置标为空闲，<strong>不移动存活对象</strong>，所以老年代很快会变得千疮百孔：空闲总量也许还够，却找不到一块足够大的<strong>连续空间</strong>。当年轻代一批对象想晋升、或程序要分配大对象却放不进去时，就会发生<strong>晋升失败（promotion failed）</strong>，只能触发一次真正压缩的 <strong>Full GC</strong>——CMS 的 Full GC 会退回到单线程的 Serial Old，全程 STW 压缩整个老年代，停顿直接跳到数秒级。</p>
+
+      <h3>硬伤二：并发模式失败（Concurrent Mode Failure）</h3>
+      <p>并发标记和并发清除跑在业务线程之外，可业务线程还在疯狂分配对象。如果老年代在 CMS 收完之前就被填满，CMS 只好紧急放弃并发路径，退化成 Full GC。为了避免这种情况，运维只能把 CMS 的触发阈值调低（例如 <code>-XX:CMSInitiatingOccupancyFraction=70</code> 甚至更低），提前启动回收——代价是老年代必须留出更大的预留空间，否则频繁做无用功，吞吐下降。</p>
+
+      <h3>硬伤三：浮动垃圾与重新标记</h3>
+      <p>并发标记期间业务线程仍在产生垃圾，这部分「浮动垃圾」本轮收不掉；重新标记阶段虽然停下来处理引用变动，但暂停时间与引用更新数量、线程数有关，并不能无限压短。此外，CMS 的并发线程还要和应用抢 CPU。</p>
+
+      <p>结局：Oracle 在 JDK 9 弃用 CMS（JEP 291），JDK 14 正式移除（JEP 363）。CMS 证明了「并发收集」可行，却没能解决老年代回收的根本矛盾：<strong>不移动对象就会碎片化，整堆压缩就会有长停顿。</strong></p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 320" role="img" aria-label="CMS 老年代回收时序：初始标记 STW、并发标记、重新标记 STW、并发清除不移动对象；老年代碎片化导致大对象或晋升对象放不下，触发整堆 STW 压缩的 Full GC，停顿可达秒级">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">CMS 老年代回收：停顿短了，碎片留下了</text>
+
+            <!-- timeline -->
+            <rect x="40" y="64" width="88" height="42" rx="6" fill="#ef4444" opacity=".92"/>
+            <text x="84" y="90" text-anchor="middle" font-size="11.5" font-weight="800" fill="#ffffff">初始标记 STW</text>
+            <rect x="132" y="64" width="288" height="42" rx="6" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="276" y="90" text-anchor="middle" font-size="12" class="svg-ink">并发标记（与业务线程同时跑）</text>
+            <rect x="424" y="64" width="96" height="42" rx="6" fill="#ef4444" opacity=".92"/>
+            <text x="472" y="90" text-anchor="middle" font-size="11.5" font-weight="800" fill="#ffffff">重新标记 STW</text>
+            <rect x="524" y="64" width="336" height="42" rx="6" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="692" y="90" text-anchor="middle" font-size="12" class="svg-ink">并发清除（不移动对象 → 不压缩）</text>
+            <text x="40" y="130" font-size="10.5" class="svg-muted">只有初始标记与重新标记是 STW；并发标记期间业务线程仍在分配对象，产生本轮收不掉的浮动垃圾。</text>
+
+            <!-- fragmentation -->
+            <text x="40" y="160" font-size="11.5" font-weight="800" class="svg-ink">老年代碎片化：总空闲够，却没有连续大块</text>
+            <rect x="40" y="174" width="70" height="48" rx="8" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.4"/>
+            <text x="75" y="203" text-anchor="middle" font-size="10" class="svg-ink">存活</text>
+            <rect x="110" y="174" width="26" height="48" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".6" stroke-width="1.2" stroke-dasharray="3 3"/>
+            <rect x="136" y="174" width="50" height="48" rx="8" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.4"/>
+            <text x="161" y="203" text-anchor="middle" font-size="10" class="svg-ink">存活</text>
+            <rect x="186" y="174" width="20" height="48" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".6" stroke-width="1.2" stroke-dasharray="3 3"/>
+            <rect x="206" y="174" width="60" height="48" rx="8" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.4"/>
+            <text x="236" y="203" text-anchor="middle" font-size="10" class="svg-ink">存活</text>
+            <rect x="266" y="174" width="30" height="48" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".6" stroke-width="1.2" stroke-dasharray="3 3"/>
+            <rect x="296" y="174" width="46" height="48" rx="8" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.4"/>
+            <text x="319" y="203" text-anchor="middle" font-size="10" class="svg-ink">存活</text>
+            <rect x="342" y="174" width="22" height="48" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".6" stroke-width="1.2" stroke-dasharray="3 3"/>
+            <rect x="364" y="174" width="54" height="48" rx="8" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.4"/>
+            <text x="391" y="203" text-anchor="middle" font-size="10" class="svg-ink">存活</text>
+            <rect x="418" y="174" width="24" height="48" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".6" stroke-width="1.2" stroke-dasharray="3 3"/>
+            <rect x="442" y="174" width="60" height="48" rx="8" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.4"/>
+            <text x="472" y="203" text-anchor="middle" font-size="10" class="svg-ink">存活</text>
+            <rect x="502" y="174" width="40" height="48" rx="8" fill="none" stroke="#94a3b8" stroke-opacity=".6" stroke-width="1.2" stroke-dasharray="3 3"/>
+            <rect x="542" y="174" width="42" height="48" rx="8" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.4"/>
+            <text x="563" y="203" text-anchor="middle" font-size="10" class="svg-ink">存活</text>
+
+            <!-- big object -->
+            <line x1="588" y1="198" x2="600" y2="198" class="svg-stroke-red" stroke-width="2"/>
+            <polygon points="608,198 599,193.5 599,202.5" class="svg-red"/>
+            <rect x="610" y="170" width="250" height="56" rx="10" fill="#dc2626" fill-opacity=".07" stroke="#dc2626" stroke-opacity=".7" stroke-dasharray="5 4"/>
+            <text x="735" y="193" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-red">大对象 / 一批晋升对象要连续空间</text>
+            <text x="735" y="213" text-anchor="middle" font-size="11" class="svg-red">放不下 → 晋升失败 / 并发模式失败</text>
+
+            <!-- Full GC banner -->
+            <rect x="40" y="246" width="820" height="46" rx="12" fill="#ef4444" fill-opacity=".08" stroke="#dc2626" stroke-opacity=".4"/>
+            <text x="450" y="274" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-red">退化为 Full GC：整堆 STW 压缩，停顿可达秒级</text>
+            <text x="40" y="310" font-size="10.5" class="svg-muted">CMS 四阶段为简化示意（省略 preclean / reset 等细节）；JDK 9 弃用（JEP 291），JDK 14 移除（JEP 363）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-2</span>
+          <span>CMS 的日常停顿很短，但它不移动对象：老年代被切成碎片，大对象或晋升放不下时只能退化为整堆 STW 压缩的 Full GC。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout warn">
+        <span class="c-label">碎片是慢性病，Full GC 是急性发作</span>
+        <p>CMS 的日常停顿也许只有几十毫秒，但碎片在默默累积；一旦超大对象放不下、或者并发回收没赶上分配，就是一次几秒的 Full GC，而且调参也很难根治。G1 要回答的问题正是：<strong>能不能既像压缩那样消除碎片，又不把整个老年代停在原地一次搬完？</strong></p>
+      </div>
+
+      <!-- ============ 1.3 ============ -->
+      <h2 id="s1-3"><span class="h-num">1.3</span><span class="h-text">Parallel 的代价：吞吐优先，停顿随存活集膨胀</span></h2>
+      <p>与 CMS 相对的另一条路是 <strong>Parallel</strong>（Parallel Scavenge 年轻代 + Parallel Old 老年代，JDK 9 之前很长一段时间都是服务端默认收集器）。它的目标非常朴素：<strong>把尽可能多的 CPU 时间花在业务代码上</strong>。年轻代复制、老年代标记-压缩，全程多线程 STW。</p>
+      <ul>
+        <li><strong>优点</strong>：没有并发线程抢 CPU，没有写屏障和记忆集的开销，GC 总 CPU 占用低，吞吐通常是通用收集器里最高的；实现简单、行为稳定。</li>
+        <li><strong>适合</strong>：批处理、离线报表、数据导出这类「吞吐优先、能容忍几百毫秒到一两秒停顿」的负载。</li>
+      </ul>
+      <p>它的代价是停顿不可控：</p>
+      <ul>
+        <li>年轻代停顿 ≈ 本轮 Eden 存活量 ÷ 复制速度，通常还好；</li>
+        <li>老年代 Full GC 是<strong>整堆 STW 标记-压缩</strong>，停顿与存活对象总量、堆大小成正比。16GB、32GB 的堆，一次 Full GC 往往就是数百毫秒到数秒；</li>
+        <li>虽然 Parallel 也接受 <code>-XX:MaxGCPauseMillis</code>（通过自适应调整年轻代比例来尽量贴近目标），但它没有 Region 分区、没有并发标记、也没有 Mixed GC，无法把老年代的工作切成可挑选的小份——一旦老年代需要回收，只能停下来整体处理。</li>
+      </ul>
+      <p>在堆越来越大、容器化越来越普遍之后，「停顿不可预期」成为线上服务的硬伤：JDK 9 起 G1 取代 Parallel 成为服务端默认（JEP 248）；JDK 27 起 G1 更通过 JEP 523 成为所有环境（包括小容器与低核机器）的默认收集器，Serial 不再被自动选中。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 350" role="img" aria-label="停顿随存活对象量增长定性曲线：Parallel 直线上升；G1 大部分时候贴着停顿预算线，偶发 Full GC 回退击穿预算；ZGC 是一条贴近底部的水平线，几十微秒且几乎不随存活集变化">
+            <text x="40" y="28" font-size="12.5" font-weight="800" class="svg-ink">单次 STW 停顿随堆中存活数据量增长（定性示意，非实测）</text>
+            <line x1="70" y1="76" x2="70" y2="300" class="svg-line" stroke-width="1.4"/>
+            <line x1="70" y1="300" x2="850" y2="300" class="svg-line" stroke-width="1.4"/>
+            <polygon points="860,300 850,296 850,304" class="svg-muted"/>
+            <text x="70" y="64" font-size="11" class="svg-muted">单次 STW 停顿（ms）</text>
+            <text x="850" y="326" text-anchor="end" font-size="11" class="svg-muted">堆中存活对象量 / 堆占用 →</text>
+
+            <!-- budget line -->
+            <line x1="70" y1="176" x2="850" y2="176" stroke="#d97706" stroke-width="1.6" stroke-dasharray="6 5" opacity=".85"/>
+            <text x="80" y="168" font-size="11" font-weight="700" fill="#d97706">停顿预算：-XX:MaxGCPauseMillis（默认 200ms，软目标）</text>
+
+            <!-- Parallel -->
+            <polyline points="90,278 220,252 340,196 450,116 510,82" fill="none" stroke="#2563eb" stroke-width="2.6"/>
+            <text x="150" y="120" font-size="11.5" font-weight="700" fill="#2563eb">Parallel：停顿随存活集直线上升</text>
+
+            <!-- G1 -->
+            <polyline points="90,290 200,282 300,266 380,236 450,200 520,184 600,178 665,178 690,178" fill="none" stroke="#0d9488" stroke-width="2.6"/>
+            <polyline points="690,178 700,104 712,178" fill="none" stroke="#dc2626" stroke-width="2.6"/>
+            <polyline points="712,178 770,180 830,184" fill="none" stroke="#0d9488" stroke-width="2.6"/>
+            <text x="600" y="164" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0d9488">G1：贴着预算走</text>
+            <line x1="708" y1="94" x2="702" y2="108" class="svg-stroke-red" stroke-width="1.2"/>
+            <text x="712" y="86" text-anchor="middle" font-size="11" font-weight="700" class="svg-red">Full GC 回退</text>
+
+            <!-- ZGC -->
+            <line x1="90" y1="292" x2="840" y2="292" stroke="#7c3aed" stroke-width="2.6"/>
+            <text x="430" y="284" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7c3aed">ZGC：几十 µs，几乎不随存活集变化</text>
+
+            <text x="70" y="344" font-size="10.5" class="svg-muted">定性示意：G1 大部分时候由停顿预测模型控制在预算附近，但 Full GC 回退、Humongous、并发标记跟不上都会击穿预算；ZGC 详见《ZGC 知识梳理》。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-3</span>
+          <span>三款收集器的停顿增长趋势（定性）：Parallel 随存活集一路上升；G1 被停顿预算压住，偶尔被 Full GC 回退击穿；ZGC 贴近零且与存活集基本无关。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout note">
+        <span class="c-label">Parallel 并没有「过时」</span>
+        <p>选型没有绝对的对错。纯吞吐、可接受长停顿的离线任务，Parallel 往往仍是首选；G1 的定位是「停顿可预期 + 吞吐别掉太多」——它用一部分吞吐与额外的内存 / CPU 开销，换来了可控的停顿目标与无碎片。</p>
+      </div>
+
+      <!-- ============ 1.4 ============ -->
+      <h2 id="s1-4"><span class="h-num">1.4</span><span class="h-text">吞吐、延迟与内存：不可能三角</span></h2>
+      <p>讨论收集器时，绕不开三个互相拉扯的指标：</p>
+      <ul>
+        <li><strong>吞吐（Throughput）</strong>：业务线程运行时间占总时间的比例。GC 线程（无论 STW 还是并发）占得越多，吞吐越低。</li>
+        <li><strong>延迟（Latency / 停顿）</strong>：单次 GC 让业务线程停顿或变慢的时间。平均停顿、P99 / P999 尾延迟都算。</li>
+        <li><strong>内存与开销</strong>：有没有额外留堆余量、有没有额外元数据（如记忆集）；以及 CPU 的额外开销（并发线程、写屏障）。</li>
+      </ul>
+      <p>三者不可兼得：</p>
+      <ul>
+        <li>想让停顿短 → 把标记、清理甚至复制拆小或并发化 → 需要并发线程（抢 CPU，降吞吐）、需要屏障和记忆集（占 CPU 与内存）、需要额外堆空间余量；</li>
+        <li>想吞吐高 → 少并发、少屏障，批量 STW 做完 → 停顿变长；</li>
+        <li>想省内存 → 不留余量、不加元数据 → 回收失败与 Full GC 风险上升。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 360" role="img" aria-label="吞吐、延迟、开销三角形：Parallel 靠吞吐顶点，Serial 靠开销低一端，CMS 与 ZGC 靠低停顿一端，G1 位于中间偏延迟的位置；定性示意">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">吞吐、延迟、开销：G1 站在三角形中间</text>
+            <polygon points="450,62 170,285 730,285" fill="#2563eb" fill-opacity=".04" stroke="#94a3b8" stroke-opacity=".55" stroke-width="1.4"/>
+            <text x="450" y="40" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">吞吐量优先</text>
+            <text x="150" y="308" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">停顿短 / 延迟低</text>
+            <text x="150" y="326" text-anchor="middle" font-size="10.5" class="svg-muted">（CMS → ZGC 方向）</text>
+            <text x="770" y="308" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">内存 / CPU 开销低</text>
+            <text x="770" y="326" text-anchor="middle" font-size="10.5" class="svg-muted">（Serial）</text>
+
+            <!-- collectors -->
+            <circle cx="450" cy="112" r="6" fill="#2563eb"/>
+            <text x="466" y="117" font-size="11.5" font-weight="700" fill="#2563eb">Parallel（吞吐最高、停顿长）</text>
+            <circle cx="315" cy="252" r="6" fill="#d97706"/>
+            <text x="299" y="257" text-anchor="end" font-size="11.5" font-weight="700" fill="#d97706">CMS（低停顿、碎片）</text>
+            <circle cx="245" cy="272" r="6" fill="#0d9488"/>
+            <text x="229" y="277" text-anchor="end" font-size="11.5" font-weight="700" fill="#0d9488">ZGC</text>
+            <circle cx="615" cy="252" r="6" fill="#64748b"/>
+            <text x="631" y="257" font-size="11.5" font-weight="700" fill="#64748b">Serial（开销低、全程 STW）</text>
+            <circle cx="440" cy="205" r="13" fill="none" stroke="#7c3aed" stroke-opacity=".4" stroke-width="1.6"/>
+            <circle cx="440" cy="205" r="8" fill="#7c3aed"/>
+            <text x="450" y="176" text-anchor="middle" font-size="12" font-weight="700" fill="#7c3aed">G1：中间偏延迟——停顿可设预算、无碎片</text>
+
+            <text x="30" y="350" font-size="10.5" class="svg-muted">定性示意，位置随 JDK 版本、负载与调优移动：ZGC 用更多 CPU 与堆余量换亚毫秒停顿；G1 用适中开销换可预测停顿。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-4</span>
+          <span>收集器在不可能三角里的定性位置：Parallel 偏吞吐，Serial 偏低开销，CMS / ZGC 偏低停顿，G1 站在中间偏延迟的位置。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>收集器</th><th>主要路线</th><th>典型取舍</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Serial</td><td>单线程全程 STW，复制 + 标记-压缩</td><td>小堆 / 单核简单场景；开销低，停顿长</td></tr>
+            <tr><td>Parallel</td><td>多线程全程 STW，吞吐优先</td><td>吞吐最高；停顿随存活集增长、不可预期</td></tr>
+            <tr><td>CMS</td><td>老年代并发标记 + 并发清除（不压缩）</td><td>低停顿，但碎片化、并发模式失败；已弃用并移除</td></tr>
+            <tr><td>G1</td><td>Region 分区 + 并发标记 + STW 局部复制疏散</td><td>停顿可设预算、无碎片；吞吐居中，多出记忆集与写屏障开销</td></tr>
+            <tr><td>ZGC / Shenandoah</td><td>染色指针或转发指针 + 并发重定位</td><td>亚毫秒停顿、延迟优先；代价是更多 CPU 与堆余量</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>一句话定位 G1：<strong>站在三角形中间偏延迟的位置</strong>——比 Parallel 停顿短且可设目标，比 CMS 没有碎片问题，比 ZGC 更省 CPU 和内存；代价是仍然需要 STW 疏散、有失败回退 Full GC 的风险，机制也比 Parallel 复杂得多。</p>
+
+      <!-- ============ 1.5 ============ -->
+      <h2 id="s1-5"><span class="h-num">1.5</span><span class="h-text">G1 的设计目标与核心思路：把停顿装进预算</span></h2>
+      <p><strong>G1</strong> 全称 Garbage-First（垃圾优先），从 JDK 7 起随 HotSpot 一起提供。官方给它的设计目标可以概括为四条：</p>
+      <ol>
+        <li><strong>可预测的停顿模型</strong>：让用户通过 <code>-XX:MaxGCPauseMillis</code>（默认 200ms）给出停顿目标，G1 在尽量满足目标的前提下多回收垃圾；</li>
+        <li><strong>高吞吐</strong>：停顿可预期的同时，吞吐不能比 Parallel 差太多；</li>
+        <li><strong>大堆支持</strong>：面向多 GB 乃至更大的堆，不需要把整个堆一次停完；</li>
+        <li><strong>保留分代、避免整堆压缩</strong>：年轻代继续复制收集，老年代也能增量、分批地整理，没有 CMS 那样无法消除的碎片。</li>
+      </ol>
+      <p>为了同时做到这些，G1 用了三招：</p>
+
+      <h3>第一招 · 化整为零：Region 化堆</h3>
+      <p>把堆切成大约 2048 个大小相等的 <strong>Region</strong>（1–32MB，2 的幂，由堆大小自动推导）。每个 Region 可以动态扮演 Eden、Survivor、Old、Humongous（大对象）或 Free（空闲）角色；年轻代和老年代不再是两块连续内存，而是若干 Region 的<strong>逻辑集合</strong>。这样「回收老年代」不再意味着整体处理一大片区域，而是可以挑着几个 Region 单独收。</p>
+
+      <h3>第二招 · 先算账再挑活：并发标记 + 记忆集</h3>
+      <p>G1 在业务线程运行时<strong>并发标记</strong>老年代，算出每个 Region 的存活率——哪些 Region 垃圾多、收了最划算。与此同时，跨 Region 的引用由<strong>写屏障</strong>和<strong>记忆集（RSet）</strong>记录下来，使得回收一个 Region 时只需要看「谁引用了我」，而不必扫描整个堆。名字里的 Garbage-First 就来自这一步：老年代 Region 按垃圾占比与回收收益排序，<strong>垃圾最多的优先收</strong>。</p>
+
+      <h3>第三招 · 把停顿变成工作量选择：停顿预测模型 + 复制式疏散</h3>
+      <p>每次 STW 时，G1 只从 Region 里选出一个 <strong>Collection Set（CSet，收集集）</strong>，把其中的存活对象<strong>复制（疏散）</strong>到空闲 Region，然后整块释放原 Region。这一轮收几个 Region，由<strong>停顿预测模型</strong>根据历史疏散成本估算——目标是让这次 STW 落在 <code>MaxGCPauseMillis</code> 预算内。老年代数量太多一次收不完，就分成若干轮 <strong>Mixed GC</strong> 慢慢收。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 305" role="img" aria-label="G1 核心思路示意：并发标记后老年代各 Region 按垃圾率排队，G1 优先挑垃圾率最高的三个 Region 组成 Collection Set，把其中少数存活对象复制到空闲 Region，原 Region 整块变成空闲；每次 STW 只搬预算内的量">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">G1 的核心思路：按垃圾率挑 Region，只复制少数存活对象（示意）</text>
+
+            <!-- left panel -->
+            <rect x="20" y="50" width="520" height="240" rx="12" class="svg-panel"/>
+            <text x="38" y="76" font-size="12" font-weight="800" class="svg-ink">① 并发标记后：老年代 Region 按垃圾率排队</text>
+
+            <!-- neutral cards -->
+            <rect x="38" y="92" width="72" height="100" rx="10" class="svg-panel"/>
+            <text x="74" y="116" text-anchor="middle" font-size="10.5" class="svg-muted">Old #1</text>
+            <text x="74" y="142" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink">存活 90%</text>
+            <rect x="118" y="92" width="72" height="100" rx="10" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-width="1.6"/>
+            <text x="154" y="116" text-anchor="middle" font-size="10.5" class="svg-muted">Old #2</text>
+            <text x="154" y="142" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-violet">垃圾 70%</text>
+            <text x="154" y="166" text-anchor="middle" font-size="10" class="svg-violet">候选</text>
+            <rect x="198" y="92" width="72" height="100" rx="10" class="svg-panel"/>
+            <text x="234" y="116" text-anchor="middle" font-size="10.5" class="svg-muted">Old #3</text>
+            <text x="234" y="142" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink">存活 80%</text>
+            <rect x="278" y="92" width="72" height="100" rx="10" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-width="1.6"/>
+            <text x="314" y="116" text-anchor="middle" font-size="10.5" class="svg-muted">Old #4</text>
+            <text x="314" y="142" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-violet">垃圾 85%</text>
+            <text x="314" y="166" text-anchor="middle" font-size="10" class="svg-violet">候选</text>
+            <rect x="358" y="92" width="72" height="100" rx="10" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-width="1.6"/>
+            <text x="394" y="116" text-anchor="middle" font-size="10.5" class="svg-muted">Old #5</text>
+            <text x="394" y="142" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-violet">垃圾 60%</text>
+            <text x="394" y="166" text-anchor="middle" font-size="10" class="svg-violet">候选</text>
+            <rect x="438" y="92" width="72" height="100" rx="10" class="svg-panel"/>
+            <text x="474" y="116" text-anchor="middle" font-size="10.5" class="svg-muted">Old #6</text>
+            <text x="474" y="142" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink">存活 70%</text>
+
+            <text x="38" y="222" font-size="11.5" class="svg-ink2">G1 = Garbage-First：优先回收垃圾占比最高的 Region</text>
+            <text x="38" y="244" font-size="11.5" class="svg-ink2">排序依据是「垃圾量 / 疏散成本」，而不是只看年龄</text>
+            <text x="38" y="266" font-size="10.5" class="svg-muted">（存活率由并发标记算出——第 5 章；成本由历史数据估算——第 6 章）</text>
+
+            <!-- right panel -->
+            <rect x="560" y="50" width="320" height="240" rx="12" class="svg-panel"/>
+            <text x="578" y="76" font-size="12" font-weight="800" class="svg-ink">② CSet = 3 个候选 Region（预算内）</text>
+            <rect x="578" y="92" width="88" height="44" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".7"/>
+            <text x="622" y="110" text-anchor="middle" font-size="10.5" font-weight="700" class="svg-violet">Old #2</text>
+            <text x="622" y="126" text-anchor="middle" font-size="10" class="svg-ink2">垃圾 70%</text>
+            <rect x="676" y="92" width="88" height="44" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".7"/>
+            <text x="720" y="110" text-anchor="middle" font-size="10.5" font-weight="700" class="svg-violet">Old #4</text>
+            <text x="720" y="126" text-anchor="middle" font-size="10" class="svg-ink2">垃圾 85%</text>
+            <rect x="774" y="92" width="88" height="44" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".7"/>
+            <text x="818" y="110" text-anchor="middle" font-size="10.5" font-weight="700" class="svg-violet">Old #5</text>
+            <text x="818" y="126" text-anchor="middle" font-size="10" class="svg-ink2">垃圾 60%</text>
+
+            <line x1="720" y1="140" x2="720" y2="168" class="svg-teal" stroke-width="2"/>
+            <polygon points="720,176 714,165 726,165" class="svg-teal"/>
+            <text x="732" y="160" font-size="10.5" class="svg-ink2">只复制约 20–30% 存活对象</text>
+
+            <rect x="578" y="182" width="284" height="48" rx="10" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="720" y="202" text-anchor="middle" font-size="11" class="svg-ink">存活对象 → 复制到空闲 Region（to-space）</text>
+            <text x="720" y="220" text-anchor="middle" font-size="11" class="svg-ink">原 3 个 Region 整块变成 Free</text>
+            <text x="578" y="254" font-size="11.5" font-weight="800" fill="#0d9488">每次 STW 只搬预算内的量</text>
+            <text x="578" y="272" font-size="10.5" class="svg-muted">搬多少由停顿预测模型估算（第 6 章）</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-5</span>
+          <span>G1 的三招落地：并发标记算出每个 Region 的垃圾率 → 在停顿预算内挑出垃圾最多的几个 Region 组成 CSet → 只把少数存活对象复制到空闲 Region，原 Region 整块释放。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout key">
+        <span class="c-label">一句话记住 G1</span>
+        <p>用 Region 化堆把「整堆压缩」拆成「挑几个 Region 复制逃生」；用并发标记提前算好该挑谁；用停顿预测模型把每个批次的复制量压进停顿预算。<strong>停顿不再是回收的偶然结果，而是可以设定的预算。</strong></p>
+      </div>
+
+      <!-- ============ 1.6 ============ -->
+      <h2 id="s1-6"><span class="h-num">1.6</span><span class="h-text">G1 的承诺与代价</span></h2>
+      <p>把上面的讨论收拢成一张账本——G1 换来了什么，又付出了什么：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>G1 的表现</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>STW 停顿</td><td>Young GC 通常约 10–50ms；Mixed GC 尽量贴近 <code>MaxGCPauseMillis</code>（默认 200ms，软目标）；Full GC 回退可达秒级</td><td>停顿由本轮 CSet 的疏散量决定；一旦失败回退，停顿由整个存活集决定</td></tr>
+            <tr><td>吞吐</td><td>低于 Parallel（并发线程 + 写屏障 + 记忆集开销），但通常好于 ZGC（公开数据中吞吐低约 5–15%，分代 ZGC 已缩小差距）</td><td>实际差距随负载差异很大，必须实测</td></tr>
+            <tr><td>内存 / CPU 开销</td><td>比 Parallel 多出记忆集、卡表与并发标记线程；默认预留 <code>-XX:G1ReservePercent</code>（默认 10%）堆空间降低晋升失败风险；Humongous 按 Region 取整可能浪费</td><td>堆越大、跨 Region 引用越多，记忆集开销越明显</td></tr>
+            <tr><td>调优</td><td>参数比 ZGC 多，但多数决策自适应：IHOP、年轻代大小、CSet 选择都由启发式模型完成</td><td>第 10 章给出参数清单与调优套路</td></tr>
+            <tr><td>风险点</td><td>Evacuation Failure（to-space exhausted）、并发标记跟不上导致 Full GC、Humongous 碎片、RSet 膨胀、Mixed GC 预测失准</td><td>第 7、8、10 章展开</td></tr>
+            <tr><td>兜底机制</td><td>Full GC（JDK 10 起并行，JEP 307）保证正确性</td><td>是最不希望看到的慢路径，不是日常回收路径</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>和 ZGC 的关系也顺手交代一句：ZGC 把「并发搬对象」做到了极致，用更多 CPU 与堆余量换来亚毫秒且与堆大小无关的停顿；G1 则用适中的开销换来「停顿可预期、无碎片、吞吐不差」。两者的停顿量级对比和选型分界，会在第 9 章和《ZGC 知识梳理》里详细展开。</p>
+
+      <div class="callout key">
+        <span class="c-label">全书因果链</span>
+        <p><strong>停顿来自疏散 → G1 用 Region + 并发标记 + 停顿预测把「每次收多少」变成可调预算 → 代价是记忆集 / 写屏障 / 疏散失败 → 所以需要理解日志、选型与调优。</strong>第 2 章先把整张地图铺开，之后每一章都在这条链上补一个环节。</p>
+      </div>
+
+      <!-- ============ 要点回顾 ============ -->
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li>分代假说让年轻代可以「便宜地复制」；真正难的是存活对象多、体积大的老年代——所有收集器的分歧都在这里。</li>
+          <li>CMS 用并发标记 + 并发清除换来低停顿，但不压缩带来碎片与晋升失败、并发模式失败、浮动垃圾与预留空间，JDK 9 弃用（JEP 291）、JDK 14 移除（JEP 363）。</li>
+          <li>Parallel 吞吐高、实现简单，但停顿随存活集与堆大小增长，无法提供可预期预算；JDK 9 起服务端默认换成 G1（JEP 248），JDK 27 起全环境默认（JEP 523）。</li>
+          <li>G1 的三大招：Region 化堆（约 2048 个，角色动态）、并发标记 + 记忆集（算出存活率、记住谁引用谁）、停顿预测模型 + 复制式疏散（按垃圾率挑 CSet，把每次 STW 压进预算，默认 200ms 软目标）。</li>
+          <li>代价同样明确：吞吐低于 Parallel、记忆集与屏障开销、Humongous 与疏散失败风险、仍会回退 Full GC；这些正是第 3–10 章要拆开的内容。</li>
+        </ol>
+      </section>
+
+      <h2 id="s1-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>CMS 的日常停顿比 Parallel 短，为什么最终被移除？</summary>
+          <div class="answer">
+            <p>CMS 不移动对象，老年代会碎片化：大对象或一批晋升对象找不到连续空间时发生晋升失败，并发回收速度赶不上分配速度时发生并发模式失败，两者都会退化为整堆 STW 压缩的 Full GC（秒级）；并发期间还会产生本轮收不掉的浮动垃圾，必须预留更多空间；重新标记仍需 STW。最终 JDK 9 弃用（JEP 291）、JDK 14 移除（JEP 363）。</p>
+          </div>
+        </details>
+        <details>
+          <summary>为什么 Parallel 的停顿会随堆变大而变长，而 G1 能在一定程度上把停顿「截断」？</summary>
+          <div class="answer">
+            <p>Parallel 的老年代回收是整堆 STW 标记-压缩，工作量正比于全部存活对象；G1 以 Region 为单位，每次 STW 只疏散 Collection Set 里少量 Region 的存活对象，批量大小由停顿预测模型按预算决定，老年代工作用多次 Mixed GC 分批完成。要注意：G1 一旦回退到 Full GC，停顿同样按整堆存活量计算。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一个 8GB 堆、存活 6GB 的服务，为什么把堆加到 32GB 不能解决 G1 的 Full GC 停顿问题？</summary>
+          <div class="answer">
+            <p>停顿成本主要取决于本轮要处理的存活对象量。存活 6GB 时，无论堆多大，疏散和 Full GC 压缩都要处理这些活对象；更大的堆往往意味着并发标记周期更长、垃圾累积更多，一旦回退到 Full GC，需要处理的数据更多、停顿更久。加内存只是推迟问题，不能消除。</p>
+          </div>
+        </details>
+        <details>
+          <summary>用一句话说清 G1 的「预算」是什么？为什么它不是硬上限？</summary>
+          <div class="answer">
+            <p>预算指 <code>-XX:MaxGCPauseMillis</code>（默认 200ms），停顿预测模型据此估算每轮能疏散多少 Region。它是启发式的软目标：Humongous 分配、疏散失败（to-space exhausted）、并发标记跟不上、Mixed GC 预测失准以及 Full GC 回退都会击穿它；而且它不包含并发标记、Refine 线程、写屏障慢路径等带来的应用线程延迟。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="index.html">
+        <span class="dir">← 返回导读</span>
+        <span class="t">导读与阅读路线</span>
+      </a>
+      <a class="nav-card next" href="ch02.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《G1 知识梳理》图解版 · 第 1 篇 · 第 1 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>
