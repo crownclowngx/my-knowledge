@@ -1,0 +1,936 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 7 章 分代 ZGC（JDK 21+）：一次大升级 · ZGC 知识梳理</title>
+<meta name="description" content="第 7 章：分代 ZGC 的设计动因与实现——两代堆布局与页年龄、年轻代/老年代独立回收、读屏障与写屏障重新分工、精确双缓冲记忆集、就地老化与不额外预留空间的并发重定位，以及吞吐为什么能回来。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html" class="active" aria-current="page">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html">第 9 章</a>
+      <a href="ch10.html">第 10 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><a href="ch07.html" class="active" aria-current="page"><span class="num">07</span><span>分代 ZGC 大升级</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch09.html"><span class="num">09</span><span>代价、调优与排障</span></a></li>
+        <li><a href="ch10.html"><span class="num">10</span><span>实验、前沿与附录</span></a></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 3 篇 · 分代与选型</div>
+      <h1>第 7 章　分代 ZGC（JDK 21+）：一次大升级</h1>
+      <p class="lead">
+        前六章按当前分代 ZGC 的机制讲完了原理。这一章回头回答一个更根本的问题：为什么 ZGC 非要「分代」不可？
+        两代如何住在同一个堆里、指针和屏障如何重新分工、记忆集为什么做成双缓冲位图、搬家规则又做了哪些新取舍——
+        弄清楚这些，你才能真正理解相比单代 ZGC，它的吞吐和内存效率是怎么追回来的。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：进阶 → 架构</span>
+        <span class="chip">约 26 分钟</span>
+        <span class="chip">前置：第 4、5、6 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 7.1 ============ -->
+      <h2 id="s7-1"><span class="h-num">7.1</span><span class="h-text">单代 ZGC 的天花板：为什么非分代不可</span></h2>
+
+      <p>先回忆单代 ZGC（JDK 11–23）的回收方式：堆里所有对象混在一起，没有年轻代、老年代之分。每次 GC，不管对象是刚创建 1 毫秒的临时数组，还是已经活了 3 天的缓存，ZGC 都要把它们<strong>全部重新标记一遍</strong>；重定位阶段再从全堆的页里挑稀疏页来搬。</p>
+
+      <p>在「大多数对象朝生夕灭」的普通业务里，这非常不划算：</p>
+
+      <ul>
+        <li><strong>标记工作量与全堆存活集成正比：</strong>真正刚死掉的通常只是海量短命对象，但它们和几 GB 的老对象混在一起，每次都要把老对象图重新遍历一遍。</li>
+        <li><strong>回收每字节垃圾的代价更高：</strong>为了腾出一点年轻代垃圾，却扫描、可能还搬移了大量长寿对象。</li>
+        <li><strong>并发线程长期占着 CPU：</strong>单代 ZGC 要想维持低延迟，就得频繁做全堆周期，GC 线程和业务线程抢 CPU，吞吐自然比 G1 吃亏（JEP 333 的吞吐目标是相对 G1 下降不超过 15%；实际差距随堆、CPU 与负载变化，第 8 章会用实测数据展开）。</li>
+        <li><strong>堆余量与分配停滞风险更高：</strong>一整轮全堆标记 + 重定位期间，应用线程还在不停分配；堆越满、存活集越大，周期越长，越容易撞上 allocation stall。</li>
+      </ul>
+
+      <p>这正好撞上分代假说：<strong>绝大多数对象很快就会死，长寿对象只占少数</strong>。如果能只频繁回收「年轻代」，让老对象安安静静待在老年代、少被扫描少被搬，就能同时降低 CPU 开销、堆余量需求和分配停滞风险。这正是 JEP 439（Generational ZGC，JDK 21）的目标：</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">目标 · 延迟</span>
+          <h4>停顿仍不超过 1 ms</h4>
+          <p>保留单代 ZGC 的全部核心性质：并发标记、并发重定位、亚毫秒级 STW、几百 MB 到多 TB 的堆、极少手工调优。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">目标 · 成本</span>
+          <h4>更低 CPU、更少余量、更少 Stall</h4>
+          <p>只频繁回收年轻代，降低每回收一字节的 GC 开销；降低 allocation stall 风险、所需堆余量与 GC 的 CPU 开销。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">目标 · 免调优</span>
+          <h4>代大小、线程数、晋升年龄都不用配</h4>
+          <p>年轻代 / 老年代大小、GC 线程数、对象在年轻代停留多久，全部由 ZGC 动态自适应，不新增「新生代比例」这类旋钮。</p>
+        </div>
+      </div>
+
+      <p>JEP 439 给了一组很能说明问题的公开数据：在 Apache Cassandra 基准里，分代 ZGC 只需要非分代 ZGC 约 <strong>1/4 的堆</strong>，就能达到后者约 <strong>4 倍的吞吐</strong>，同时停顿仍保持在 1 ms 以下。这是特定基准的数据，不能直接套到每个应用上，但它点明了分代对 ZGC 的意义：<strong>从「延迟特化」变成大多数负载都能用的通用收集器</strong>。</p>
+
+      <div class="callout warn">
+        <span class="c-label">版本提醒：单代模式已经退场</span>
+        <p>JDK 21 时分代模式还要加 <code>-XX:+ZGenerational</code> 手动开启；JDK 23（JEP 474）改为默认并弃用单代；JDK 24（JEP 490）直接移除了非分代模式。今天用 JDK 25 / 27，<code>-XX:+UseZGC</code> 就是分代 ZGC。在网上看到「<code>-XX:+ZGenerational</code> 是必加参数」或老旧的单代参数，先对照年份。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 440" role="img" aria-label="单代与分代 ZGC 每轮回收工作量对比示意：单代每次都要整堆标记和整堆重定位；分代则频繁执行只处理年轻代的短 Minor 周期，偶尔执行包含年轻代与老年代的 Major 周期。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">每轮 GC 的工作量：单代 vs 分代（时间线为示意，非按比例）</text>
+
+            <!-- single gen row -->
+            <text x="24" y="76" font-size="12" font-weight="800" class="svg-red">单代 ZGC</text>
+            <text x="24" y="94" font-size="9.8" class="svg-muted">每轮都扫全堆</text>
+            <rect x="128" y="48" width="742" height="70" rx="10" class="svg-panel"/>
+            <rect x="136" y="58" width="330" height="32" rx="7" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="301" y="78" text-anchor="middle" font-size="10.4" class="svg-ink">Concurrent Mark：整堆（含大量长寿对象）</text>
+            <rect x="468" y="56" width="4" height="36" rx="2" fill="#ef4444"/>
+            <rect x="478" y="58" width="330" height="32" rx="7" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="643" y="78" text-anchor="middle" font-size="10.4" class="svg-ink">Concurrent Relocate：整堆存活对象</text>
+            <rect x="816" y="56" width="4" height="36" rx="2" fill="#ef4444"/>
+            <text x="136" y="108" font-size="10.2" class="svg-muted">每轮重复遍历、可能搬移老对象 → 大部分 GC 工作花在「不会死」的对象上</text>
+
+            <!-- generational row -->
+            <text x="24" y="178" font-size="12" font-weight="800" class="svg-teal">分代 ZGC</text>
+            <text x="24" y="196" font-size="9.8" class="svg-muted">小的多次 + 大的偶尔</text>
+            <rect x="128" y="150" width="742" height="70" rx="10" class="svg-panel"/>
+
+            <text x="192" y="144" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-teal">Minor</text>
+            <text x="314" y="144" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-teal">Minor</text>
+            <text x="436" y="144" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-teal">Minor</text>
+            <text x="612" y="144" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-amber">Major（偶尔）</text>
+            <text x="786" y="144" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-teal">Minor</text>
+
+            <!-- minor 1 -->
+            <rect x="136" y="160" width="112" height="48" rx="7" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".4"/>
+            <rect x="136" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <rect x="196" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <text x="165" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Mark</text>
+            <text x="165" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+            <text x="225" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Reloc</text>
+            <text x="225" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+
+            <!-- minor 2 -->
+            <rect x="258" y="160" width="112" height="48" rx="7" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".4"/>
+            <rect x="258" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <rect x="318" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <text x="287" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Mark</text>
+            <text x="287" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+            <text x="347" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Reloc</text>
+            <text x="347" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+
+            <!-- minor 3 -->
+            <rect x="380" y="160" width="112" height="48" rx="7" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".4"/>
+            <rect x="380" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <rect x="440" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <text x="409" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Mark</text>
+            <text x="409" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+            <text x="469" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Reloc</text>
+            <text x="469" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+
+            <!-- major -->
+            <rect x="502" y="160" width="220" height="48" rx="7" fill="#d97706" fill-opacity=".1" stroke="#d97706" stroke-opacity=".45"/>
+            <rect x="502" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <rect x="604" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <rect x="719" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <text x="550" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Y 段 + Mark 年轻代</text>
+            <text x="550" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">把 y→o 根交给 O 段</text>
+            <text x="661" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Mark / Reloc 老年代</text>
+            <text x="661" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">只在 O 段做引用/类卸载</text>
+
+            <!-- minor 4 -->
+            <rect x="732" y="160" width="108" height="48" rx="7" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".4"/>
+            <rect x="732" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <rect x="792" y="158" width="3" height="52" rx="1.5" fill="#ef4444"/>
+            <text x="761" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Mark</text>
+            <text x="761" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+            <text x="821" y="181" text-anchor="middle" font-size="8.8" class="svg-ink">Reloc</text>
+            <text x="821" y="196" text-anchor="middle" font-size="8.2" class="svg-muted">年轻代</text>
+
+            <text x="136" y="238" font-size="10.2" class="svg-muted">Minor 只标记与搬移年轻代（频繁、便宜）；Major 由 Y 段 + O 段组成（偶尔、偏贵）</text>
+
+            <!-- bottom cards -->
+            <rect x="24" y="264" width="414" height="128" rx="12" fill="#ef4444" fill-opacity=".06" stroke="#ef4444" stroke-opacity=".3"/>
+            <text x="42" y="290" font-size="11.4" font-weight="800" class="svg-red">单代 ZGC 的代价</text>
+            <text x="42" y="314" font-size="10.5" class="svg-ink2">• 每轮 GC 成本随全堆存活集增长，老对象反复被扫</text>
+            <text x="42" y="336" font-size="10.5" class="svg-ink2">• 并发线程长期占 CPU，吞吐与堆余量压力大</text>
+            <text x="42" y="358" font-size="10.5" class="svg-ink2">• 分配速率高、堆偏紧时更容易 Allocation Stall</text>
+            <text x="42" y="380" font-size="10.2" class="svg-muted">JEP 333：相对 G1 吞吐目标为下降不超过 15%</text>
+
+            <rect x="454" y="264" width="422" height="128" rx="12" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="472" y="290" font-size="11.4" font-weight="800" class="svg-teal">分代 ZGC 的收益来源</text>
+            <text x="472" y="314" font-size="10.5" class="svg-ink2">• 短命对象在年轻代里被便宜、频繁地回收</text>
+            <text x="472" y="336" font-size="10.5" class="svg-ink2">• 老对象少扫描、少搬移，Major 偶尔才发生</text>
+            <text x="472" y="358" font-size="10.5" class="svg-ink2">• 仍保持并发与亚毫秒停顿，代大小/线程/晋升全自动</text>
+            <text x="472" y="380" font-size="10.2" class="svg-muted">JEP 439 Cassandra 基准：1/4 堆、约 4 倍吞吐、停顿仍 &lt;1ms</text>
+
+            <text x="24" y="420" font-size="10" class="svg-muted">注：时间线长度仅表达工作量量级；实际 Minor / Major 的触发频率与停顿由负载、堆大小与分配速率决定。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-1</span>
+          <span>单代每轮「整堆扫描 + 整堆重定位」；分代把高频工作压缩成只处理年轻代的 Minor，Major 只在需要时收拾老年代。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.2 ============ -->
+      <h2 id="s7-2"><span class="h-num">7.2</span><span class="h-text">两代怎么住在同一个堆里：Region 的年龄与身份</span></h2>
+
+      <p>很多人第一次听到「分代 ZGC」，会以为 ZGC 终于像 G1 那样把堆划成固定的两大块，或者加了什么「新生代比例」参数。都不是。分代 ZGC 的堆仍然是同一批 <code>ZPage</code>（Region），只是<strong>每一页多了一个身份：属于年轻代还是老年代；年轻代页还多了一个年龄</strong>。</p>
+
+      <h3>页的年龄：从 Eden 一路晋升到 Old</h3>
+
+      <p>JDK 27 源码 <code>zPageAge.hpp</code> 里，页年龄枚举一共 16 档：</p>
+
+      <div class="codeblock"><code>// 简化自 JDK 27 src/hotspot/share/gc/z/zPageAge.hpp
+enum class ZPageAge : uint8_t {
+  eden,                    // 新对象分配页
+  survivor1, survivor2, ... survivor14,   // 每次 Minor 存活后年龄 +1
+  old                      // 老年代页
+};</code></div>
+
+      <p>最关键的三个规则：</p>
+
+      <ul>
+        <li><strong>新对象一律分配在年轻代（Eden 页）。</strong>包括大对象页：JEP 439 专门允许大对象先落在年轻代——因为页可以原地老化，不需要靠「一开始就塞进老年代」来逃避搬移。</li>
+        <li><strong>年龄记在「页」上，不在对象头里。</strong>Minor 回收后，一页如果没有被选去搬移，整页的年龄推进一档（Eden → Survivor1 → Survivor2 …），对象自身不动；到年龄阈值就整页晋升为 <code>old</code>。</li>
+        <li><strong>分代边界不是固定地址区间，而是页的身份。</strong>年轻代、老年代各占多少内存完全动态变化，没有 <code>-Xmn</code>、<code>-XX:NewRatio</code> 这类参数。日志里的 <code>Age Table</code> 就是按这些年龄统计存活与垃圾字节的。</li>
+      </ul>
+
+      <h3>晋升阈值：自动算出来的「活几岁进老年代」</h3>
+
+      <p>对象在年轻代待几轮才晋升，由 <code>-XX:ZTenuringThreshold</code> 控制；默认 <code>-1</code> 表示自动计算（这是一个诊断参数，手工设置时需先加 <code>-XX:+UnlockDiagnosticVMOptions</code>）。自动计算会综合三件事（源码 <code>ZGenerationYoung::compute_tenuring_threshold</code>）：</p>
+
+      <ul>
+        <li><strong>年龄表里存活量的衰减速度：</strong>越明显的「越老越不容易死」，越值得让对象在年轻代多待几轮、少晋升；</li>
+        <li><strong>年轻代存活量相对整个堆的占比：</strong>年轻代驻留很小时，把对象晋升到老年代省下的工作量有限，不如让阈值高一点；</li>
+        <li><strong>分配的垃圾量与 GC 回收量的比值：</strong>如果年轻代回收已经快追不上分配速度，就降低阈值、多晋升，让年轻代回收更快更轻，先追上分配再说。</li>
+      </ul>
+
+      <p>日志里会打印 <code>Using tenuring threshold: 1 (Computed)</code> 或 <code>... 2 (Computed)</code>——这个数字会随负载动态变化，不需要也不建议手工固定。</p>
+
+      <p>另外，年轻代和老年代各有自己的回收驱动线程（<code>ZDriverMinor</code> / <code>ZDriverMajor</code>）与工作线程池，日志启动段会分别打印 <code>GC Workers for Young Generation</code> 与 <code>GC Workers for Old Generation</code>。两者可以并发推进，但会共享同一个堆容量与 CPU 预算，需要协调（例如 Major 进行中会触发配套的 Minor，见 7.6）。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 450" role="img" aria-label="分代 ZGC 的页年龄流水线示意：新对象分配在年轻代 Eden 页，大对象页也在年轻代；年轻代页每次 Minor 存活后年龄加一，从 Eden 经 Survivor 到 Old；年轻页有三种去向：空页立即释放、稀疏页搬迁、密集页原地老化或晋升。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">两代共用一个堆：页有「代的身份」，年轻页有「年龄」</text>
+
+            <!-- heap split -->
+            <rect x="24" y="44" width="530" height="124" rx="12" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="40" y="68" font-size="11.6" font-weight="800" class="svg-teal">年轻代 Young（新对象一律分配在这里）</text>
+            <rect x="40" y="82" width="154" height="42" rx="8" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="117" y="100" text-anchor="middle" font-size="10.2" class="svg-ink">Eden 页</text>
+            <text x="117" y="115" text-anchor="middle" font-size="8.8" class="svg-muted">新分配对象</text>
+            <rect x="204" y="82" width="154" height="42" rx="8" fill="#0d9488" fill-opacity=".1" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="281" y="100" text-anchor="middle" font-size="10.2" class="svg-ink">Survivor1…14 页</text>
+            <text x="281" y="115" text-anchor="middle" font-size="8.8" class="svg-muted">活过一轮，年龄 +1</text>
+            <rect x="368" y="82" width="170" height="42" rx="8" fill="#7c3aed" fill-opacity=".1" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="453" y="100" text-anchor="middle" font-size="10.2" class="svg-ink">大对象页（Large）</text>
+            <text x="453" y="115" text-anchor="middle" font-size="8.8" class="svg-muted">也在年轻代，靠原地老化</text>
+            <text x="40" y="146" font-size="9.8" class="svg-ink2">代边界不是固定地址段：每页动态属于 Young 或 Old，页数随负载伸缩</text>
+            <text x="40" y="161" font-size="9.2" class="svg-muted">没有 -Xmn / -XX:NewRatio；日志 Age Table 按页年龄统计存活与垃圾</text>
+
+            <rect x="570" y="44" width="306" height="124" rx="12" fill="#d97706" fill-opacity=".07" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="586" y="68" font-size="11.6" font-weight="800" class="svg-amber">老年代 Old（长寿对象）</text>
+            <rect x="586" y="82" width="130" height="42" rx="8" fill="#d97706" fill-opacity=".13" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="651" y="100" text-anchor="middle" font-size="10.2" class="svg-ink">old 页</text>
+            <text x="651" y="115" text-anchor="middle" font-size="8.8" class="svg-muted">只在 Major 的 O 段回收</text>
+            <rect x="728" y="82" width="132" height="42" rx="8" fill="#d97706" fill-opacity=".09" stroke="#d97706" stroke-opacity=".3"/>
+            <text x="794" y="100" text-anchor="middle" font-size="10.2" class="svg-ink">页一对记忆集位图</text>
+            <text x="794" y="115" text-anchor="middle" font-size="8.8" class="svg-muted">记录 old→young 字段</text>
+            <text x="586" y="146" font-size="9.8" class="svg-ink2">老对象不再每轮被扫、被搬</text>
+            <text x="586" y="161" font-size="9.2" class="svg-muted">直到 Major 的 O 段才处理非强引用、类卸载</text>
+
+            <!-- age pipeline -->
+            <text x="24" y="202" font-size="11.6" font-weight="800" class="svg-ink">页年龄流水线（ZPageAge：15 档年轻年龄 + old）</text>
+            <rect x="24" y="216" width="112" height="44" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="80" y="236" text-anchor="middle" font-size="9.8" class="svg-ink">eden</text>
+            <text x="80" y="250" text-anchor="middle" font-size="8.4" class="svg-muted">新分配</text>
+            <path d="M138 238 L160 238" class="svg-line" stroke-width="1.4" marker-end="url(#arr7)"/>
+            <rect x="162" y="216" width="104" height="44" rx="8" fill="#0d9488" fill-opacity=".1" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="214" y="236" text-anchor="middle" font-size="9.8" class="svg-ink">survivor1</text>
+            <text x="214" y="250" text-anchor="middle" font-size="8.4" class="svg-muted">活过 1 轮</text>
+            <path d="M268 238 L290 238" class="svg-line" stroke-width="1.4" marker-end="url(#arr7)"/>
+            <rect x="292" y="216" width="104" height="44" rx="8" fill="#0d9488" fill-opacity=".1" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="344" y="236" text-anchor="middle" font-size="9.8" class="svg-ink">survivor2</text>
+            <text x="344" y="250" text-anchor="middle" font-size="8.4" class="svg-muted">活过 2 轮</text>
+            <text x="410" y="242" text-anchor="middle" font-size="10.2" class="svg-muted">…</text>
+            <path d="M426 238 L448 238" class="svg-line" stroke-width="1.4" marker-end="url(#arr7)"/>
+            <rect x="450" y="216" width="118" height="44" rx="8" fill="#0d9488" fill-opacity=".1" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="509" y="236" text-anchor="middle" font-size="9.8" class="svg-ink">survivor14</text>
+            <text x="509" y="250" text-anchor="middle" font-size="8.4" class="svg-muted">最老年轻页</text>
+            <path d="M570 238 L592 238" class="svg-line" stroke-width="1.4" marker-end="url(#arr7)"/>
+            <rect x="594" y="216" width="282" height="44" rx="8" fill="#d97706" fill-opacity=".13" stroke="#d97706" stroke-opacity=".45"/>
+            <text x="735" y="236" text-anchor="middle" font-size="9.8" class="svg-ink">old（达到 tenuring threshold → 晋升）</text>
+            <text x="735" y="250" text-anchor="middle" font-size="8.4" class="svg-muted">默认动态计算：Using tenuring threshold: N (Computed)</text>
+
+            <!-- three fates -->
+            <text x="24" y="296" font-size="11.6" font-weight="800" class="svg-ink">一次 Minor 里，年轻页的三种去向</text>
+            <rect x="24" y="310" width="272" height="84" rx="10" class="svg-panel"/>
+            <text x="38" y="332" font-size="10.6" font-weight="700" class="svg-ink">① 空页（全死）</text>
+            <text x="38" y="352" font-size="9.8" class="svg-ink2">标记阶段就确定没有存活 → 立即回收</text>
+            <text x="38" y="370" font-size="9.8" class="svg-ink2">不搬任何对象，整页归还分配器</text>
+
+            <rect x="310" y="310" width="272" height="84" rx="10" class="svg-panel"/>
+            <text x="324" y="332" font-size="10.6" font-weight="700" class="svg-violet">② 稀疏页（垃圾多）</text>
+            <text x="324" y="352" font-size="9.8" class="svg-ink2">选入疏散集：复制存活对象到新页</text>
+            <text x="324" y="370" font-size="9.8" class="svg-ink2">新页按目的代/年龄落位，旧页腾空</text>
+
+            <rect x="596" y="310" width="280" height="84" rx="10" class="svg-panel"/>
+            <text x="610" y="332" font-size="10.6" font-weight="700" class="svg-amber">③ 密集页 / 大对象页</text>
+            <text x="610" y="352" font-size="9.8" class="svg-ink2">不选中 → flip age 原地老化一档</text>
+            <text x="610" y="370" font-size="9.8" class="svg-ink2">到阈值整页原地晋升 Old（对象不动）</text>
+
+            <text x="24" y="424" font-size="10" class="svg-muted">依据 JEP 439 设计说明与 JDK 27 源码 zPageAge.hpp；大对象页不可搬移（not relocatable），同样通过原地老化晋升。</text>
+
+            <defs>
+              <marker id="arr7" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 0 L10 5 L0 10 z" fill="#94a3b8"/>
+              </marker>
+            </defs>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-2</span>
+          <span>两代共用一个堆：新对象进年轻代 Eden 页，年龄记在页上；稀疏页搬移，密集页与大对象页原地老化 / 晋升。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.3 ============ -->
+      <h2 id="s7-3"><span class="h-num">7.3</span><span class="h-text">屏障重新分工：读屏障减负，写屏障上岗</span></h2>
+
+      <p>第 3、4 章已经拆过单代与分代 ZGC 的指针和屏障。这里从<strong>设计取舍</strong>的角度把分代 ZGC 的屏障再串一遍——这是 JEP 439 最核心的改动，也是它吞吐能回来、但代码复杂度显著上升的原因。</p>
+
+      <h3>同一根指针，要同时记录两代的状态</h3>
+
+      <p>单代 ZGC 只要记录「堆里对象是否已标记、引用是否已重映射」一套状态，4 个元数据位就够。分代后年轻代、老年代可以独立标记、独立重定位，各自都需要奇偶轮换的颜色；再加上需要追踪跨代引用，16 位元数据位被排得满满当当（JDK 27 <code>zAddress.hpp</code>）：</p>
+
+      <div class="codeblock"><code>// 高位：对象地址；低 16 位：元数据（bit 15 → bit 0）
+// RRRR  (4)  重映射位：年轻/老年代奇偶的四种组合（one-hot）
+// MM    (2)  老年代标记位（偶/奇）
+// mm    (2)  年轻代标记位（偶/奇）
+// FF    (2)  终结器标记位（偶/奇）
+// rr    (2)  记忆集位（偶/奇：字段是否已在本轮被写屏障记录）
+// 0000  (4)  保留</code></div>
+
+      <p>不同屏障只看自己关心的位：<strong>Load 只看 RRRR；Mark 看 RRRR 加标记位；Store 再看 RRRR、标记位和 rr，并给新值着色</strong>。第 4 章的表已经把三类屏障的职责列全，这里重点看「为什么职责要这么分」。</p>
+
+      <h3>读屏障只做两件事：去色 + 修复过期地址</h3>
+
+      <ul>
+        <li><strong>去色：</strong>堆里的引用是带元数据位的彩色指针 <code>zpointer</code>，不能直接解引用；读屏障把元数据位去掉，还原成栈上/寄存器里可直接用的无色指针 <code>zaddress</code>。在 x64 上，这可以和「颜色是否需要处理」的检查合并成一次移位。</li>
+        <li><strong>修复：</strong>如果引用指向的对象已经被搬走（地址过期），进慢路径查页侧转发表，把新地址 CAS 写回原字段完成自愈（第 5 章）。</li>
+        <li><strong>不再做标记。这是与单代 ZGC 最大的差别。</strong>单代 ZGC 没有写屏障，只能在读屏障慢路径里顺便标记被读到的对象；分代 ZGC 把标记整体挪去了写屏障。</li>
+      </ul>
+
+      <h3>写屏障接手三件事，并用「融合快路径 + 缓冲」压低成本</h3>
+
+      <ul>
+        <li><strong>给新值上色：</strong>应用把无色引用 <code>v</code> 写入字段时，写屏障给它加上 store-good 颜色，变成堆内合法的彩色引用。</li>
+        <li><strong>SATB 标记记账：</strong>并发标记期间，字段的旧值一旦被覆盖，就可能断掉一条「标记开始时仍然可达」的路径。写屏障在字段本轮<strong>第一次</strong>被写时，把旧值报告给 GC（进标记队列 / 标记栈），由 GC 线程继续遍历。这就是 SATB（Snapshot-At-The-Beginning，开始时快照）。</li>
+        <li><strong>跨代记忆集记账：</strong>如果被写的是老年代对象里的字段，就把<strong>字段地址</strong>记入所在老年代页的活跃位图（7.4 节细讲），供下一次年轻代回收把 old→young 引用当根扫描，并顺手修掉老引用里过期的年轻代地址。</li>
+      </ul>
+
+      <p>写操作比读操作少（Oracle dev.java 给的典型比例约 80% 读 / 20% 写），但写屏障的三件事如果各自做一遍检查也很贵。分代 ZGC 用了四个优化：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">优化 1 · 融合检查</span>
+          <h4>一次快路径同时判断 SATB 与记忆集</h4>
+          <p>两件事都遵循「每字段每轮只记一次」（act-once）：靠指针里的标记位与 <code>rr</code> 位，快路径一次位运算就能判断「旧值是否可能未标记」「这个老字段是否还没记进记忆集」。任一不满足，才走慢路径。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">优化 2 · 写屏障缓冲</span>
+          <h4>快路径 → 中路径 buffer → 慢路径 C++</h4>
+          <p>介于快路径和 C++ 慢路径之间有一条 JIT 生成的中路径：把「旧值 + 字段地址」先写进线程本地 store barrier buffer 就返回；缓冲区满了才统一调 C++ 慢路径处理。把昂贵的跨界调用摊薄。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">优化 3 · 屏障打补丁</span>
+          <h4>patch_barriers：把全局颜色编进指令</h4>
+          <p>屏障检查用的 good / bad 颜色通常来自全局变量；阶段切换后，ZGC 在方法首次调用时修补已 JIT 编译屏障里的立即数（barrier patching），避免每次屏障都去解引用全局变量。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">优化 4 · 为什么标记放写屏障</span>
+          <h4>读多写少，让热路径最轻</h4>
+          <p>读屏障在几乎每次引用读取时都执行，必须极简；写次数少，且分代本来就要求写屏障维护记忆集。把 SATB 标记并入写屏障，让读屏障只剩「去色 + 修复」，整体更划算。</p>
+        </div>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 470" role="img" aria-label="分代 ZGC 读屏障与写屏障职责分工示意：低 16 位元数据中 RRRR 是重映射位、MM 老年代标记位、mm 年轻代标记位、FF 终结器位、rr 记忆集位；读屏障负责去色与修复被移动对象地址，不做标记；写屏障负责给新值上色、SATB 报告旧值、维护老到年轻记忆集，并通过融合快路径、写屏障缓冲与屏障补丁降低开销。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">分代 ZGC 的屏障分工：读屏障减负，写屏障三合一</text>
+
+            <!-- pointer bits -->
+            <text x="24" y="52" font-size="10.4" class="svg-muted">低 16 位元数据（高位为地址）</text>
+            <rect x="250" y="38" width="112" height="26" rx="6" fill="#7c3aed" fill-opacity=".16" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="306" y="56" text-anchor="middle" font-size="10" class="svg-ink">RRRR 重映射</text>
+            <rect x="368" y="38" width="84" height="26" rx="6" fill="#d97706" fill-opacity=".16" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="410" y="56" text-anchor="middle" font-size="10" class="svg-ink">MM 老标记</text>
+            <rect x="458" y="38" width="84" height="26" rx="6" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="500" y="56" text-anchor="middle" font-size="10" class="svg-ink">mm 小标记</text>
+            <rect x="548" y="38" width="74" height="26" rx="6" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="585" y="56" text-anchor="middle" font-size="10" class="svg-ink">FF 终结</text>
+            <rect x="628" y="38" width="74" height="26" rx="6" fill="#059669" fill-opacity=".14" stroke="#059669" stroke-opacity=".45"/>
+            <text x="665" y="56" text-anchor="middle" font-size="10" class="svg-ink">rr 记忆集</text>
+            <rect x="708" y="38" width="70" height="26" rx="6" class="svg-panel"/>
+            <text x="743" y="56" text-anchor="middle" font-size="10" class="svg-muted">0000</text>
+            <text x="24" y="86" font-size="9.8" class="svg-ink2">Load 检查：RRRR ｜ Mark 检查：RRRR + MM + mm + FF ｜ Store 检查：RRRR + MM + mm + FF + rr，并给新值着色</text>
+
+            <!-- Load barrier card -->
+            <rect x="24" y="104" width="414" height="218" rx="14" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="120" y="130" font-size="13" font-weight="800" class="svg-teal">Load Barrier · 读屏障</text>
+            <text x="44" y="152" font-size="10" class="svg-muted">应用线程读取堆里的引用字段 / 数组元素时</text>
+            <rect x="44" y="164" width="374" height="38" rx="8" class="svg-panel"/>
+            <text x="58" y="188" font-size="10.4" class="svg-ink">① 去色：彩色指针 zpointer → 无色 zaddress</text>
+            <rect x="44" y="210" width="374" height="50" rx="8" class="svg-panel"/>
+            <text x="58" y="231" font-size="10.4" class="svg-ink">② 地址过期（对象已搬走）→ 查转发表</text>
+            <text x="58" y="248" font-size="9.8" class="svg-ink2">　 取新地址 + CAS 写回字段完成自愈</text>
+            <rect x="44" y="268" width="374" height="38" rx="8" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".35"/>
+            <text x="58" y="292" font-size="10.4" class="svg-red">③ 不做标记：快路径只有移位 / 检查</text>
+
+            <!-- Store barrier card -->
+            <rect x="456" y="104" width="420" height="218" rx="14" fill="#7c3aed" fill-opacity=".07" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="552" y="130" font-size="13" font-weight="800" class="svg-violet">Store Barrier · 写屏障</text>
+            <text x="476" y="152" font-size="10" class="svg-muted">应用线程执行 obj.f = v（写引用字段）时</text>
+            <rect x="476" y="164" width="380" height="34" rx="8" class="svg-panel"/>
+            <text x="490" y="186" font-size="10.4" class="svg-ink">① 给新值染 store-good 色（无色 → 彩色）</text>
+            <rect x="476" y="204" width="380" height="34" rx="8" class="svg-panel"/>
+            <text x="490" y="226" font-size="10.4" class="svg-ink">② SATB：首次覆盖时报告旧值给标记</text>
+            <rect x="476" y="244" width="380" height="34" rx="8" class="svg-panel"/>
+            <text x="490" y="266" font-size="10.4" class="svg-ink">③ 老年代字段 → 字段地址记入记忆集位图</text>
+            <text x="476" y="302" font-size="9.8" class="svg-muted">快路径（融合检查）→ 中路径 store buffer → 慢路径 C++ 批处理</text>
+
+            <!-- bottom takeaway -->
+            <rect x="24" y="338" width="852" height="92" rx="12" class="svg-panel"/>
+            <text x="42" y="362" font-size="11" font-weight="800" class="svg-ink">为什么这样分？读多写少 + 写屏障本就要维护跨代引用</text>
+            <text x="42" y="384" font-size="10.4" class="svg-ink2">• 读操作约为写操作的 4 倍（约 80 / 20）→ 让最热的读路径只负责「去色 + 修复」，把标记与跨代记账交给较少执行的写操作。</text>
+            <text x="42" y="404" font-size="10.4" class="svg-ink2">• SATB + 指针标记位保证漏标不会发生；染色 + rr 位让写屏障的 SATB / 记忆集具备「每字段每轮只记一次」的 act-once 性质。</text>
+            <text x="42" y="422" font-size="9.8" class="svg-muted">• 阶段切换后通过 barrier patching 在方法首次调用时修补已编译屏障里的颜色立即数；store buffer 把慢路径的跨界调用摊薄。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-3</span>
+          <span>读屏障只负责去色与修复；写屏障用融合快路径完成上色、SATB 与记忆集记账，中路径缓冲、慢路径 C++ 兜底。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout key">
+        <span class="c-label">一句话记住分代 ZGC 的屏障</span>
+        <p><strong>读屏障管「地址对不对」，写屏障管「颜色、快照与账本」。</strong>读屏障不再标记，所以它能被压到极简；写屏障虽然更重，但只出现在写操作上，而且有融合快路径、store buffer 和屏障打补丁三层减负。</p>
+      </div>
+
+      <!-- ============ 7.4 ============ -->
+      <h2 id="s7-4"><span class="h-num">7.4</span><span class="h-text">精确双缓冲记忆集：老年代 → 年轻代的账本</span></h2>
+
+      <p>分代回收最关键的跨代问题是：<strong>年轻代回收时只访问年轻代页，但老年代对象的字段里可能指向年轻代对象</strong>。这些 old→young 引用有两个用途：</p>
+
+      <ul>
+        <li><strong>作为 GC 标记的根：</strong>某个年轻对象可能只被一个老对象引用；如果年轻代回收不把这条引用当根，就会把活对象误判为垃圾。</li>
+        <li><strong>修掉老年代里的过期引用：</strong>年轻代回收会搬走年轻对象，但不会主动扫描整个老年代去改指针；老字段里留下的旧地址必须被找到并重映射。</li>
+      </ul>
+
+      <p>记录「老年代里哪些字段可能指向年轻代」的数据结构就是<strong>记忆集（Remembered Set）</strong>。分代 ZGC 没有用 G1 那种 512 字节一格的卡表（card table），而是给<strong>每个老年代页</strong>配了一对位图：</p>
+
+      <ul>
+        <li><strong>精确到字段槽位：</strong>源码 <code>zRememberedSet.inline.hpp</code> 里，每个 bit 对应一个可能的 <code>oop*</code> 地址（64 位下每 8 字节一个槽位）。一位置位，就代表「这个地址的字段值得检查」。</li>
+        <li><strong>双缓冲：</strong>每个位图有 <code>current</code> 与 <code>previous</code> 两份。应用线程通过写屏障只往 <code>current</code> 置位；GC 扫描时只读 <code>previous</code>。</li>
+        <li><strong>Pause Mark Start 原子交换：</strong>每次年轻代回收开始时，两份位图指针原子交换——原来的 <code>current</code> 冻结成 GC 要读的 <code>previous</code>，原来的 <code>previous</code> 清空后变成新的 <code>current</code> 供应用线程写入。交换只是指针级别，不需要停世界清空整张位图。</li>
+      </ul>
+
+      <p>一笔记忆集记录是怎么产生的？看应用线程执行 <code>oldObj.f = youngObj</code> 的那一刻（处于年轻代标记/回收周期内）：</p>
+
+      <ol>
+        <li>写屏障快路径检查：旧值是否已标记（SATB）？该字段是否已经记过（<code>rr</code> 位）？只要有一项没满足，就进中路径 / 慢路径。</li>
+        <li>慢路径把<strong>被写字段的地址</strong>（不是对象地址，更不是新值）映射成位图下标（<code>offset / oopSize</code>），在当前位图置位。注意它只对老年代字段这么做，年轻代字段不需要记。</li>
+        <li>慢路径给新指针染上带记忆集状态的颜色；之后同一轮里再写这个字段，快路径从 <code>rr</code> 位就能看出「本轮已经记过」，直接跳过——这就是记忆集维护的 act-once。</li>
+      </ol>
+
+      <p>GC 扫描 <code>previous</code> 位图时，会把置位的字段地址逐个读出当前字段值，再做两件事：作为根继续标记年轻代对象；把指向已搬移年轻对象的过期地址修正。注意：<strong>位图只保证不漏，不保证位图里的字段现在真的指向年轻代</strong>——它可能后来被改成了 null 或老对象，所以 GC 扫描时必须读字段当前值来过滤，这也是 JEP 439 特意说明的「慢路径不按写入值过滤」的原因。</p>
+
+      <h3>和卡表比，双缓冲位图省在哪？</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>G1 风格卡表（card table）</th><th>分代 ZGC 双缓冲记忆集</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>粒度</td>
+              <td>1 字节对应约 512 字节堆区域（卡）；只知道「这片区域脏了」</td>
+              <td>1 bit 对应 1 个 8 字节引用槽位；直接知道「哪个字段被写过」</td>
+            </tr>
+            <tr>
+              <td>写屏障</td>
+              <td>弄脏卡字节，通常需要内存栅栏；GC 扫描整张卡里的所有字段，再过滤</td>
+              <td>位图置位（relaxed 原子操作）；应用与 GC 分别操作不同位图，不需要全局写栅栏</td>
+            </tr>
+            <tr>
+              <td>清空与切换</td>
+              <td>清理 / 重建卡表需要协调，常见做法带一定停顿或并发清理成本</td>
+              <td>年轻代开始时原子交换 current / previous，GC 读完 previous 后清理，与 mutator 并行</td>
+            </tr>
+            <tr>
+              <td>空间开销</td>
+              <td>卡表很小（堆的 1/512 量级）</td>
+              <td>按 8 字节槽位 1 bit 算，一张位图约占页大小 1.56%，一对约 3.125%（仅老年代页需要；属 C 堆元数据）</td>
+            </tr>
+            <tr>
+              <td>扫描精度</td>
+              <td>粗粒度：要扫描整张卡覆盖范围并访问对象布局</td>
+              <td>精确到字段地址：GC 只处理置位的字段，过滤成本低</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 490" role="img" aria-label="分代 ZGC 双缓冲记忆集示意：每个老年代页有一对位图，current 位图由应用线程的写屏障置位，previous 位图由 GC 只读扫描；年轻代回收的 Pause Mark Start 暂停中原子交换两份位图。每个 bit 对应一个 8 字节引用槽位，rr 位保证每字段每轮只记一次。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">精确双缓冲记忆集：应用写 current，GC 读 previous，暂停里只做原子交换</text>
+
+            <!-- old page with fields -->
+            <rect x="24" y="46" width="410" height="160" rx="12" class="svg-panel"/>
+            <text x="40" y="70" font-size="11.2" font-weight="800" class="svg-ink">老年代页（Old Region）</text>
+            <!-- objects -->
+            <rect x="40" y="84" width="112" height="46" rx="8" fill="#d97706" fill-opacity=".12" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="96" y="102" text-anchor="middle" font-size="9.6" class="svg-ink">老对象 A</text>
+            <text x="96" y="118" text-anchor="middle" font-size="8.6" class="svg-muted">字段标为 ○普通 □引用</text>
+            <rect x="164" y="84" width="122" height="46" rx="8" fill="#d97706" fill-opacity=".12" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="225" y="102" text-anchor="middle" font-size="9.6" class="svg-ink">老对象 B</text>
+            <rect x="176" y="108" width="18" height="14" rx="3" fill="#0d9488" fill-opacity=".65"/>
+            <rect x="202" y="108" width="18" height="14" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="228" y="108" width="18" height="14" rx="3" fill="#0d9488" fill-opacity=".65"/>
+            <rect x="252" y="108" width="18" height="14" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="298" y="84" width="120" height="46" rx="8" fill="#d97706" fill-opacity=".12" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="358" y="102" text-anchor="middle" font-size="9.6" class="svg-ink">老对象 C</text>
+            <text x="358" y="118" text-anchor="middle" font-size="8.6" class="svg-muted">（可能全是垃圾）</text>
+            <text x="40" y="152" font-size="9.8" class="svg-ink2">写屏障记的是「字段地址」，不是对象地址：字段 B[0] 被写 → 对应一个 bit 置 1</text>
+            <rect x="40" y="164" width="378" height="30" rx="7" fill="#059669" fill-opacity=".1" stroke="#059669" stroke-opacity=".35"/>
+            <text x="52" y="183" font-size="9.6" class="svg-ink2">绿色字段 = 本轮被写入过、已记入 current 位图；灰色 = 未记</text>
+
+            <!-- bitmaps -->
+            <text x="466" y="56" font-size="10.4" font-weight="800" class="svg-ink">每个老年代页一对位图（1 bit / 8 字节槽位）</text>
+
+            <!-- previous grid -->
+            <rect x="466" y="68" width="410" height="58" rx="10" fill="#2563eb" fill-opacity=".07" stroke="#2563eb" stroke-opacity=".35"/>
+            <text x="480" y="88" font-size="10.2" class="svg-blue">previous 位图（GC 只读扫描）</text>
+            <g font-size="9.4" font-family="monospace">
+              <rect x="480" y="96" width="34" height="20" rx="4" class="svg-panel"/><text x="497" y="110" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="516" y="96" width="34" height="20" rx="4" class="svg-panel"/><text x="533" y="110" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="552" y="96" width="34" height="20" rx="4" fill="#2563eb" fill-opacity=".3"/><text x="569" y="110" text-anchor="middle" class="svg-ink">1</text>
+              <rect x="588" y="96" width="34" height="20" rx="4" class="svg-panel"/><text x="605" y="110" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="624" y="96" width="34" height="20" rx="4" class="svg-panel"/><text x="641" y="110" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="660" y="96" width="34" height="20" rx="4" fill="#2563eb" fill-opacity=".3"/><text x="677" y="110" text-anchor="middle" class="svg-ink">1</text>
+              <rect x="696" y="96" width="34" height="20" rx="4" class="svg-panel"/><text x="713" y="110" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="732" y="96" width="34" height="20" rx="4" class="svg-panel"/><text x="749" y="110" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="768" y="96" width="34" height="20" rx="4" fill="#2563eb" fill-opacity=".3"/><text x="785" y="110" text-anchor="middle" class="svg-ink">1</text>
+              <rect x="804" y="96" width="34" height="20" rx="4" class="svg-panel"/><text x="821" y="110" text-anchor="middle" class="svg-muted">0</text>
+            </g>
+
+            <!-- swap arrow -->
+            <rect x="466" y="136" width="410" height="28" rx="8" fill="#7c3aed" fill-opacity=".1" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="671" y="154" text-anchor="middle" font-size="9.8" class="svg-violet">Pause Mark Start：原子交换两份位图指针（O(1) 级）</text>
+
+            <!-- current grid -->
+            <rect x="466" y="172" width="410" height="58" rx="10" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="480" y="192" font-size="10.2" class="svg-teal">current 位图（应用线程写屏障置位）</text>
+            <g font-size="9.4" font-family="monospace">
+              <rect x="480" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="497" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="516" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="533" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="552" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="569" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="588" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="605" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="624" y="200" width="34" height="20" rx="4" fill="#0d9488" fill-opacity=".3"/><text x="641" y="214" text-anchor="middle" class="svg-ink">1</text>
+              <rect x="660" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="677" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="696" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="713" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="732" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="749" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="768" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="785" y="214" text-anchor="middle" class="svg-muted">0</text>
+              <rect x="804" y="200" width="34" height="20" rx="4" class="svg-panel"/><text x="821" y="214" text-anchor="middle" class="svg-muted">0</text>
+            </g>
+
+            <!-- handoff note -->
+            <rect x="24" y="222" width="852" height="78" rx="10" class="svg-panel"/>
+            <text x="40" y="246" font-size="10.6" class="svg-ink2">① 交换后：GC 扫描旧的 current（现在是 previous，蓝色 1），把它当根标记年轻代、并顺手修正老字段里的过期年轻代引用；</text>
+            <text x="40" y="266" font-size="10.6" class="svg-ink2">② 同时：应用线程继续向新的 current（绿色）写入并置位，互不干扰；GC 读完 previous 后清理它，下一轮交换后它就是新的 current；</text>
+            <text x="40" y="286" font-size="10.6" class="svg-ink2">③ 过滤：位图只表示「可能指向年轻代」，GC 扫描字段时要读当前值；若已改为 null / 老对象则跳过。</text>
+
+            <!-- why precise -->
+            <rect x="24" y="316" width="416" height="132" rx="12" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="40" y="340" font-size="11" font-weight="800" class="svg-teal">为什么用位图而不是卡表</text>
+            <text x="40" y="362" font-size="10.2" class="svg-ink2">• 精确到 8 字节字段槽位：GC 只处理被写过的字段，不扫整卡</text>
+            <text x="40" y="382" font-size="10.2" class="svg-ink2">• 双缓冲：应用与 GC 操作不同位图，不需要全局写栅栏</text>
+            <text x="40" y="402" font-size="10.2" class="svg-ink2">• 交换与清理不需要 STW；交换只是位图指针原子切换</text>
+            <text x="40" y="422" font-size="10.2" class="svg-ink2">• 代价：一对位图约占老年代页的 3.125%（原生内存）</text>
+
+            <rect x="454" y="316" width="422" height="132" rx="12" fill="#d97706" fill-opacity=".06" stroke="#d97706" stroke-opacity=".35"/>
+            <text x="470" y="340" font-size="11" font-weight="800" class="svg-amber">act-once 靠什么保证</text>
+            <text x="470" y="362" font-size="10.2" class="svg-ink2">• 指针里的 rr 位记录「该字段本轮是否已记入记忆集」</text>
+            <text x="470" y="382" font-size="10.2" class="svg-ink2">• 首次写入某老字段：慢路径置位 current + 改新值颜色</text>
+            <text x="470" y="402" font-size="10.2" class="svg-ink2">• 同一轮后续写入：快路径看到 rr 已就绪，直接通过</text>
+            <text x="470" y="422" font-size="10.2" class="svg-ink2">• SATB 标记也复用这套 act-once 思想（按标记位判断）</text>
+
+            <text x="24" y="474" font-size="10" class="svg-muted">依据 JEP 439「Double-buffered remembered sets」与 JDK 27 源码 zRememberedSet.hpp / zRememberedSet.inline.hpp；位图内容为示意。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-4</span>
+          <span>双缓冲记忆集：current 给应用写、previous 给 GC 读，Pause Mark Start 只做位图指针原子交换；粒度精确到 8 字节字段槽位。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.5 ============ -->
+      <h2 id="s7-5"><span class="h-num">7.5</span><span class="h-text">搬家规则：就地老化、疏散集与「不额外预留堆」</span></h2>
+
+      <p>分代之后，两个代的「选区策略」并不一样，但共用一套按页挑疏散对象的框架（源码 <code>ZRelocationSetSelector</code>）。核心思路：把待回收的存活页按存活字节从少到多排序，依次尝试加入候选疏散集，看「搬多少页、能腾出多少页」的收益是否超过门槛。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>代</th><th>选择门槛（JDK 27 默认）</th><th>没被选中的页怎么办</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>年轻代</td>
+              <td><code>-XX:ZYoungCompactionLimit=25.0</code>：年轻页疏散的收益 / 碎片门槛</td>
+              <td><strong>原地老化</strong>：整页年龄 +1（flip age）；达到 tenuring threshold 就<strong>原地晋升</strong>为 old 页，对象不移动，并把页内字段补记入记忆集</td>
+            </tr>
+            <tr>
+              <td>老年代</td>
+              <td><code>-XX:ZFragmentationLimit=5.0</code>：老年代页的碎片 / 收益门槛</td>
+              <td>留在老年代原处，继续等垃圾比例上升；老年代没有「年龄」可涨</td>
+            </tr>
+            <tr>
+              <td>空页</td>
+              <td>标记后存活为 0</td>
+              <td>不等疏散，直接整页释放回页分配器（Minor / Major 都会批量回收空页）</td>
+            </tr>
+            <tr>
+              <td>大对象页</td>
+              <td>源码中 <code>selectable() == false</code>：不参与疏散</td>
+              <td>不搬移；年轻代大对象页同样靠原地老化 / 整页晋升进入老年代，死了就整页释放</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>你可能会问：<strong>并发重定位往哪里搬？不是需要预留一倍的 to-space（目标空间）吗？</strong>分代 ZGC 的答案是「不完全需要」。因为它是<strong>先标记、后重定位</strong>的两阶段设计：标记结束时已经知道了每个页的存活对象和大小，重定位可以按页分区并行进行；一旦某个源页里的存活对象全部搬完，这个源页立刻就可以被重新用作目标页或应用线程的分配页。即使堆里一块空闲页都没有，ZGC 也可以把对象压缩进「正在被疏散的页」腾出的空间里。JEP 439 把这称为 <em>Relocations without additional heap memory</em>。</p>
+
+      <p>当然，工程上仍会为 GC 工作线程预留少量目标页余量（源码 <code>ZHeuristics::relocation_headroom()</code>：每个 NUMA 节点按并发线程数预留小页，再共享一块中页），避免工作线程抢占目标页时被迫把对象原地复制（in-place relocation）。这也是第 9 章「堆余量」来源的一部分。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 460" role="img" aria-label="分代 ZGC 疏散集选择与页去向示意：空页直接释放；稀疏年轻页被选中，复制存活对象后旧页腾空；密集年轻页与大对象页不搬移，原地老化一档或原地晋升老年代。老年代稀疏页按碎片门槛选入疏散集，密集页留在原处。源页搬空后其空间立即可复用为目标页或分配页。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">选区与去向：谁被搬、谁原地变老、谁直接释放</text>
+
+            <!-- young left -->
+            <rect x="24" y="46" width="500" height="250" rx="14" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="40" y="70" font-size="11.6" font-weight="800" class="svg-teal">年轻代页（Minor 时按密度选择）</text>
+
+            <!-- page 1 empty -->
+            <rect x="40" y="82" width="108" height="86" rx="9" fill="#94a3b8" fill-opacity=".16" stroke="#94a3b8" stroke-opacity=".45"/>
+            <text x="94" y="104" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">空页</text>
+            <text x="94" y="122" text-anchor="middle" font-size="8.8" class="svg-muted">存活 0%</text>
+            <text x="94" y="142" text-anchor="middle" font-size="8.8" class="svg-ink2">不搬，</text>
+            <text x="94" y="155" text-anchor="middle" font-size="8.8" class="svg-ink2">直接释放</text>
+
+            <!-- page 2 sparse -->
+            <rect x="160" y="82" width="108" height="86" rx="9" class="svg-panel"/>
+            <text x="214" y="104" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">稀疏页</text>
+            <rect x="176" y="114" width="76" height="10" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="176" y="114" width="24" height="10" rx="3" fill="#2563eb" fill-opacity=".65"/>
+            <text x="214" y="140" text-anchor="middle" font-size="8.8" class="svg-muted">垃圾多、存活少</text>
+            <text x="214" y="156" text-anchor="middle" font-size="8.8" class="svg-violet">选入疏散集</text>
+
+            <!-- page 3 dense -->
+            <rect x="280" y="82" width="108" height="86" rx="9" class="svg-panel"/>
+            <text x="334" y="104" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">密集页</text>
+            <rect x="296" y="114" width="76" height="10" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="296" y="114" width="65" height="10" rx="3" fill="#2563eb" fill-opacity=".65"/>
+            <text x="334" y="140" text-anchor="middle" font-size="8.8" class="svg-muted">存活率高</text>
+            <text x="334" y="156" text-anchor="middle" font-size="8.8" class="svg-amber">不搬，原地老化</text>
+
+            <!-- page 4 large -->
+            <rect x="400" y="82" width="108" height="86" rx="9" fill="#7c3aed" fill-opacity=".09" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="454" y="104" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">大对象页</text>
+            <rect x="416" y="114" width="76" height="12" rx="3" fill="#7c3aed" fill-opacity=".35"/>
+            <text x="454" y="142" text-anchor="middle" font-size="8.8" class="svg-muted">一页一对象，不搬</text>
+            <text x="454" y="156" text-anchor="middle" font-size="8.8" class="svg-amber">原地老化 / 晋升</text>
+
+            <!-- outcomes row -->
+            <path d="M94 172 L94 196" class="svg-line" stroke-width="1.4"/>
+            <rect x="40" y="196" width="108" height="44" rx="8" fill="#94a3b8" fill-opacity=".18"/>
+            <text x="94" y="215" text-anchor="middle" font-size="9.4" class="svg-ink">页分配器</text>
+            <text x="94" y="230" text-anchor="middle" font-size="8.6" class="svg-muted">free / cache</text>
+
+            <path d="M214 172 L214 196" class="svg-line" stroke-width="1.4"/>
+            <rect x="160" y="196" width="108" height="44" rx="8" fill="#7c3aed" fill-opacity=".12"/>
+            <text x="214" y="215" text-anchor="middle" font-size="9.4" class="svg-ink">复制到目标页</text>
+            <text x="214" y="230" text-anchor="middle" font-size="8.6" class="svg-muted">旧页腾空可复用</text>
+
+            <path d="M334 172 L334 196" class="svg-line" stroke-width="1.4"/>
+            <rect x="280" y="196" width="108" height="44" rx="8" fill="#d97706" fill-opacity=".12"/>
+            <text x="334" y="215" text-anchor="middle" font-size="9.4" class="svg-ink">年龄 +1 / 晋升</text>
+            <text x="334" y="230" text-anchor="middle" font-size="8.6" class="svg-muted">对象留在原位</text>
+
+            <path d="M454 172 L454 196" class="svg-line" stroke-width="1.4"/>
+            <rect x="400" y="196" width="108" height="44" rx="8" fill="#d97706" fill-opacity=".12"/>
+            <text x="454" y="215" text-anchor="middle" font-size="9.4" class="svg-ink">整页晋升 Old</text>
+            <text x="454" y="230" text-anchor="middle" font-size="8.6" class="svg-muted">死了整页释放</text>
+
+            <text x="40" y="264" font-size="9.6" class="svg-muted">门槛：ZYoungCompactionLimit=25.0（年轻代）；日志 Concurrent Select</text>
+            <text x="40" y="281" font-size="9.6" class="svg-muted">Relocation Set 可看到各页候选 / 选中 / 原地数</text>
+
+            <!-- old right -->
+            <rect x="536" y="46" width="340" height="250" rx="14" fill="#d97706" fill-opacity=".06" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="552" y="70" font-size="11.6" font-weight="800" class="svg-amber">老年代页（Major 的 O 段按垃圾比例选择）</text>
+
+            <rect x="552" y="86" width="148" height="86" rx="9" class="svg-panel"/>
+            <text x="626" y="106" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">稀疏老页</text>
+            <rect x="568" y="116" width="116" height="10" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="568" y="116" width="26" height="10" rx="3" fill="#2563eb" fill-opacity=".65"/>
+            <text x="626" y="144" text-anchor="middle" font-size="8.8" class="svg-violet">选入老年代疏散集</text>
+            <text x="626" y="159" text-anchor="middle" font-size="8.6" class="svg-muted">搬少量存活 → 整页释放</text>
+
+            <rect x="712" y="86" width="148" height="86" rx="9" class="svg-panel"/>
+            <text x="786" y="106" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">密集老页</text>
+            <rect x="728" y="116" width="116" height="10" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="728" y="116" width="98" height="10" rx="3" fill="#2563eb" fill-opacity=".65"/>
+            <text x="786" y="144" text-anchor="middle" font-size="8.8" class="svg-muted">不搬，留在原处</text>
+            <text x="786" y="159" text-anchor="middle" font-size="8.6" class="svg-muted">等垃圾比例上来再选</text>
+
+            <rect x="552" y="188" width="308" height="52" rx="8" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".3"/>
+            <text x="566" y="209" font-size="9.8" class="svg-ink2">门槛 ZFragmentationLimit=5.0：</text>
+            <text x="566" y="227" font-size="9.8" class="svg-ink2">老年代页只有「疏散收益 / 碎片够大」才值得搬</text>
+            <text x="552" y="262" font-size="9.6" class="svg-muted">老年代没有年龄，只有「搬」或「不搬」；</text>
+            <text x="552" y="279" font-size="9.6" class="svg-muted">大对象页永不搬移</text>
+
+            <!-- bottom: relocation no extra heap -->
+            <rect x="24" y="312" width="852" height="118" rx="12" class="svg-panel"/>
+            <text x="42" y="336" font-size="11.2" font-weight="800" class="svg-ink">为什么并发重定位不需要整整一倍 to-space？</text>
+            <text x="42" y="360" font-size="10.4" class="svg-ink2">① 两阶段：先完整标记拿到每页存活信息 → 再按页分区、多线程复制；不必像复制式 scavenger 那样提前猜 to-space 并祈祷够用。</text>
+            <text x="42" y="380" font-size="10.4" class="svg-ink2">② 源页一旦搬空立刻回收复用：可立即当其他页的目标页，或还给应用线程分配；没有空闲页时也能压缩进正在疏散的空间。</text>
+            <text x="42" y="400" font-size="10.4" class="svg-ink2">③ 仍需少量 relocation headroom：给 GC 工作线程预留目标页（每 NUMA 节点若干小页 + 共享中页），避免被迫原地重定位。</text>
+            <text x="42" y="418" font-size="9.8" class="svg-muted">依据 JEP 439「Relocations without additional heap memory」「Dense heap regions」「Large objects」与 JDK 27 zHeuristics.cpp。</text>
+
+            <text x="24" y="448" font-size="9.8" class="svg-muted">注：图中存活 / 垃圾比例均为示意；是否选中由 live map 统计与选择算法按门槛计算，不代表固定阈值百分比。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-5</span>
+          <span>年轻代按密度「空的直接放、稀疏的搬、密集的原地老化 / 晋升」；源页搬空即可复用，所以并发重定位不需要预留一整份 to-space。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.6 ============ -->
+      <h2 id="s7-6"><span class="h-num">7.6</span><span class="h-text">吞吐为什么能回来，又付出了什么</span></h2>
+
+      <h3>收益：把 CPU 花在「刚死的对象」上</h3>
+
+      <p>把前面几节的机制拼起来，分代 ZGC 的吞吐收益账本大致是这样：</p>
+
+      <ol>
+        <li><strong>每字节回收的代价更低：</strong>高频 Minor 几乎只标记年轻代 + 少量记忆集字段，老年代大对象图不再每轮重扫。</li>
+        <li><strong>复制量大幅减少：</strong>密集年轻页原地老化、大对象页原地晋升，真正需要复制的往往只是「快要死、垃圾多」的稀疏页。</li>
+        <li><strong>GC 周期更短、更频繁但更轻：</strong>更短的并发周期意味着分配窗口更小，堆余量和 allocation stall 风险都下降；反过来，需要更小的堆也能跑得好。</li>
+        <li><strong>Major 被摊薄：</strong>老年代只在垃圾积累到值得回收时（或者类元数据、显式 GC 等需要时）才做 O 段，不再为了回收年轻代垃圾而顺带折腾老年代。</li>
+        <li><strong>全程自适应：</strong>代大小、晋升阈值、年轻 / 老年代线程配比都由启发式动态决定，用户不需要像调 G1 那样算新生代比例。</li>
+      </ol>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>经典单代 ZGC（JDK 11–23）</th><th>分代 ZGC（JDK 21+ / JDK 25 LTS、27）</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>堆的组织</td>
+              <td>所有对象混在一起，每轮全堆标记 + 重定位</td>
+              <td>同一堆页按页身份分年轻代 / 老年代；年轻页有 Eden → Survivor1–14 → Old 年龄</td>
+            </tr>
+            <tr>
+              <td>指针元数据</td>
+              <td>高位 4 位（Marked0/1、Remapped、Finalizable）+ 三视图多映射</td>
+              <td>低位 16 位：RRRR / MM / mm / FF / rr / 保留；取消多映射</td>
+            </tr>
+            <tr>
+              <td>标记方式</td>
+              <td>读屏障慢路径顺便标记</td>
+              <td>写屏障 + SATB；读屏障不再标记</td>
+            </tr>
+            <tr>
+              <td>跨代记忆</td>
+              <td>不需要</td>
+              <td>写屏障维护精确双缓冲位图（1 bit / 8 字节槽位）</td>
+            </tr>
+            <tr>
+              <td>回收周期</td>
+              <td>只有一种整堆周期</td>
+              <td>高频 Minor（y） + 偶尔 Major（Y 段 + O 段）</td>
+            </tr>
+            <tr>
+              <td>转发表</td>
+              <td>页侧转发表（不在对象头里）</td>
+              <td>同一思路；新旧两代各自管理自己的转发表</td>
+            </tr>
+            <tr>
+              <td>吞吐 / 内存效率</td>
+              <td>相对 G1 有明显吞吐差距，需要更多堆余量</td>
+              <td>大幅缩小差距；JEP 439 Cassandra 基准：1/4 堆、约 4 倍吞吐</td>
+            </tr>
+            <tr>
+              <td>主要代价</td>
+              <td>每轮全堆扫描重定位</td>
+              <td>写屏障更复杂（SATB + 记忆集）、记忆集位图与扫描成本、两代并发线程竞争</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>代价：没有免费的分代</h3>
+
+      <ul>
+        <li><strong>写屏障变重了：</strong>每次引用写入都要经过上色 + SATB + 记忆集的融合检查，慢路径还有 buffer 和 C++ 开销。写操作密集的应用（大量字段赋值、对象图频繁改写）对这点更敏感。</li>
+        <li><strong>记忆集不是白记的：</strong>老年代每个页要维护一对位图（约 3.125% 页大小的原生内存），年轻代每次回收都要扫描 previous 位图里的字段；老年代越大、写入越频繁，成本越高。</li>
+        <li><strong>两个收集器会抢资源：</strong>年轻代 / 老年代可以并发推进，但共享堆容量与 CPU 预算；负载分配与线程配额需要协调，否则可能互相拖慢。</li>
+        <li><strong>反分代负载收益有限：</strong>如果应用里对象几乎都很长寿、很少死亡，年轻代回收收不到多少垃圾，对象不断晋升，Major 仍然频繁；JEP 439 也承认这类非分代负载可能比单代略慢。</li>
+      </ul>
+
+      <div class="callout note">
+        <span class="c-label">怎么判断你的负载是不是「分代友好」</span>
+        <p>打开 <code>-Xlog:gc*</code>，看每次 Minor 的 <code>Age Table</code> 与回回收行里的 <code>used -&gt; used</code>：如果 Eden 行里垃圾占绝大多数、每次 Minor 能回收一大截，且 Major 频率远低于 Minor，就是典型的分代友好负载；如果老年代持续上涨、Major 越来越频繁、每次回收量很小，说明存活集很大，问题更可能在对象生命周期本身，而不是 GC 参数。</p>
+      </div>
+
+      <!-- ============ 7.7 ============ -->
+      <h2 id="s7-7"><span class="h-num">7.7</span><span class="h-text">小结</span></h2>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>为什么分代：</strong>单代 ZGC 每轮都要整堆标记 + 重定位，老对象被反复扫描搬移，吞吐、堆余量和分配停滞都吃亏；分代把高频回收集中到朝生夕灭的年轻代，JEP 439 的 Cassandra 基准达到 1/4 堆、约 4 倍吞吐、停顿仍 &lt;1ms。</li>
+          <li><strong>两代共处一个堆：</strong>每页动态属于 Young 或 Old，年轻页年龄为 Eden → Survivor1…14 → Old（16 档中的 15 档年轻 + old）；年龄记在页上，晋升阈值默认自动计算；没有 -Xmn / NewRatio，代大小与两代线程自动调整；大对象页也在年轻代，靠原地老化晋升。</li>
+          <li><strong>屏障重新分工：</strong>低位 16 位元数据记录两代标记位（MM、mm）、重映射位（RRRR）、终结器位（FF）和记忆集位（rr）。读屏障只负责去色与修复被搬移对象的地址，不再标记；写屏障负责上色、SATB 标记、老年代→年轻代记忆集，并通过融合快路径、store buffer 中路径、屏障打补丁降低开销。</li>
+          <li><strong>精确双缓冲记忆集：</strong>每个老年代页一对位图，1 bit 对应一个 8 字节引用槽位；应用写 current、GC 读 previous，Pause Mark Start 原子交换指针；rr 位保证每字段每轮只记一次（act-once），扫描时再按字段当前值过滤；换来按字段精确扫描、无需全局写栅栏。</li>
+          <li><strong>搬家的新规则：</strong>年轻代按密度选择（ZYoungCompactionLimit=25）、老年代按碎片门槛（ZFragmentationLimit=5）；空页直接释放，密集页与大对象页原地老化 / 晋升；先标记后重定位 + 源页即时空出复用，使并发重定位不必预留一整份额外堆。</li>
+          <li><strong>吞吐回来了，代价也换了位置：</strong>省下的是老年代重复扫描与复制；付出的是更重的写屏障、记忆集内存与扫描、以及两代并发收集的资源竞争。反分代负载收益可能有限。</li>
+        </ol>
+      </section>
+
+      <h2 id="s7-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>分代 ZGC 把标记从读屏障挪到了写屏障。写操作比读少，但这样不会更容易漏标吗？SATB 是如何保证不漏的？</summary>
+          <div class="answer">
+            <p>关键在 SATB（Snapshot-At-The-Beginning）：标记阶段开始时会记录根的快照，凡是快照时刻可达的对象都必须被找到并标记。并发标记期间，如果一个字段里指向对象的引用可能被覆盖，写屏障会在该字段本轮<strong>第一次</strong>被写时把旧值报告给 GC，由 GC 把旧值指向的对象及其可达图标记完；后续再写同一字段无需重复报告，因为那些新值不可能出现在「开始时快照」里，而旧值已经被记录。这样，即使黑对象新增了指向白对象的边而漏标，也不影响快照可达性的判定。读屏障因此可以只做去色与地址修复，不必承担标记工作。</p>
+          </div>
+        </details>
+        <details>
+          <summary>双缓冲记忆集为什么不需要像卡表那样在写屏障里加内存栅栏，也不需要在年轻代回收开始时 STW 清空整张表？</summary>
+          <div class="answer">
+            <p>因为应用线程和 GC 线程操作的是<strong>两份不同的位图</strong>。应用写屏障只往 <code>current</code> 位图置位；年轻代回收开始时在 Pause Mark Start 里原子交换两份位图指针，之后 GC 只读冻结下来的 <code>previous</code>，应用继续写新的 <code>current</code>，两者没有对同一份位图的并发读写，所以不需要在写屏障里加全局内存栅栏来保证可见性；GC 扫描完 <code>previous</code> 后再自行清理，也不需要停世界清空位图。指针里的 <code>rr</code> 位与慢路径置位保证同一字段每轮只被记一次。精度上，位图精确到 8 字节字段槽位，GC 只需处理置位字段，并在扫描时按字段当前值过滤掉已经不再指向年轻代的记录。</p>
+          </div>
+        </details>
+        <details>
+          <summary>为什么分代 ZGC 允许大对象先分配在年轻代，而不像 G1 那样直接把巨型对象放进老年代？</summary>
+          <div class="answer">
+            <p>G1 把巨型对象直接放老年代，主要是为了避免复制式年轻代回收搬移大对象的高昂开销。分代 ZGC 的年轻代支持「原地老化」：大对象页在源码里不是可疏散页（not relocatable），不会被复制；Minor 时整页年龄加一，达到阈值就整页原地晋升为老年代页。对象始终不动，没有昂贵搬移；如果它是短命对象，下次被判定为空页后整页直接释放，反而比一开始就放老年代更早回收。因此大对象也能享受年轻代的「早死早超生」，又不必付搬移代价。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch06.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 6 章　一次完整的 ZGC 周期：时间线、触发与日志</span>
+      </a>
+      <a class="nav-card next" href="ch08.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 8 章　ZGC、G1、Shenandoah、Parallel 全面对比与选型</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 3 篇 · 第 7 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

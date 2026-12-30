@@ -1,0 +1,985 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 10 章 动手实验、前沿演进与附录 · ZGC 知识梳理</title>
+<meta name="description" content="第 10 章：5 个可复现的 ZGC 小实验（启动体检、Minor/Major 日志、Allocation Stall、JFR 观测、G1 与 ZGC A/B）、JDK 24–28 演进（含 JDK 28 早期访问的 JEP 545/546）、术语表、JEP 年表与 FAQ。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html">第 9 章</a>
+      <a href="ch10.html" class="active" aria-current="page">第 10 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><a href="ch07.html"><span class="num">07</span><span>分代 ZGC 大升级</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch09.html"><span class="num">09</span><span>代价、调优与排障</span></a></li>
+        <li><a href="ch10.html" class="active" aria-current="page"><span class="num">10</span><span>实验、前沿与附录</span></a></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 4 篇 · 实践</div>
+      <h1>第 10 章　动手实验、前沿演进与附录</h1>
+      <p class="lead">
+        读到这里，你已经掌握了 ZGC 的来龙去脉。最后一章做三件事：用 5 个可复现的小实验把日志、Allocation Stall 与 JFR 亲手跑一遍；
+        把视野推进到 JDK 24 → 28，看看 ZGC 最近又发生了哪些变化（特别是 JDK 28 早期访问里的 JEP 545 / 546）；
+        最后用术语表、JEP 年表和 FAQ 把全书收束成随手可查的速查手册。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：实战 / 附录</span>
+        <span class="chip">约 24 分钟</span>
+        <span class="chip">前置：第 6、9 章</span>
+        <span class="chip chip-teal">配图 4 张</span>
+        <span class="chip chip-violet">5 个可复现实验</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 10.1 ============ -->
+      <h2 id="s10-1"><span class="h-num">10.1</span><span class="h-text">实验准备：一个程序、五个观察角度</span></h2>
+
+      <p>五个实验都围绕同一个很小的 Java 程序 <code>Churn.java</code>：它按给定块大小不停地分配短命对象，同时保留一小部分幸存者并维持一个 256 槽的环形引用，确保分配不会被 JIT 逃逸分析消除。所有命令都只依赖 JDK 25+，不依赖第三方库。</p>
+
+      <div class="callout note">
+        <span class="c-label">实验环境与口径</span>
+        <p>本章命令与示例输出在 <strong>JDK 25.0.5.1+2（Temurin，Windows 11，14 CPU / 32GB 内存）</strong>上实际运行验证；JDK 27 同样适用，个别日志措辞可能略有差异（例如 JDK 25/27 的 <code>Page Size Medium: Range [...]</code> 与更老版本不同）。你机器上的具体毫秒数、GC 次数、Stall 次数都会不同，<strong>重点对照格式与因果关系，不要背数字</strong>。</p>
+      </div>
+
+      <p>新建一个实验目录，保存 <code>Churn.java</code> 并编译：</p>
+
+      <div class="codeblock"><code>import java.util.ArrayList;
+import java.util.List;
+
+public class Churn {
+    public static void main(String[] args) throws Exception {
+        String mode = args.length &gt; 0 ? args[0] : "minor";       // minor | major
+        long durationMs = args.length &gt; 1 ? Long.parseLong(args[1]) : 3000L;
+        int chunkKb = args.length &gt; 2 ? Integer.parseInt(args[2]) : 64; // 2 的幂，如 64
+        int chunk = chunkKb * 1024;
+        List&lt;byte[]&gt; survivors = new ArrayList&lt;&gt;();
+        byte[][] ring = new byte[256][];
+        long checksum = 0;
+        long end = System.nanoTime() + durationMs * 1_000_000L;
+        int i = 0;
+        while (System.nanoTime() &lt; end) {
+            byte[] junk = new byte[chunk];
+            junk[i &amp; (chunk - 1)] = (byte) i;
+            ring[i &amp; 255] = junk;
+            if (i &gt;= 128 &amp;&amp; (i &amp; 63) == 0) {
+                checksum += ring[(i - 128) &amp; 255][0];
+                survivors.add(new byte[16 * 1024]);
+                if (survivors.size() &gt; 1024) survivors.remove(0);
+            }
+            i++;
+        }
+        if (mode.equals("major")) {
+            survivors.clear();
+            ring = null;
+            System.gc();
+        }
+        System.out.println("chunks=" + i + " checksum=" + checksum + " survivors=" + survivors.size());
+    }
+}</code></div>
+
+      <div class="codeblock"><code>javac Churn.java
+# 用法：java [JVM 参数] Churn &lt;minor|major&gt; &lt;持续毫秒&gt; &lt;块大小 KB&gt;
+# 例：java -Xms128m -Xmx128m -XX:+UseZGC Churn minor 2000 64</code></div>
+
+      <ul>
+        <li><code>minor</code> 模式持续分配并保留最多 1024 个 16KB 幸存者（约 16MB 存活）；<code>major</code> 模式在结束时清空幸存者并调用 <code>System.gc()</code>，强制触发一次显式 Major（含 promote-all 预清理）。</li>
+        <li>环形数组 <code>ring</code> 每槽 64KB、共 256 槽（约 16MB 在途垃圾），既让分配真实发生，又让对象很快变垃圾——典型的「朝生夕灭」负载。</li>
+        <li><code>chunkKb</code> 必须是 2 的幂（如 16、32、64），否则 <code>i &amp; (chunk - 1)</code> 取下标会越界。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="五个实验路线图：实验一启动配置体检，查看 gc init 日志中的堆容量、页大小、线程数与 uncommit 状态；实验二观察 Minor 与 Major 周期阶段、晋升阈值与 Promote All；实验三用 64MB 小堆制造 Allocation Stall；实验四用 JFR 记录并查看 GCPhasePause、ZAllocationStall 等事件；实验五在同负载下对比 G1 与 ZGC 的暂停分位数。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">五个实验路线图：看配置 → 读周期 → 抓 Stall → 用 JFR → 做 A/B</text>
+
+            <!-- row 1 -->
+            <rect x="24" y="46" width="272" height="152" rx="12" fill="#2563eb" fill-opacity=".05" stroke="#2563eb" stroke-opacity=".35"/>
+            <text x="40" y="70" font-size="10.8" font-weight="800" class="svg-blue">实验一 · 启动配置体检</text>
+            <text x="40" y="92" font-size="9.2" class="svg-ink2">-Xlog:gc*  +  128MB 固定堆</text>
+            <text x="40" y="112" font-size="9.2" class="svg-ink2">看：Reserved Space、Page Size Medium、</text>
+            <text x="40" y="128" font-size="9.2" class="svg-ink2">GC Workers、Uncommit 状态</text>
+            <text x="40" y="150" font-size="8.8" class="svg-muted">建立「虚拟地址预留 ≠ 物理内存」直觉</text>
+            <text x="40" y="172" font-size="8.8" class="svg-muted">改 -Xmx 对比中页范围与线程数</text>
+
+            <path d="M298 122 L312 122" class="svg-line" stroke-width="1.5"/><polygon points="316,122 308,117 308,127" class="svg-muted"/>
+
+            <rect x="318" y="46" width="272" height="152" rx="12" fill="#0d9488" fill-opacity=".05" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="334" y="70" font-size="10.8" font-weight="800" class="svg-teal">实验二 · Minor 与 Major</text>
+            <text x="334" y="92" font-size="9.2" class="svg-ink2">-Xlog:gc,gc+phases,gc+reloc</text>
+            <text x="334" y="112" font-size="9.2" class="svg-ink2">看：Pause 行、Concurrent Relocate、</text>
+            <text x="334" y="128" font-size="9.2" class="svg-ink2">tenuring threshold、Promote All</text>
+            <text x="334" y="150" font-size="8.8" class="svg-muted">对照第 6 章：Minor 只有 y 段；</text>
+            <text x="334" y="172" font-size="8.8" class="svg-muted">System.gc() 先预清理把年轻代全晋升</text>
+
+            <path d="M592 122 L606 122" class="svg-line" stroke-width="1.5"/><polygon points="610,122 602,117 602,127" class="svg-muted"/>
+
+            <rect x="612" y="46" width="264" height="152" rx="12" fill="#ef4444" fill-opacity=".05" stroke="#ef4444" stroke-opacity=".35"/>
+            <text x="628" y="70" font-size="10.8" font-weight="800" class="svg-red">实验三 · 压小堆制造 Stall</text>
+            <text x="628" y="92" font-size="9.2" class="svg-ink2">-Xms64m -Xmx64m + 64KB 块</text>
+            <text x="628" y="112" font-size="9.2" class="svg-ink2">看：Allocation Stall (main) N ms、</text>
+            <text x="628" y="128" font-size="9.2" class="svg-ink2">Minor Collection (Allocation Stall)</text>
+            <text x="628" y="150" font-size="8.8" class="svg-muted">体会「Pause 很短，但业务线程实打实等」</text>
+            <text x="628" y="172" font-size="8.8" class="svg-muted">再换 1GB 堆对比 Stall 是否减少</text>
+
+            <!-- row 2 -->
+            <rect x="24" y="222" width="414" height="152" rx="12" fill="#7c3aed" fill-opacity=".05" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="40" y="246" font-size="10.8" font-weight="800" class="svg-violet">实验四 · 用 JFR 看见 Pause 之外的真相</text>
+            <text x="40" y="268" font-size="9.2" class="svg-ink2">-XX:StartFlightRecording=filename=zgc.jfr,settings=profile,dumponexit=true</text>
+            <text x="40" y="288" font-size="9.2" class="svg-ink2">jfr summary / jfr view gc-pauses / jfr print --events jdk.ZAllocationStall</text>
+            <text x="40" y="308" font-size="9.2" class="svg-ink2">看：GCPhasePause 分位数很漂亮，同时 ZAllocationStall 持续出现</text>
+            <text x="40" y="328" font-size="9.2" class="svg-ink2">学会：把事件计数、时长、调用栈与 Pause 分位数放在一起读</text>
+            <text x="40" y="352" font-size="8.8" class="svg-muted">对应第 9 章 9.5 节</text>
+
+            <rect x="462" y="222" width="414" height="152" rx="12" fill="#d97706" fill-opacity=".06" stroke="#d97706" stroke-opacity=".35"/>
+            <text x="478" y="246" font-size="10.8" font-weight="800" class="svg-amber">实验五 · G1 vs ZGC 的 A/B 最小模板</text>
+            <text x="478" y="268" font-size="9.2" class="svg-ink2">同负载（1GB 堆、32KB 块）：分别用 -XX:+UseG1GC 与 -XX:+UseZGC</text>
+            <text x="478" y="288" font-size="9.2" class="svg-ink2">两边都用 StartFlightRecording 录 JFR</text>
+            <text x="478" y="308" font-size="9.2" class="svg-ink2">jfr view --width 120 gc-pauses g1.jfr / zgc.jfr 对比</text>
+            <text x="478" y="328" font-size="9.2" class="svg-ink2">看：P99 / P99.9 / Max / Total Pause，再补吞吐、CPU、RSS、Stall</text>
+            <text x="478" y="352" font-size="8.8" class="svg-muted">合成负载只练方法，结论必须来自你的真实业务压测</text>
+
+            <text x="24" y="406" font-size="9.8" class="svg-muted">所有命令在 JDK 25.0.5.1+2 实测可运行，JDK 27 同样适用；实验目录建议独立，避免把生成的日志 / JFR 文件提交到代码仓库。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 10-1</span>
+          <span>五个实验路线图：从启动日志到周期阶段，从制造 Stall 到 JFR 观测，最后做一次同负载的 G1 / ZGC A/B。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 10.2 ============ -->
+      <h2 id="s10-2"><span class="h-num">10.2</span><span class="h-text">实验一：启动配置体检</span></h2>
+
+      <p><strong>目的：</strong>在业务跑起来之前，先从 <code>gc+init</code> 日志确认「装的是什么配置」：堆容量、虚拟地址预留、页大小、工作线程数、uncommit 与压缩指针状态。</p>
+
+      <div class="codeblock"><code>java -Xms128m -Xmx128m -XX:+UseZGC \
+     -Xlog:gc*:file=gc-init.log:time,uptime,level,tags \
+     Churn minor 300 64
+
+grep -E "gc,init|gc,metaspace" gc-init.log | head -30</code></div>
+
+      <p>本机实测的 <code>gc,init</code> 节选（Windows 11，14 CPU / 32GB）：</p>
+
+      <div class="codeblock"><code>[info][gc,init] Initializing The Z Garbage Collector
+[info][gc,init] Version: 25.0.5.1+2-LTS (release)
+[info][gc,init] NUMA Support: Disabled
+[info][gc,init] CPUs: 14 total, 14 available
+[info][gc,init] Memory: 32189M
+[info][gc,init] Large Page Support: Disabled
+[info][gc,init] Reserved Space Size: 2G
+[info][gc,init] Min Capacity: 128M
+[info][gc,init] Initial Capacity: 128M
+[info][gc,init] Max Capacity: 128M
+[info][gc,init] Soft Max Capacity: 128M
+[info][gc,init] Page Size Medium: Range [2M, 4M]
+[info][gc,init] Pre-touch: Disabled
+[info][gc,init] Uncommit: Implicitly Disabled (-Xms equals -Xmx)
+[info][gc,init] GC Workers for Old Generation: 1 (dynamic)
+[info][gc,init] GC Workers for Young Generation: 1 (dynamic)
+[info][gc,init] GC Workers Max: 1 (dynamic)</code></div>
+
+      <p>逐条读：</p>
+
+      <ul>
+        <li><strong><code>Reserved Space Size: 2G</code>：</strong>ZGC 启动时预留 <code>16 × -Xmx</code> 的<strong>虚拟地址空间</strong>（128MB × 16 = 2GB），不是物理内存！容器里看到 <code>VSZ</code> 很大不用担心，真正占内存看 RSS 与堆 committed。</li>
+        <li><strong><code>Page Size Medium: Range [2M, 4M]</code>：</strong>中页上限 = <code>clamp(3.125% × Xmx, 2MB, 32MB)</code> 后向下取 2 的幂：128MB 堆 → 上限 4MB；下限由单对象上限（上限的 1/8 = 512KB）对齐到 2MB 得到，所以范围是 2–4MB。把堆换成 <code>-Xms1g -Xmx1g</code>，会看到典型的 <code>Range [4M, 32M]</code>；堆小于 128MB 时中页关闭（只用小页 / 大页）。</li>
+        <li><strong><code>GC Workers ...: 1 (dynamic)</code>：</strong>并发线程数不仅看 CPU，还会被堆大小限制（2% 堆 / 2MB 小页 ≈ 128MB 时最多 1 个 worker）；改成 1GB 堆能看到更多 worker。这解释了「小堆 + 大机器」时为什么不能指望很多 GC 线程。</li>
+        <li><strong><code>Uncommit: Implicitly Disabled</code>：</strong>因为 <code>-Xms == -Xmx</code>，没有可归还的空间；如果改成 <code>-Xms128m -Xmx512m</code>，这里会显示启用，配合 <code>Soft Max Capacity</code> 看软上限。</li>
+        <li><strong><code>NUMA Support: Disabled</code> / <code>Large Page Support: Disabled</code>：</strong>Windows 本机默认如此；Linux 多 NUMA 机器上 ZGC 默认启用 NUMA，Linux 大页需配置 <code>HugePages</code> 并显式加 <code>-XX:+UseLargePages</code>。</li>
+      </ul>
+
+      <div class="callout note">
+        <span class="c-label">动手改一改</span>
+        <p>把命令改成 <code>-Xms1g -Xmx1g</code> 再跑一次，对比三处变化：<code>Reserved Space Size</code> 变成 16G；<code>Page Size Medium</code> 范围变成 <code>[4M, 32M]</code>；<code>GC Workers</code> 增加。再改成 <code>-Xms128m -Xmx512m -XX:SoftMaxHeapSize=384m</code>，观察 <code>Soft Max Capacity</code> 与 <code>Uncommit</code>。</p>
+      </div>
+
+      <!-- ============ 10.3 ============ -->
+      <h2 id="s10-3"><span class="h-num">10.3</span><span class="h-text">实验二：制造一次 Minor 与 Major，逐行读阶段</span></h2>
+
+      <p><strong>目的：</strong>把第 6、7 章讲的阶段顺序、tenuring threshold 与「显式 GC 先 Promote All」在真实日志里对上号。</p>
+
+      <div class="codeblock"><code># 先跑 2 秒高频分配，产生大量 Minor 与少量 Major
+java -Xms128m -Xmx128m -XX:+UseZGC \
+     -Xlog:gc,gc+phases,gc+reloc:file=gc-cycle.log:time,uptime,level,tags \
+     Churn minor 2000 64
+
+grep -E "Minor Collection|Major Collection" gc-cycle.log | head -12
+grep -E "Pause|Concurrent Relocate|tenuring threshold" gc-cycle.log | head -24
+
+# 再跑 major 模式：结束时清空幸存者并调用 System.gc()
+java -Xms128m -Xmx128m -XX:+UseZGC \
+     -Xlog:gc,gc+phases,gc+reloc:file=gc-major.log:time,uptime,level,tags \
+     Churn major 600 64
+grep -A5 "Major Collection (System.gc())" gc-major.log | head -12</code></div>
+
+      <p>一次真实 Minor 的完整阶段块（本机 JDK 25 日志，GC(452)，省略时间戳）：</p>
+
+      <div class="codeblock"><code>[info][gc       ] GC(452) Minor Collection (Allocation Rate)
+[info][gc,phases] GC(452) y: Young Generation
+[info][gc,phases] GC(452) y: Pause Mark Start 0.015ms
+[info][gc,phases] GC(452) y: Concurrent Mark 1.366ms
+[info][gc,phases] GC(452) y: Pause Mark End 0.008ms
+[info][gc,phases] GC(452) y: Concurrent Mark Free 0.002ms
+[info][gc,phases] GC(452) y: Concurrent Reset Relocation Set 0.000ms
+[info][gc,phases] GC(452) y: Concurrent Select Relocation Set 0.113ms
+[info][gc,phases] GC(452) y: Pause Relocate Start 0.005ms
+[info][gc,phases] GC(452) y: Concurrent Relocate 0.077ms
+[info][gc,phases] GC(452) y: Young Generation 98M(77%)-&gt;30M(23%) 0.002s
+[info][gc       ] GC(452) Minor Collection (Allocation Rate) 98M(77%)-&gt;30M(23%) 0.002s</code></div>
+
+      <p>三个 <code>Pause ...</code> 行分别是 0.015ms / 0.008ms / 0.005ms（15µs / 8µs / 5µs），而 <code>Concurrent Mark 1.366ms</code>、<code>Concurrent Relocate 0.077ms</code> 是并发阶段耗时、不是停顿；堆从 98M 降到 30M，说明约 68M 短命垃圾被年轻代回收掉，日志里 <code>y:</code> 前缀表示只回收年轻代。如果你加上 <code>gc+reloc</code>，还能看到 <code>Using tenuring threshold: 2 (Computed)</code> 一行，表示动态算出的晋升阈值。</p>
+
+      <p>显式调用 <code>System.gc()</code> 触发的 Major 尾部长这样：</p>
+
+      <div class="codeblock"><code>[info][gc       ] GC(168) Major Collection (System.gc())
+[info][gc,phases] GC(168) Y: Young Generation (Promote All)
+[info][gc,reloc ] GC(168) Y: Using tenuring threshold: 0 (Promote All)
+[info][gc,phases] GC(168) Y: Young Generation (Promote All) 64M(50%)-&gt;54M(42%) 0.002s
+...
+[info][gc       ] GC(168) Major Collection (System.gc()) 64M(50%)-&gt;4M(3%) 0.026s</code></div>
+
+      <p>注意 <code>Y: Young Generation (Promote All)</code> 与 <code>Using tenuring threshold: 0 (Promote All)</code>：显式 GC 会先把年轻代存活对象全部晋升到老年代（preclean），再执行老年代 O 段，这样引用处理与类卸载才能覆盖刚才还留在年轻代里的对象——这正是第 6 章讲的显式 GC 特例。</p>
+
+      <div class="callout note">
+        <span class="c-label">观察与思考</span>
+        <ul>
+          <li>2 秒运行里 Minor 和 Major 各占多少？Major 的触发原因有哪些（<code>Warmup</code> / <code>Allocation Rate</code> / <code>Proactive</code> ...）？</li>
+          <li>把块大小改成 16KB 或延长运行时间，看 <code>tenuring threshold</code> 是否变化、Major 的比例如何变化。</li>
+          <li>对照第 6 章的日志表，找出 <code>Age Table</code> 中 Eden 的 Live / Garbage 比例，判断这个负载是否「分代友好」。</li>
+        </ul>
+      </div>
+
+      <!-- ============ 10.4 ============ -->
+      <h2 id="s10-4"><span class="h-num">10.4</span><span class="h-text">实验三：把堆压小，亲手制造 Allocation Stall</span></h2>
+
+      <p><strong>目的：</strong>亲眼看见「Pause 依然很短，但业务线程被 Allocation Stall 卡住」——这是第 9 章最核心的认知。</p>
+
+      <div class="codeblock"><code>java -Xms64m -Xmx64m -XX:+UseZGC \
+     -Xlog:gc,gc+alloc=debug:file=gc-stall.log:time,uptime,level,tags \
+     Churn minor 3000 64
+
+grep -n "Allocation Stall (" gc-stall.log | head -6
+grep -c "Allocation Stall (" gc-stall.log
+grep -c "Minor Collection (Allocation Stall)" gc-stall.log
+grep -n "Allocation Stalls:" gc-stall.log | tail -4</code></div>
+
+      <p>为什么是 64MB 堆 + 64KB 块？64KB 块在 256 槽环形数组里占约 16MB，加上最多 16MB 幸存者，存活集已经接近 30MB，剩下给并发回收的余量很少；同时每秒数 GB 的分配速率远超小堆的回收能力，于是频繁滑进 Stall。本机实测 3 秒内出现了几百次 <code>Allocation Stall</code>，节选：</p>
+
+      <div class="codeblock"><code>[info][gc      ] Allocation Stall (main) 6.219ms
+[info][gc,alloc] GC(4) Y:                         Mark Start        Mark End      Relocate Start    Relocate End
+[info][gc,alloc] GC(4) Y: Allocation Stalls:          0                1                0                0
+[info][gc      ] GC(5) Minor Collection (Allocation Stall)
+[info][gc      ] GC(5) Minor Collection (Allocation Stall) 46M(72%)-&gt;56M(88%) 0.003s</code></div>
+
+      <p>看最后一行：<code>46M(72%)-&gt;56M(88%)</code>，回收后堆反而更满（大量对象晋升 / 缓存保留），说明这次 Minor 几乎没腾出空间，接下来只会更紧。重点体会：<strong>Pause 行仍然只有毫秒级甚至微秒级，但业务线程的 6.219ms 等待并不在 Pause 里</strong>；如果你只监控 Pause 分位数，会完全错过这类尖刺。</p>
+
+      <div class="callout warn">
+        <span class="c-label">对照实验</span>
+        <p>把 <code>-Xms64m -Xmx64m</code> 改成 <code>-Xms1g -Xmx1g</code>（其余不变，可把持续时长加到 3000ms）再跑一次，对比 <code>Allocation Stall</code> 次数和最大等待时间。注意：高分配率下即使大堆也可能偶尔出现 Stall，想彻底消除需要同时降低分配速率或增加 CPU——这正好对应第 9 章的处置顺序。</p>
+      </div>
+
+      <!-- ============ 10.5 ============ -->
+      <h2 id="s10-5"><span class="h-num">10.5</span><span class="h-text">实验四：用 JFR 把 Pause 与 Stall 放进同一条时间线</span></h2>
+
+      <p><strong>目的：</strong>不依赖第三方 APM，只用 JDK 自带 JFR 复现第 9 章的观测方法。</p>
+
+      <div class="codeblock"><code>java -Xms64m -Xmx64m -XX:+UseZGC \
+     -XX:StartFlightRecording=filename=zgc.jfr,settings=profile,dumponexit=true \
+     Churn minor 1000 64
+
+# 1) 有哪些事件、各多少次
+jfr summary zgc.jfr | grep -E "GCPhasePause|GCPhaseConcurrent|ZAllocationStall|ZYoungGarbageCollection|ZOldGarbageCollection|ZRelocationSet|ZPageAllocation|SafepointBegin"
+
+# 2) Pause 分位数表（本机 JDK 25 的 jfr view）
+jfr view --width 120 gc-pauses zgc.jfr
+jfr view --width 120 gc-concurrent-phases zgc.jfr | head -18
+
+# 3) 看单条 Stall 事件的时长、类型、大小与分配位置
+jfr print --events jdk.ZAllocationStall --stack-depth 3 zgc.jfr | head -40</code></div>
+
+      <p>本机一次 1 秒录制（<code>Churn minor 1000 64</code>，64MB 堆）的 <code>jfr summary</code> 节选：</p>
+
+      <div class="codeblock"><code> jdk.GCPhaseConcurrent                    1732         61970
+ jdk.SafepointBegin                        964         11914
+ jdk.GCPhasePause                          960         27460
+ jdk.ZRelocationSet                        332          5520
+ jdk.ZYoungGarbageCollection               296          3927
+ jdk.ZAllocationStall                      145          2545
+ jdk.ZPageAllocation                       106          2519
+ jdk.ZOldGarbageCollection                  36           453
+
+<span class="cm"># 列：事件类型 / 次数 / 录制大小（字节）</span></code></div>
+
+      <p>同一份录制里，<code>jfr view gc-pauses</code> 给出的 Pause 分位数非常漂亮（P99 只有 0.0155ms），但 <code>jdk.ZAllocationStall</code> 出现了 145 次，单条长这样：</p>
+
+      <div class="codeblock"><code>jdk.ZAllocationStall {
+  startTime = 10:14:02.488 (2026-12-30)
+  duration = 7.08 ms
+  type = "Small"
+  size = 2.0 MB
+  eventThread = "main" (javaThreadId = 3)
+  stackTrace = [
+    Churn.main(String[]) line: 16
+    ...
+  ]
+}</code></div>
+
+      <p><code>type = "Small"</code>、<code>size = 2.0 MB</code> 说明它在等一个 2MB 小页；<code>stackTrace</code> 直接指到 <code>Churn.java</code> 里分配数组的那一行。日常排障时，把 <code>jdk.ZAllocationStall</code> 的起止时间与请求延迟尖刺对齐，往往比盯着 Pause 分位数有用得多。</p>
+
+      <!-- ============ 10.6 ============ -->
+      <h2 id="s10-6"><span class="h-num">10.6</span><span class="h-text">实验五：G1 vs ZGC 的 A/B 最小模板</span></h2>
+
+      <p><strong>目的：</strong>练习用同一份负载、同一种观测工具对比两款收集器。下面的程序是合成分配器，<strong>只用来练方法，不能替代真实业务压测</strong>。</p>
+
+      <div class="codeblock"><code># G1
+java -Xms1g -Xmx1g -XX:+UseG1GC \
+     -XX:StartFlightRecording=filename=g1.jfr,settings=profile,dumponexit=true \
+     Churn minor 3000 32
+
+# ZGC
+java -Xms1g -Xmx1g -XX:+UseZGC \
+     -XX:StartFlightRecording=filename=zgc.jfr,settings=profile,dumponexit=true \
+     Churn minor 3000 32
+
+# 看暂停分位数（两边同一张表，直接对比）
+jfr view --width 120 gc-pauses g1.jfr | sed -n '1,28p'
+jfr view --width 120 gc-pauses zgc.jfr | sed -n '1,28p'
+
+# ZGC 再看并发阶段到底花了多久、有没有 Stall
+jfr view --width 120 gc-concurrent-phases zgc.jfr | head -16
+jfr summary zgc.jfr | grep -E "ZAllocationStall|ZYoungGarbageCollection|ZOldGarbageCollection"</code></div>
+
+      <p><code>jfr view gc-pauses</code> 的输出结构（本机 1.5 秒 G1 小实验示例，数字仅用于说明格式）：</p>
+
+      <div class="codeblock"><code>GC Pauses
+---------
+Total Pause Time: 73.5 ms
+Number of Pauses: 14
+Minimum Pause Time: 3.74 ms
+Median Pause Time: 5.11 ms
+Average Pause Time: 5.25 ms
+P90 Pause Time: 7.17 ms
+P95 Pause Time: 7.22 ms
+P99 Pause Time: 7.22 ms
+P99.9% Pause Time: 7.22 ms
+Maximum Pause Time: 7.22 ms</code></div>
+
+      <p>同样的表在 ZGC 下通常会看到 <code>Number of Pauses</code> 大得多（每次 GC 有 3 个 Pause 阶段）、但单个停顿是微秒级，且 <code>Total Pause Time</code> 很小；如果堆紧、分配快，还会伴随 <code>ZAllocationStall</code>。做真实 A/B 时，把下表的「GC 指标」和「应用指标」一起填完再下结论：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>指标</th><th>G1</th><th>ZGC</th><th>怎么解读</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>延迟</td>
+              <td>请求 p50 / p99 / p999 / p9999；GC Pause 的 P99 / Max</td>
+              <td>待填</td>
+              <td>待填</td>
+              <td>ZGC 优势通常在尾分位（p999 / p9999）；若没拉开差距，不必为它付额外成本</td>
+            </tr>
+            <tr>
+              <td>GC 等待</td>
+              <td><code>ZAllocationStall</code> 次数 / 最长时长；容器 CPU throttle</td>
+              <td>待填（G1 对应 Full GC / 疏散失败）</td>
+              <td>待填</td>
+              <td>ZGC 的隐形停顿；持续出现说明 CPU 或堆余量不达标</td>
+            </tr>
+            <tr>
+              <td>吞吐</td>
+              <td>QPS / 批处理耗时；GC CPU 占比</td>
+              <td>待填</td>
+              <td>待填</td>
+              <td>ZGC 并发线程 + 屏障会多花 CPU；吞吐下降是否在可接受范围？</td>
+            </tr>
+            <tr>
+              <td>内存</td>
+              <td>RSS；GC 后存活集；容器 memory limit 余量</td>
+              <td>待填</td>
+              <td>待填</td>
+              <td>ZGC 无压缩指针、需 10–25%+ 余量；引用密集堆要重点看 RSS 涨幅</td>
+            </tr>
+            <tr>
+              <td>稳定性</td>
+              <td>峰值 / 尖峰流量下是否出现 Stall / Full GC；多次运行波动</td>
+              <td>待填</td>
+              <td>待填</td>
+              <td>低延迟收集器最怕尖峰；至少跑 3 次并覆盖业务高峰形态</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- ============ 10.7 ============ -->
+      <h2 id="s10-7"><span class="h-num">10.7</span><span class="h-text">前沿演进：JDK 24 → 28，ZGC 下一步往哪走</span></h2>
+
+      <p>本书基准是 JDK 25 LTS 与 JDK 27。但 OpenJDK 每 6 个月发布一版，JDK 28 已经进入早期访问阶段。下面按版本梳理与 ZGC 相关的变化；其中 <strong>JDK 28 的内容截至 2026-12-30 仍属早期访问（EA），尚未 GA，不要直接用于生产</strong>。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 420" role="img" aria-label="JDK 24 到 28 演进时间线：JDK 24 移除非分代 ZGC；JDK 25 LTS 紧凑对象头转正、分代 Shenandoah 转正；JDK 26 AOT 对象缓存支持包括 ZGC 的任意 GC；JDK 27 GA 紧凑对象头默认、G1 成为所有环境默认；JDK 28 处于早期访问，集成 JEP 545 ZGC 快速启动预热、JEP 546 ZGC 自适应堆 sizing 与 JEP 535 分代 Shenandoah 默认。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">JDK 24 → 28：与 ZGC 相关的关键变化（截至 2026-12-30）</text>
+
+            <!-- timeline line -->
+            <line x1="60" y1="96" x2="840" y2="96" class="svg-line" stroke-width="2"/>
+            <polygon points="846,96 836,91 836,101" class="svg-muted"/>
+
+            <!-- node 24 -->
+            <circle cx="96" cy="96" r="7" fill="#94a3b8" fill-opacity=".7"/>
+            <text x="96" y="80" text-anchor="middle" font-size="11.6" font-weight="800" class="svg-ink">JDK 24</text>
+            <text x="96" y="118" text-anchor="middle" font-size="8.8" class="svg-muted">2025-03</text>
+            <rect x="24" y="134" width="150" height="170" rx="10" class="svg-panel"/>
+            <text x="38" y="158" font-size="9.8" font-weight="700" class="svg-ink">JEP 490</text>
+            <text x="38" y="176" font-size="9.2" class="svg-ink2">移除 ZGC 非分代模式</text>
+            <text x="38" y="194" font-size="9.2" class="svg-ink2">ZGenerational 退场</text>
+            <text x="38" y="218" font-size="9.2" class="svg-ink2">JEP 475</text>
+            <text x="38" y="234" font-size="8.8" class="svg-muted">G1 延迟屏障展开</text>
+            <text x="38" y="256" font-size="8.8" class="svg-muted">（相关对照）</text>
+            <text x="38" y="286" font-size="8.8" class="svg-muted">ZGC 只剩分代形态</text>
+
+            <!-- node 25 -->
+            <circle cx="264" cy="96" r="7" fill="#0d9488" fill-opacity=".8"/>
+            <text x="264" y="80" text-anchor="middle" font-size="11.6" font-weight="800" class="svg-ink">JDK 25 LTS</text>
+            <text x="264" y="118" text-anchor="middle" font-size="8.8" class="svg-muted">2025-09</text>
+            <rect x="186" y="134" width="156" height="170" rx="10" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="200" y="158" font-size="9.8" font-weight="700" class="svg-ink">JEP 519</text>
+            <text x="200" y="176" font-size="9.2" class="svg-ink2">紧凑对象头转正</text>
+            <text x="200" y="192" font-size="8.8" class="svg-muted">对象头 12 → 8 字节</text>
+            <text x="200" y="216" font-size="9.2" class="svg-ink2">JEP 521</text>
+            <text x="200" y="232" font-size="8.8" class="svg-muted">分代 Shenandoah 转正</text>
+            <text x="200" y="256" font-size="9.2" class="svg-ink2">首个仅分代 ZGC 的 LTS</text>
+            <text x="200" y="286" font-size="8.8" class="svg-muted">本书推荐生产基准</text>
+
+            <!-- node 26 -->
+            <circle cx="432" cy="96" r="7" fill="#2563eb" fill-opacity=".7"/>
+            <text x="432" y="80" text-anchor="middle" font-size="11.6" font-weight="800" class="svg-ink">JDK 26</text>
+            <text x="432" y="118" text-anchor="middle" font-size="8.8" class="svg-muted">2026-03</text>
+            <rect x="352" y="134" width="160" height="170" rx="10" class="svg-panel"/>
+            <text x="366" y="158" font-size="9.8" font-weight="700" class="svg-ink">JEP 516</text>
+            <text x="366" y="176" font-size="9.2" class="svg-ink2">AOT 对象缓存支持</text>
+            <text x="366" y="192" font-size="9.2" class="svg-ink2">任意 GC（含 ZGC）</text>
+            <text x="366" y="210" font-size="8.8" class="svg-muted">GC 无关的流式格式</text>
+            <text x="366" y="236" font-size="9.2" class="svg-ink2">JEP 522</text>
+            <text x="366" y="252" font-size="8.8" class="svg-muted">G1 减少同步以提吞吐</text>
+            <text x="366" y="286" font-size="8.8" class="svg-muted">ZGC 也能用 AOT 缓存了</text>
+
+            <!-- node 27 -->
+            <circle cx="600" cy="96" r="8" fill="#0d9488"/>
+            <text x="600" y="80" text-anchor="middle" font-size="11.6" font-weight="800" class="svg-teal">JDK 27 GA</text>
+            <text x="600" y="118" text-anchor="middle" font-size="8.8" class="svg-muted">2026-09-15</text>
+            <rect x="520" y="134" width="160" height="170" rx="10" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="534" y="158" font-size="9.8" font-weight="700" class="svg-ink">JEP 534</text>
+            <text x="534" y="176" font-size="9.2" class="svg-ink2">紧凑对象头默认开启</text>
+            <text x="534" y="192" font-size="8.8" class="svg-muted">所有 HotSpot GC 受益</text>
+            <text x="534" y="216" font-size="9.2" class="svg-ink2">JEP 523</text>
+            <text x="534" y="232" font-size="8.8" class="svg-muted">G1 成为所有环境默认</text>
+            <text x="534" y="256" font-size="8.8" class="svg-muted">小容器不再自动选 Serial</text>
+            <text x="534" y="286" font-size="8.8" class="svg-muted">当前最新 GA 版本</text>
+
+            <!-- node 28 -->
+            <circle cx="772" cy="96" r="8" fill="#d97706" fill-opacity=".85"/>
+            <text x="772" y="80" text-anchor="middle" font-size="11.6" font-weight="800" class="svg-amber">JDK 28 EA</text>
+            <text x="772" y="118" text-anchor="middle" font-size="8.8" class="svg-muted">2026-12 Rampdown</text>
+            <rect x="688" y="134" width="188" height="170" rx="10" fill="#d97706" fill-opacity=".07" stroke="#d97706" stroke-opacity=".45" stroke-dasharray="5 3"/>
+            <text x="702" y="156" font-size="9.6" font-weight="700" class="svg-amber">JEP 545 + 546（EA）</text>
+            <text x="702" y="174" font-size="9" class="svg-ink2">ZGC 更快启动与预热</text>
+            <text x="702" y="190" font-size="9" class="svg-ink2">ZGC 自适应堆 sizing</text>
+            <text x="702" y="212" font-size="9" class="svg-ink2">JEP 535</text>
+            <text x="702" y="228" font-size="8.8" class="svg-muted">Shenandoah 分代默认</text>
+            <text x="702" y="250" font-size="8.8" class="svg-muted">计划 2027-03-09 GA</text>
+            <text x="702" y="270" font-size="8.8" class="svg-muted">未 GA，勿直接上生产</text>
+            <text x="702" y="290" font-size="8.8" class="svg-muted">详见 10.7 / 图 10-3</text>
+
+            <!-- bottom note -->
+            <rect x="24" y="322" width="852" height="74" rx="10" class="svg-panel"/>
+            <text x="40" y="346" font-size="10.2" class="svg-ink2">• JDK 24–27 的变化主要围绕「分代 ZGC 收口、紧凑对象头、AOT 缓存兼容、G1 默认化」，ZGC 本身的核心算法在 JDK 25 / 27 已稳定。</text>
+            <text x="40" y="366" font-size="10.2" class="svg-ink2">• JDK 28（早期访问）首次把重点放回 ZGC 的启动、预热与堆自适应：JEP 545（快速启动与预热）和 JEP 546（-XX:+ZAdaptiveHeapSizing）。</text>
+            <text x="40" y="386" font-size="9.4" class="svg-muted">来源：OpenJDK JEP 索引与 /projects/jdk/27、/projects/jdk/28 页面（2026-12-30 访问）；JDK 28 状态为 Rampdown Phase One，GA 日期为项目页计划。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 10-2</span>
+          <span>JDK 24 → 28 时间线：24 收口分代、25 转正紧凑头、26 AOT 缓存兼容 ZGC、27 默认紧凑头与 G1 默认、28（EA）聚焦 ZGC 启动预热与自适应堆。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>JDK 24 → 27：把分代 ZGC 变成默认现实</h3>
+
+      <ul>
+        <li><strong>JDK 24（2025-03）：</strong>JEP 490 移除 ZGC 非分代模式，<code>-XX:+ZGenerational</code> 退场，ZGC 只剩分代形态；同期的 JEP 475 对 G1 延迟屏障展开做了优化（与 ZGC 对照时值得知道 G1 也在持续进步）。</li>
+        <li><strong>JDK 25 LTS（2025-09）：</strong>JEP 519 把紧凑对象头转为正式产品特性（可选 <code>-XX:+UseCompactObjectHeaders</code>，64 位下普通对象头从 12 字节缩到 8 字节）；JEP 521 把分代 Shenandoah 转为正式特性（默认仍需显式选模式）；同时这是<strong>首个只包含分代 ZGC 的 LTS</strong>，本书把它作为首选生产基准。</li>
+        <li><strong>JDK 26（2026-03）：</strong>JEP 516 让 AOT 对象缓存支持任意 GC，包括 ZGC。在此之前，AOT 缓存以 GC 特定格式（G1 式压缩指针映射）直接映射进内存，和 ZGC 的指针格式不兼容，导致「要低延迟用 ZGC，还是用 AOT 缓存加快启动」两难。JEP 516 改为 GC 无关的流式格式、顺序加载并在后台物化对象：训练时若用了 ZGC / 非压缩指针 / 大堆，就生成流式缓存，生产中可自由选择 ZGC 且不牺牲启动。JEP 522 则减少 G1 的同步开销、提升吞吐，为 G1 全环境默认铺路。</li>
+        <li><strong>JDK 27（2026-09-15 GA）：</strong>JEP 534 让紧凑对象头成为默认对象头布局（其引用的实验里，SPECjbb2015 堆占用约减少 22%、CPU 时间约减少 8%；另一组实验里 GC 次数减少约 15%，具体随负载）；JEP 523 让 G1 成为所有环境（包括小容器、低核数机器）的默认收集器，Serial 仅在显式指定时使用。对 ZGC 用户来说，JDK 27 的默认对象头更小，但 8 字节引用与无压缩指针的差异仍然存在。</li>
+      </ul>
+
+      <h3>JDK 28（早期访问）：ZGC 开始优化启动、预热与堆自适应</h3>
+
+      <p>按 OpenJDK 项目页，JDK 28 在 2026-12-03 进入 Rampdown Phase One（特性集冻结），当前提供早期访问二进制，GA 计划日期为 2027-03-09。<strong>截至 2026-12-30 它尚未正式发布</strong>；但其中与 ZGC 直接相关的两个 JEP 已经集成，方向很值得提前了解：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">JEP 545 · 集成（JDK 28 EA）</span>
+          <h4>Faster Startup and Warmup with ZGC</h4>
+          <p>传统 ZGC 初始堆默认是物理内存的 1/64（128GB 机器上初始堆达 2GB）：初始堆小则启动快但预热慢，初始堆大则启动慢（提交 + 建页表 + 预触碰耗时）。JEP 545 让 ZGC 只请求很小的初始堆（JEP 目标为 2MB 量级），检测到高频回收时按分配率<strong>由 GC 工作线程并发扩容、每次扩大规模（扩容次数有对数上界）</strong>，扩容时并发预触碰页面；Linux 6.1+ 上还可在扩容时把 4KB 页升级为 2MB 大页。JEP 的 Spring PetClinic 案例中，启动时间从 9.45s 降到 5.84s（约 -38%），预热从 80s 缩短到 10s 内（约 -90%）。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">JEP 546 · 集成（JDK 28 EA）</span>
+          <h4>Adaptive Heap Sizing for ZGC</h4>
+          <p>可选开启 <code>-XX:+ZAdaptiveHeapSizing</code>：默认最大堆从「物理内存的 25%」提高到「约 100% 物理内存减去少量保留」；ZGC 监测 GC CPU 占比并按目标强度自动扩缩堆、平衡年轻代 / 老年代比例。调节旋钮 <code>-XX:ZGCIntensity</code> 默认 5：调低 → 少做 GC、少花 CPU、多用内存；调高 → 多做 GC、省内存、多花 CPU。它还会监测整机 / 容器的内存与 CPU 占用，像「好邻居」一样为其他进程或其他 JVM 让出内存。JEP 明确说：与 JEP 545 一起启用后，不再需要设置 <code>-Xms</code>、<code>-Xmx</code>、<code>SoftMaxHeapSize</code> 或 <code>-XX:+AlwaysPreTouch</code>。风险是默认可能比过去用更多内存，需要容器配额与监控兜底。</p>
+        </div>
+      </div>
+
+      <p>另有 JEP 535（Shenandoah 分代模式默认，JDK 28 EA）——不影响 ZGC，但意味着 JDK 28 之后横向对比 Shenandoah 时应以分代模式为默认基线。需要注意：<strong>JDK 28 的 <code>ZAdaptiveHeapSizing</code> 与 <code>ZGCIntensity</code> 在 JDK 25 / 27 中并不存在</strong>，不要把它们写进现在的生产启动脚本。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 490" role="img" aria-label="JDK 28 早期访问中的两个 ZGC JEP 机制示意：左侧 JEP 545 更快启动与预热，很小初始堆、按分配率并发指数级扩容、扩容时并发预触碰并在 Linux 6.1 以上升级大页，案例启动降低约 38%、预热缩短约 90%；右侧 JEP 546 自适应堆 sizing，通过 ZAdaptiveHeapSizing 开启，默认最大堆接近物理内存全部减去保留，ZGCIntensity 默认 5，监测 GC CPU 与整机或容器资源，自动扩缩堆并让出或收回内存，兼顾多个 JVM 邻居。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">JDK 28（EA）两个 ZGC JEP：更快启动 / 预热 + 自适应堆 sizing</text>
+
+            <!-- left panel -->
+            <rect x="24" y="44" width="414" height="366" rx="14" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="42" y="70" font-size="12" font-weight="800" class="svg-teal">JEP 545 · Faster Startup and Warmup</text>
+            <text x="42" y="88" font-size="9.2" class="svg-muted">目标：不再需要在「启动快」与「预热快」之间二选一</text>
+
+            <rect x="42" y="102" width="378" height="44" rx="8" class="svg-panel"/>
+            <text x="56" y="120" font-size="9.8" font-weight="700" class="svg-ink">① 默认只提交很小的初始堆（JEP 目标 2MB 量级）</text>
+            <text x="56" y="137" font-size="8.8" class="svg-muted">启动阶段不再一次性 commit / pre-touch 巨量内存</text>
+            <path d="M231 148 L231 160" class="svg-line" stroke-width="1.4"/><polygon points="231,164 226,156 236,156" class="svg-muted"/>
+
+            <rect x="42" y="168" width="378" height="48" rx="8" class="svg-panel"/>
+            <text x="56" y="187" font-size="9.8" font-weight="700" class="svg-ink">② 检测到 GC 频繁 / 估算分配率 → 并发扩容</text>
+            <text x="56" y="204" font-size="8.8" class="svg-ink2">GC 工作线程按越来越大的步长并发扩容，扩容次数有对数上界；</text>
+            <text x="56" y="216" font-size="8.8" class="svg-muted">GC 工作线程不会使用超过可用 CPU 线程的 25%</text>
+            <path d="M231 218 L231 230" class="svg-line" stroke-width="1.4"/><polygon points="231,234 226,226 236,226" class="svg-muted"/>
+
+            <rect x="42" y="238" width="378" height="44" rx="8" class="svg-panel"/>
+            <text x="56" y="257" font-size="9.8" font-weight="700" class="svg-ink">③ 扩容时并发预触碰（pre-touch）新页</text>
+            <text x="56" y="273" font-size="8.8" class="svg-muted">由 GC 线程承担缺页成本，不阻塞应用线程</text>
+            <path d="M231 284 L231 296" class="svg-line" stroke-width="1.4"/><polygon points="231,300 226,292 236,292" class="svg-muted"/>
+
+            <rect x="42" y="304" width="378" height="44" rx="8" class="svg-panel"/>
+            <text x="56" y="323" font-size="9.8" font-weight="700" class="svg-ink">④ Linux 6.1+：扩容时把 4KB 页升级为 2MB 大页</text>
+            <text x="56" y="339" font-size="8.8" class="svg-muted">无需提前由 root 预配 HugePages 池（JEP 说明）</text>
+
+            <rect x="42" y="358" width="378" height="40" rx="8" fill="#0d9488" fill-opacity=".1" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="56" y="376" font-size="9.2" class="svg-ink2">JEP 案例（Spring PetClinic）：启动 9.45s → 5.84s（约 -38%）</text>
+            <text x="56" y="391" font-size="9.2" class="svg-ink2">预热 80s → 10s 内（约 -90%）；与自适应堆同时启用效果最佳</text>
+
+            <!-- right panel -->
+            <rect x="462" y="44" width="414" height="366" rx="14" fill="#7c3aed" fill-opacity=".06" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="480" y="70" font-size="12" font-weight="800" class="svg-violet">JEP 546 · Adaptive Heap Sizing（可选）</text>
+            <text x="480" y="88" font-size="9.2" class="svg-muted">-XX:+UseZGC -XX:+ZAdaptiveHeapSizing（JDK 28 EA 才有）</text>
+
+            <rect x="480" y="102" width="378" height="46" rx="8" class="svg-panel"/>
+            <text x="494" y="121" font-size="9.8" font-weight="700" class="svg-ink">默认最大堆 ≈ 100% 物理内存 − 少量保留</text>
+            <text x="494" y="138" font-size="8.8" class="svg-muted">旧默认是物理内存的 25%；开启后可能用更多内存</text>
+
+            <rect x="480" y="158" width="378" height="52" rx="8" class="svg-panel"/>
+            <text x="494" y="177" font-size="9.8" font-weight="700" class="svg-ink">目标强度：-XX:ZGCIntensity=5（默认）</text>
+            <text x="494" y="194" font-size="8.8" class="svg-ink2">调低（如 4）→ GC 更少、CPU 更省、内存更多</text>
+            <text x="494" y="206" font-size="8.8" class="svg-ink2">调高 → GC 更勤、内存更省、CPU 更多</text>
+
+            <rect x="480" y="222" width="378" height="58" rx="8" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="494" y="241" font-size="9.8" font-weight="700" class="svg-violet">控制环：让 GC CPU 贴近目标强度</text>
+            <text x="494" y="258" font-size="8.8" class="svg-ink2">GC CPU 高于目标 → 扩堆（下轮 GC 结束调整，平滑防抖）</text>
+            <text x="494" y="273" font-size="8.8" class="svg-ink2">GC CPU 低于目标 → 缩堆，并重新平衡年轻代 / 老年代</text>
+
+            <rect x="480" y="290" width="378" height="56" rx="8" class="svg-panel"/>
+            <text x="494" y="309" font-size="9.8" font-weight="700" class="svg-ink">好邻居：监测整机 / 容器与其他 JVM</text>
+            <text x="494" y="326" font-size="8.8" class="svg-ink2">占用内存多但 CPU 少 → 缩堆让出内存；反之扩堆</text>
+            <text x="494" y="340" font-size="8.8" class="svg-ink2">JEP 案例：16GB 容器内 SPECjbb 与 H2 等多个 JVM 自动让位</text>
+
+            <rect x="480" y="358" width="378" height="40" rx="8" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="494" y="376" font-size="9" class="svg-ink2">JEP：与 JEP 545 同开时，无需再设 -Xms/-Xmx/SoftMaxHeapSize/</text>
+            <text x="494" y="391" font-size="9" class="svg-ink2">-XX:+AlwaysPreTouch；务必配容器 memory limit 与监控</text>
+
+            <!-- bottom -->
+            <rect x="24" y="424" width="852" height="48" rx="10" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="42" y="444" font-size="10.2" class="svg-ink2">状态提醒（2026-12-30）：JDK 28 处于 Rampdown Phase One，JEP 545 / 546 状态为 Integrated（已集成到 28，未 GA）。</text>
+            <text x="42" y="462" font-size="10.2" class="svg-ink2">生产请继续使用 JDK 25 LTS 或 JDK 27；JDK 28 可在测试环境用 EA 构建评估，待 GA 后再做迁移与压测。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 10-3</span>
+          <span>JDK 28（EA）的两个 ZGC 新 JEP：545 用小初始堆 + 并发大步扩容 / 预触碰 / 大页升级解决启动与预热；546 用 GC 强度目标自动平衡内存与 CPU，并做容器里的好邻居。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 10.8 ============ -->
+      <h2 id="s10-8"><span class="h-num">10.8</span><span class="h-text">附录 A：术语速查表</span></h2>
+
+      <div class="grid-3">
+        <div class="mini-card term-card">
+          <h4>染色指针 <span class="en">Colored Pointer</span></h4>
+          <p>把 GC 状态编码进 64 位引用的元数据位。分代 ZGC 用低 16 位：RRRR 重映射、MM 老标记、mm 小标记、FF 终结器、rr 记忆集，地址在高位。</p>
+          <span class="where">第 3、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>无色指针 <span class="en">Colorless Pointer / zaddress</span></h4>
+          <p>去掉元数据位、可直接解引用的普通地址，出现在栈与寄存器；读 / 写屏障负责在它与彩色指针之间转换。</p>
+          <span class="where">第 3、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>读屏障 <span class="en">Load Barrier</span></h4>
+          <p>应用线程读引用字段时执行：快路径去色并判断颜色；过期引用进慢路径查页侧转发表并 CAS 自愈。分代 ZGC 中不再负责标记。</p>
+          <span class="where">第 4、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>写屏障 <span class="en">Store Barrier</span></h4>
+          <p>写引用字段时执行：给新值上色、SATB 报告旧值、把老年代字段地址记入记忆集；融合快路径 + store buffer 中路径 + C++ 慢路径。</p>
+          <span class="where">第 4、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Good / Bad 颜色与翻色</h4>
+          <p>全局掩码定义「哪种颜色算当前有效」；翻色只改全局掩码并修补已编译屏障的立即数，让全堆旧引用瞬间过期，修复交给屏障按需完成。</p>
+          <span class="where">第 3、6 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Region / ZPage</h4>
+          <p>堆的管理单位：小页 2MB、中页 2–32MB（按堆大小定范围，堆 &lt;128MB 关闭）、大页按 2MB 取整且一页一对象；分代后每页有 Young / Old 身份。</p>
+          <span class="where">第 3、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>页年龄与原地老化 <span class="en">Age in Place</span></h4>
+          <p>年轻页年龄从 Eden → Survivor1…14 → Old；密集页与大对象页不搬移，Minor 后整页年龄 +1 或原地晋升，免去复制开销。</p>
+          <span class="where">第 5、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>疏散集 <span class="en">Relocation Set</span></h4>
+          <p>本轮选中要搬移的页集合。年轻代按 ZYoungCompactionLimit（25）、老年代按 ZFragmentationLimit（5）选择；空页直接释放，大对象页永不搬。</p>
+          <span class="where">第 5、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>转发表 <span class="en">Forwarding Table</span></h4>
+          <p>按页组织的「旧地址 → 新地址」映射，不写进旧对象头；旧页搬空即可复用，旧引用靠读屏障按需自愈，未访问的留到下一轮 remap。</p>
+          <span class="where">第 5 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>记忆集 <span class="en">Remembered Set</span></h4>
+          <p>记录老年代哪些字段可能指向年轻代。每老年代页一对位图（1 bit / 8 字节槽位），应用写 current、GC 读 previous，Pause Mark Start 原子交换。</p>
+          <span class="where">第 7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>SATB</h4>
+          <p>Snapshot-At-The-Beginning：标记开始时做快照，写屏障在该字段本轮首次被覆盖时报告旧值，保证快照时刻可达的对象都被标记，不漏标。</p>
+          <span class="where">第 4、7 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Live Map</h4>
+          <p>每页记录存活对象分布的位图；标记时置位、用于统计页存活量、选择疏散集，并在读 / 标记屏障中判断对象是否已标记。</p>
+          <span class="where">第 4、5 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Allocation Stall</h4>
+          <p>业务线程申请页失败后阻塞等待内存，期间触发异步 GC。不计入 Pause 却直接拉高尾延迟；日志与 JFR 均可观测。</p>
+          <span class="where">第 6、9 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>SoftMaxHeapSize</h4>
+          <p>堆的软上限：启发式尽量不超过它，但为避免分配停滞允许临时突破到 -Xmx，事后收缩；未显式指定 -Xmx / MaxRAMPercentage / SoftMaxHeapSize 时默认取最大堆的 90%。</p>
+          <span class="where">第 9 章</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>MMU</h4>
+          <p>Minimum Mutator Utilization：在给定时间窗口（如 10ms）内应用线程至少能运行的时间占比，综合反映暂停频率与时长，ZGC 周期统计会打印。</p>
+          <span class="where">第 6、9 章</span>
+        </div>
+      </div>
+
+      <!-- ============ 10.9 ============ -->
+      <h2 id="s10-9"><span class="h-num">10.9</span><span class="h-text">附录 B：JEP 与版本年表</span></h2>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>JDK / 时间</th><th>JEP</th><th>内容</th><th>与 ZGC 的关系</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>JDK 11 · 2018</td><td>JEP 333</td><td>ZGC 实验特性登场：单代、染色指针 + 读屏障、并发标记与重定位</td><td>仅 Linux/x64，目标停顿 ≤10ms、相对 G1 吞吐下降 ≤15%</td></tr>
+            <tr><td>JDK 13 · 2019</td><td>JEP 351</td><td>ZGC 归还空闲内存（Uncommit，实验）</td><td>后来的 <code>-XX:+ZUncommit</code> / <code>ZUncommitDelay</code> 前身</td></tr>
+            <tr><td>JDK 14 · 2020</td><td>JEP 364 / 365</td><td>ZGC 移植到 macOS / Windows（实验）</td><td>跨平台支持</td></tr>
+            <tr><td>JDK 15 · 2020</td><td>JEP 377；JEP 379</td><td>ZGC 转为正式产品特性；Shenandoah 转正</td><td>不再需要解锁实验选项</td></tr>
+            <tr><td>JDK 16 · 2021</td><td>JEP 376</td><td>ZGC 并发线程栈处理</td><td>根扫描移出 STW，停顿进入亚毫秒级</td></tr>
+            <tr><td>JDK 21 · 2023 LTS</td><td>JEP 439</td><td>分代 ZGC（Generational ZGC）</td><td>需 <code>-XX:+UseZGC -XX:+ZGenerational</code>；写屏障 + SATB + 双缓冲记忆集</td></tr>
+            <tr><td>JDK 23 · 2024</td><td>JEP 474</td><td>ZGC 分代模式成为默认</td><td>单代开始退场，<code>-XX:-ZGenerational</code> 才选单代</td></tr>
+            <tr><td>JDK 24 · 2025</td><td>JEP 490；JEP 404 / 475</td><td>移除非分代 ZGC；分代 Shenandoah 实验；G1 延迟屏障展开</td><td>ZGC 只剩分代；<code>ZGenerational</code> 选项移除</td></tr>
+            <tr><td>JDK 25 · 2025 LTS</td><td>JEP 519；JEP 521</td><td>紧凑对象头转正（可选）；分代 Shenandoah 转正</td><td>首个只有分代 ZGC 的 LTS；对象头 12 → 8 字节</td></tr>
+            <tr><td>JDK 26 · 2026</td><td>JEP 516；JEP 522</td><td>AOT 对象缓存支持任意 GC；G1 减少同步提升吞吐</td><td>ZGC 也能配合 AOT 缓存加速启动</td></tr>
+            <tr><td>JDK 27 · 2026-09-15 GA</td><td>JEP 534；JEP 523</td><td>紧凑对象头默认；G1 成为所有环境默认收集器</td><td>ZGC 默认对象头更小；小容器也默认 G1</td></tr>
+            <tr><td>JDK 28 · 2027-03-09 计划（EA）</td><td>JEP 545；JEP 546；JEP 535</td><td>ZGC 更快启动与预热；ZGC 自适应堆 sizing；分代 Shenandoah 默认</td><td><code>-XX:+ZAdaptiveHeapSizing</code>、<code>-XX:ZGCIntensity=5</code>；截至 2026-12-30 未 GA</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- ============ 10.10 ============ -->
+      <h2 id="s10-10"><span class="h-num">10.10</span><span class="h-text">附录 C：常见问题 FAQ</span></h2>
+
+      <div class="quiz">
+        <details>
+          <summary>ZGC 真的「完全没有停顿」吗？</summary>
+          <div class="answer"><p>不是。ZGC 仍有微秒级的 STW 同步点（Pause Mark Start / Mark End / Relocate Start 等，官方目标是不超过 1ms）。而且请求尾延迟还会受屏障慢路径、Allocation Stall、其他 safepoint（JIT 去优化、JVMTI、JFR）以及业务自身慢查询 / 锁竞争影响。正确说法是：GC 停顿通常几十微秒、与堆大小无关。</p></div>
+        </details>
+        <details>
+          <summary>JDK 21 / 25 / 27 分别怎么开启分代 ZGC？还需要 <code>-XX:+ZGenerational</code> 吗？</summary>
+          <div class="answer"><p>JDK 21：需要 <code>-XX:+UseZGC -XX:+ZGenerational</code>；JDK 23 起分代默认，单代要用 <code>-XX:-ZGenerational</code>；JDK 24 移除单代模式并移除该选项。今天在 JDK 25 / 27 上只需 <code>-XX:+UseZGC</code>；加上 <code>-XX:+ZGenerational</code> 只会得到「已在 24.0 移除」的警告并被忽略。</p></div>
+        </details>
+        <details>
+          <summary>堆只有 2–4GB 的小服务，适合用 ZGC 吗？</summary>
+          <div class="answer"><p>可以，取决于你对 p999 的敏感度和 CPU 余量。ZGC 官方称适用于几百 MB 到 16TB 的堆；Gunnar Morling 的 4 核 4GB 微服务实验里 ZGC 的 p999 / p9999 明显优于 G1。但小堆时 ZGC 的并发线程数会被堆大小限制（2% 堆 / 2MB 小页），且屏障与并发线程照样花 CPU；如果服务 CPU 已经很紧张、或对尾延迟不敏感，默认 G1 可能更划算。务必用你自己的负载实测。</p></div>
+        </details>
+        <details>
+          <summary>ZGC 需要设置 <code>-Xmn</code>、<code>-XX:NewRatio</code> 吗？</summary>
+          <div class="answer"><p>不需要，也不应该。分代 ZGC 没有固定地址区间的年轻代 / 老年代，页动态归属两代，代大小、GC 线程数与晋升阈值都由启发式自动调整；<code>-Xmn</code> / <code>NewRatio</code> / <code>SurvivorRatio</code> 等是给固定分区或按代比例配置的收集器用的，迁移时应删掉。</p></div>
+        </details>
+        <details>
+          <summary>ZGC 支持压缩指针吗？JDK 27 默认的紧凑对象头能让它用 4 字节引用吗？</summary>
+          <div class="answer"><p>不支持。ZGC 不支持压缩对象引用，即使命令行传了 <code>-XX:+UseCompressedOops</code> 也不会按 4 字节引用工作，对象引用始终是 8 字节；紧凑对象头（JEP 519 / 534）压缩的是对象头（12 → 8 字节），不是引用。因此引用密集的应用从 G1 切到 ZGC 后堆占用可能上升；如果特别在意这点且堆小于 32GB，可以同时评估支持压缩指针的 Shenandoah。</p></div>
+        </details>
+        <details>
+          <summary>为什么日志里 <code>Concurrent Relocate</code> 几百毫秒不算停顿？该看哪些才判断停顿？</summary>
+          <div class="answer"><p>以 <code>Concurrent</code> 开头的阶段都与业务线程并发执行，耗时长短不是 STW 停顿（但会抢 CPU，并把分配窗口拉长）。判断 STW 看 <code>Pause ...</code> 行或 JFR <code>jdk.GCPhasePause</code>；判断请求侧等待还要看 <code>Allocation Stall</code> / <code>jdk.ZAllocationStall</code> 和其他 safepoint。</p></div>
+        </details>
+        <details>
+          <summary>日志 Pause 都只有几十微秒，但接口 p999 偶发尖刺，最可能是什么？</summary>
+          <div class="answer"><p>优先排查 Allocation Stall（看日志与 JFR ZAllocationStall），其次是非 GC safepoint（JFR SafepointBegin）、屏障慢路径（翻色 / 重定位后集中访问引用密集代码），最后是业务自身的慢 SQL / 下游 / 锁竞争。方法见第 9 章 9.5–9.6 节：把请求延迟尖刺与各类事件放在同一条时间线上对齐。</p></div>
+        </details>
+        <details>
+          <summary>出现 Allocation Stall 怎么办？为什么不能只调 GC 参数？</summary>
+          <div class="answer"><p>Stall 的本质是「可用空间 / 回收速度跟不上分配」。按顺序处置：加堆余量（增大 -Xmx 或给更多 headroom）→ 加 CPU / 查容器限流 → 削分配尖峰与大对象分配、错开批任务 → 治理长寿对象 / 大缓存 → 检查配置（是否误用定时回收、线程过少）→ 若资源约束无法满足则重新评估 G1。调 <code>ZAllocationSpikeTolerance</code> 只能让 GC 更早触发，在堆本身不够大时往往治标不治本。</p></div>
+        </details>
+        <details>
+          <summary>10–25% 堆余量是官方公式吗？必须严格按这个留吗？</summary>
+          <div class="answer"><p>不是官方公式。Oracle 文档的原则是给够 headroom，具体取决于分配率与存活集，越多越从容但别浪费；10–25% 是公开资料与实践总结出的经验区间。估算思路是：并发周期内分配速率 × 周期时长 + 疏散目标空间 + 突发安全垫。最终以日志（Allocation Stalls、GC 后存活集、周期长度）与 JFR 实测为准；高分配率或大存活集要留得更多。</p></div>
+        </details>
+        <details>
+          <summary>JDK 28 的 <code>-XX:+ZAdaptiveHeapSizing</code> 能用在现在的生产环境吗？</summary>
+          <div class="answer"><p>截至 2026-12-30 不能。JDK 28 仍处于早期访问（Rampdown Phase One，GA 计划 2027-03-09），JEP 545 / 546 虽已集成但尚未 GA；JDK 25 / 27 也没有这两个选项。当前生产请继续使用 JDK 25 LTS 或 JDK 27，按第 9 章的方法手动设置堆与观测；JDK 28 可在测试环境用 EA 构建评估其启动、预热与自适应堆表现，待 GA 后再做迁移压测。</p></div>
+        </details>
+        <details>
+          <summary>单代 ZGC 的知识还有用吗？</summary>
+          <div class="answer"><p>作为历史与对照有用，但 JDK 24 起已无单代模式。今天看到「ZGC 三倍内存映射」「ZGC 没有写屏障」「用 -XX:+ZGenerational 开启分代」等说法，都要先核对文章年份；实际排障与调优应以分代 ZGC（JDK 25 / 27）为准。</p></div>
+        </details>
+        <details>
+          <summary>ZGC 和 Shenandoah 怎么选？</summary>
+          <div class="answer"><p>两者都把标记与搬移主体放在并发阶段，停顿都很低。ZGC 的停顿更极致且稳定（与堆大小无关，目标 &lt;1ms），适合极大堆与严苛 p999，但不支持压缩指针；Shenandoah 用对象头转发指针 + 读引用屏障，支持压缩指针，适合堆小于 32GB、指针密集、想兼顾内存效率的低延迟场景，且 JDK 25 起有分代模式（JDK 28 计划默认）。还要看发行版是否包含 Shenandoah（Oracle JDK 构建默认不含），最终以同条件 A/B 压测为准。</p></div>
+        </details>
+      </div>
+
+      <!-- ============ 10.11 ============ -->
+      <h2 id="s10-11"><span class="h-num">10.11</span><span class="h-text">全书结语：一条因果链带走整本小册</span></h2>
+
+      <p>最后，用一张图把全书 10 章串成同一条因果链。如果你能合上书，不看笔记把这条链复述出来，并说清每一环「为什么必须这样、代价是什么」，就已经真正掌握了 ZGC。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 450" role="img" aria-label="全书因果链总图：停顿来自标记与搬移必须停世界，ZGC 用染色指针与页侧转发表做地基，用读屏障写屏障加并发标记与重定位把重活移出停顿，再用分代与双缓冲记忆集把成本花在年轻代，代价是 CPU、屏障和约 10 到 25 百分比堆余量与 Allocation Stall 风险，落地靠选型决策树、日志 JFR 观测与 A/B 压测。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">ZGC 全书因果链：从「为什么停顿」到「怎么用对」</text>
+
+            <!-- row 1 -->
+            <rect x="24" y="48" width="264" height="112" rx="12" fill="#ef4444" fill-opacity=".06" stroke="#ef4444" stroke-opacity=".35"/>
+            <text x="42" y="72" font-size="10.8" font-weight="800" class="svg-red">① 痛点 · 第 1–2 章</text>
+            <text x="42" y="94" font-size="9.8" class="svg-ink2">STW 来自标记与搬移必须停世界；</text>
+            <text x="42" y="112" font-size="9.8" class="svg-ink2">停顿随存活集 / 堆规模增长；</text>
+            <text x="42" y="130" font-size="9.8" class="svg-ink2">吞吐、延迟、内存不可兼得。</text>
+            <text x="42" y="150" font-size="8.8" class="svg-muted">ZGC 选择延迟优先 + 并发回收</text>
+            <path d="M292 104 L310 104" class="svg-line" stroke-width="1.6"/><polygon points="314,104 306,99 306,109" class="svg-muted"/>
+
+            <rect x="318" y="48" width="264" height="112" rx="12" fill="#2563eb" fill-opacity=".06" stroke="#2563eb" stroke-opacity=".35"/>
+            <text x="336" y="72" font-size="10.8" font-weight="800" class="svg-blue">② 地基 · 第 3 章</text>
+            <text x="336" y="94" font-size="9.8" class="svg-ink2">Region（小 / 中 / 大页）+</text>
+            <text x="336" y="112" font-size="9.8" class="svg-ink2">染色指针（颜色位在引用里）+</text>
+            <text x="336" y="130" font-size="9.8" class="svg-ink2">页级 live map 与页侧转发表。</text>
+            <text x="336" y="150" font-size="8.8" class="svg-muted">对象头不记 GC 状态；翻色 O(1)</text>
+
+            <path d="M586 104 L604 104" class="svg-line" stroke-width="1.6"/><polygon points="608,104 600,99 600,109" class="svg-muted"/>
+
+            <rect x="612" y="48" width="264" height="112" rx="12" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="630" y="72" font-size="10.8" font-weight="800" class="svg-teal">③ 并发机关 · 第 4–6 章</text>
+            <text x="630" y="94" font-size="9.8" class="svg-ink2">读屏障去色 / 自愈，写屏障上色 /</text>
+            <text x="630" y="112" font-size="9.8" class="svg-ink2">SATB / 记忆集；并发 Mark 与 Relocate；</text>
+            <text x="630" y="130" font-size="9.8" class="svg-ink2">三暂停三并发，STW 只剩固定工作。</text>
+            <text x="630" y="150" font-size="8.8" class="svg-muted">典型停顿几十 µs，与堆大小无关</text>
+
+            <!-- connector row1 -> row2 -->
+            <path d="M744 160 L744 186 L450 186 L450 204" class="svg-line" stroke-width="1.6" fill="none"/>
+            <polygon points="450,208 445,200 455,200" class="svg-muted"/>
+
+            <!-- row 2 -->
+            <rect x="612" y="216" width="264" height="112" rx="12" fill="#d97706" fill-opacity=".07" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="630" y="240" font-size="10.8" font-weight="800" class="svg-amber">④ 分代 · 第 7–8 章</text>
+            <text x="630" y="262" font-size="9.8" class="svg-ink2">年轻 / 老年代 + 精确双缓冲记忆集；</text>
+            <text x="630" y="280" font-size="9.8" class="svg-ink2">Minor 高频轻量、Major 偶尔；</text>
+            <text x="630" y="298" font-size="9.8" class="svg-ink2">原地老化、大对象页不搬移。</text>
+            <text x="630" y="318" font-size="8.8" class="svg-muted">吞吐追上 G1 区间，按业务与资源选型</text>
+
+            <path d="M608 272 L590 272" class="svg-line" stroke-width="1.6"/><polygon points="586,272 594,267 594,277" class="svg-muted"/>
+
+            <rect x="318" y="216" width="264" height="112" rx="12" fill="#7c3aed" fill-opacity=".06" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="336" y="240" font-size="10.8" font-weight="800" class="svg-violet">⑤ 代价 · 第 9 章</text>
+            <text x="336" y="262" font-size="9.8" class="svg-ink2">CPU：屏障快慢路径 + 并发线程；</text>
+            <text x="336" y="280" font-size="9.8" class="svg-ink2">内存：10–25%+ 余量与原生元数据；</text>
+            <text x="336" y="298" font-size="9.8" class="svg-ink2">尾延迟：Allocation Stall 不在 Pause 里。</text>
+            <text x="336" y="318" font-size="8.8" class="svg-muted">先算清三本账，再谈调参与排障</text>
+
+            <path d="M314 272 L296 272" class="svg-line" stroke-width="1.6"/><polygon points="292,272 300,267 300,277" class="svg-muted"/>
+
+            <rect x="24" y="216" width="264" height="112" rx="12" fill="#059669" fill-opacity=".06" stroke="#059669" stroke-opacity=".35"/>
+            <text x="42" y="240" font-size="10.8" font-weight="800" class="svg-teal">⑥ 落地 · 第 8–10 章</text>
+            <text x="42" y="262" font-size="9.8" class="svg-ink2">选型决策树 + 迁移六步清单；</text>
+            <text x="42" y="280" font-size="9.8" class="svg-ink2">-Xlog:gc* + JFR 对齐时间线；</text>
+            <text x="42" y="298" font-size="9.8" class="svg-ink2">5 个实验 + 同条件 A/B 压测与灰度。</text>
+            <text x="42" y="318" font-size="8.8" class="svg-muted">让判断力落到可重复的工程流程</text>
+
+            <!-- bottom four takeaways -->
+            <rect x="24" y="350" width="852" height="78" rx="12" class="svg-panel"/>
+            <text x="42" y="374" font-size="10.8" font-weight="800" class="svg-ink">带走四句话</text>
+            <text x="42" y="396" font-size="10.2" class="svg-ink2">1. 停顿靠并发消，并发靠染色指针与屏障保正确；2. 分代把回收成本集中花在朝生夕灭的年轻代上；</text>
+            <text x="42" y="416" font-size="10.2" class="svg-ink2">3. 低停顿 ≠ 低尾延迟，Allocation Stall 与慢路径要单独观测；4. 切不切、怎么调，永远用自己的负载与 A/B 数据说话。</text>
+
+            <text x="24" y="444" font-size="9.2" class="svg-muted">基准 JDK 25 LTS / JDK 27；JDK 28 早期访问动态见第 10 章 10.7 节。更新于 2026-12-30。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 10-4</span>
+          <span>全书因果链总图：痛点 → 地基 → 并发机关 → 分代与选型 → 代价与观测 → 落地验证，一条链串起 10 章。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <section class="recap" aria-label="全书要点回顾">
+        <h2>全书要点回顾</h2>
+        <ol>
+          <li><strong>停顿的根源（第 1–2 章）：</strong>标记与搬移对象时若应用线程继续改引用，会出现漏标或旧地址失效；把重活留在 STW 里，停顿就随存活集 / 堆规模增长。ZGC 的目标是用并发标记 + 并发重定位 + 亚毫秒同步把停顿与堆大小解耦。</li>
+          <li><strong>地基（第 3 章）：</strong>Region 分小 / 中 / 大页；GC 状态不写对象头，而在染色指针的颜色位与页级元数据里；单代靠高位 4 位 + 多映射，分代改为低 16 位元数据、高位地址、取消多映射；翻色只改全局 good / bad 掩码并修补 JIT 屏障，O(1) 让全堆旧引用过期。</li>
+          <li><strong>并发标记（第 4 章）：</strong>分代 ZGC 用写屏障做 SATB 标记，读屏障只去色与修复；三类屏障（Load / Mark / Store）各看不同位域；快路径轻、慢路径 C++ 兜底；标记记账靠 live map 与标记栈。</li>
+          <li><strong>并发重定位（第 5 章）：</strong>按页选疏散集；转发信息放页侧转发表而非对象头，旧页搬空即可复用；应用线程读到旧地址时读屏障查表修正并 CAS 自愈，没读到的留到下一轮 remap；Pause Relocate Start 只做固定同步工作。</li>
+          <li><strong>完整周期与日志（第 6 章）：</strong>Minor（y）高频轻量，Major（Y 段 + O 段）偶尔且负责非强引用处理、类卸载与根 remap；只有 <code>Pause ...</code> 行是 STW；<code>Concurrent ...</code>、<code>Allocation Stalls</code>、<code>MMU</code>、<code>Forwarding Usage</code> 等要分开读；JFR <code>GCPhasePause</code> 与 <code>ZAllocationStall</code> 是排障主线。</li>
+          <li><strong>分代升级（第 7 章）：</strong>页有 Young / Old 身份，年轻页年龄 Eden → Survivor1…14 → Old；晋升阈值、代大小与线程自动调整；写屏障三合一（上色 + SATB + 记忆集）；精确双缓冲位图每 8 字节槽位 1 bit，current / previous 在 Pause Mark Start 原子交换；密集页与大对象页原地老化 / 晋升，源页搬空即复用，使并发重定位不必预留整份额外堆。</li>
+          <li><strong>横向对比与选型（第 8 章）：</strong>ZGC 用 CPU 与堆余量换微秒级停顿；G1 均衡且是 JDK 27 全环境默认；Shenandoah 用 Brooks 指针 + LRB 并保留压缩指针；Parallel 吞吐与足迹优先但全程 STW。公开数据要带版本、堆、CPU 与指标口径去读；默认 G1 起步，停顿主导尾延迟且资源有余量时选 ZGC，迁移按六步清单走并注意 ZGC 无压缩指针。</li>
+          <li><strong>代价、调优与排障（第 9 章）：</strong>三本账（延迟、CPU、内存）；堆余量 10–25% 是并发分配窗口 + 疏散目标 + 安全垫的经验叠加；Allocation Stall 不在 Pause 里却直接伤 p999；常用参数只有堆、SoftMaxHeapSize、大页、AlwaysPreTouch、Uncommit 与线程，启发式参数一般不动；观测靠 <code>-Xlog:gc*</code> + JFR + jcmd，先对齐时间线再处置。</li>
+          <li><strong>实验与前沿（第 10 章）：</strong>5 个实验覆盖启动体检、Minor / Major 阶段、制造 Stall、JFR 观测与 G1 / ZGC A/B；JDK 24–27 完成分代收口、紧凑对象头默认与 AOT 缓存兼容；JDK 28（早期访问）通过 JEP 545 / 546 把 ZGC 的下一步指向更快启动预热与自适应堆 sizing。</li>
+        </ol>
+      </section>
+
+      <h2 id="s10-quiz" data-no-toc><span class="h-text">写在最后：三个问题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>如果把 ZGC 的 STW 停顿目标从「≤1ms」改成「≤10ms」，哪些设计可以大幅简化？为什么它仍然选择把停顿压到微秒级？</summary>
+          <div class="answer">
+            <p>如果可以容忍 10ms 级停顿，部分原本必须并发的重活可以挪回 STW（例如不把转发完全放到页侧转发表而利用对象头、减少屏障复杂度，或在重定位阶段多停一会儿同步），屏障与并发协调的复杂度会下降。但 ZGC 的核心卖点是：在几百 MB 到 16TB 的堆上都保持停顿与堆大小无关，让大堆、大存活集服务的 p999 / p9999 不被 GC 毛刺污染。G1 已经能提供百毫秒内大部分停顿目标；如果 ZGC 把目标放宽到 10ms，它就要在「吞吐与足迹优于 G1」的同一赛道正面竞争，而放弃自己「尾延迟确定性」的独特价值。因此分代 ZGC（JEP 439）的选择是：保留 ≤1ms 停顿，同时通过分代把吞吐和内存效率追回来。</p>
+          </div>
+        </details>
+        <details>
+          <summary>不运行程序，只给你一份 GC 日志：出现大量 <code>Minor Collection (Allocation Stall)</code>，且每次汇总行里 <code>used-&gt;used</code> 回收后几乎不降，<code>Allocation Stalls:</code> 表数字持续增长。你的前三个判断与处置是什么？</summary>
+          <div class="answer">
+            <p>① 回收后 <code>used</code> 几乎不降，说明存活集很大或对象在快速晋升，不是「GC 没干活」；先怀疑堆余量不足：最小存活集已接近 Xmx，并发期间没有呼吸空间，需要增大 <code>-Xmx</code>（或同时排查为什么这么多对象活着）。② Stall 导致异步 Minor，但 Minor 腾不出多少空间，于是更频繁地撞 Stall，形成恶性循环；需要检查对象生命周期（大缓存、会话、静态集合）与年轻代晋升行为（Age Table / tenuring threshold）。③ 若存活集确实合理但堆暂时不能加，则检查 CPU / 容器限流（GC 线程是否被饿住）与分配尖峰、大对象分配，先削峰或加 CPU 缓解；最后才考虑 <code>ZAllocationSpikeTolerance</code> 等启发式或重新评估收集器。核心判断：这是容量 / 速度问题，不是 Pause 同步问题。</p>
+          </div>
+        </details>
+        <details>
+          <summary>用 2–3 句话向没读过本书的同事解释：「ZGC 停顿 50µs」和「我的接口 p999 是 20ms」为什么不矛盾？</summary>
+          <div class="answer">
+            <p>GC 日志里的 50µs 只是 Stop-The-World 暂停本身的时间；一个请求的尾延迟还会被三本账叠加：业务线程自己承担的读 / 写屏障慢路径、申请内存失败时的 Allocation Stall（可能几毫秒且不计入 Pause），以及非 GC 的 safepoint、CPU 调度 / 容器限流和业务自身的慢查询 / 锁竞争。所以看 ZGC 服务的延迟，必须把 Pause 分位数、<code>ZAllocationStall</code>、其他 safepoint 与请求 p999 放在同一条时间线上对齐，而不是拿 Pause 数字当尾延迟保证。</p>
+          </div>
+        </details>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">完结 / 继续深入的方向</span>
+        <p>这本小册从「GC 为什么会停顿」一路走到「分代 ZGC 的机制、选型、调优与实验」。想继续深入，可以沿三条线走：<strong>读源码</strong>（OpenJDK <code>src/hotspot/share/gc/z/</code> 下的 <code>zBarrier</code>、<code>zMark</code>、<code>zRelocate</code>、<code>zGeneration</code>、<code>zRemembered</code>）、<strong>读 JEP 与设计文档</strong>（第 10 章年表里的每一份 JEP 都有完整 Motivation / Description / Risks）、<strong>做自己的 A/B 压测</strong>（把第 8–10 章的清单套到真实服务上）。祝你的下一次 GC 切换有数据、有依据、可回滚。</p>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch09.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 9 章　ZGC 的代价、调优与排障</span>
+      </a>
+      <a class="nav-card next" href="index.html">
+        <span class="dir">回到导读 →</span>
+        <span class="t">全书读完 · 返回目录与阅读路线</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 4 篇 · 第 10 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

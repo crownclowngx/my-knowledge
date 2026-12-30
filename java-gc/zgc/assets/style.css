@@ -1005,7 +1005,7 @@ a.chapter-card:hover { border-color: var(--blue); transform: translateY(-2px); b
 }
 
 /* ---------- 顶栏多章节链接：窄屏可横向滚动，避免溢出 ---------- */
-@media (max-width: 860px) {
+@media (max-width: 1220px) {
   .topnav {
     min-width: 0;
     overflow-x: auto;

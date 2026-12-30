@@ -1,0 +1,1103 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 9 章 ZGC 的代价、调优与排障 · ZGC 知识梳理</title>
+<meta name="description" content="第 9 章：ZGC 的 CPU、内存与尾延迟代价；10–25% 堆余量的来历；Allocation Stall 的成因、日志与 JFR 排查；JDK 27 ZGC 参数清单、监控方法与五种常见故障剧本。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html" class="active" aria-current="page">第 9 章</a>
+      <a href="ch10.html">第 10 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><a href="ch07.html"><span class="num">07</span><span>分代 ZGC 大升级</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch09.html" class="active" aria-current="page"><span class="num">09</span><span>代价、调优与排障</span></a></li>
+        <li><a href="ch10.html"><span class="num">10</span><span>实验、前沿与附录</span></a></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 4 篇 · 实践</div>
+      <h1>第 9 章　ZGC 的代价、调优与排障</h1>
+      <p class="lead">
+        前两章解释了分代 ZGC 如何把停顿压到微秒级、以及它在收集器家族里的位置。这一章算清账单：
+        这些低停顿是用什么 CPU、内存和复杂度换来的？为什么还需要 10–25% 的堆余量？日志里最该盯哪几行、JFR 里看哪些事件？
+        当接口 p999 出现尖刺时，如何一步步定位是 Allocation Stall、屏障慢路径，还是另一个 safepoint 在捣鬼。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：进阶 → 实战</span>
+        <span class="chip">约 28 分钟</span>
+        <span class="chip">前置：第 4–7 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">含真实日志与 JFR 示例</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 9.1 ============ -->
+      <h2 id="s9-1"><span class="h-num">9.1</span><span class="h-text">代价地图：低停顿的账单记在谁头上</span></h2>
+
+      <p>「ZGC 的停顿只有几十微秒」这句话没错，但它只描述了故事的一小半。一次请求的尾延迟（p999）、系统的吞吐上限、容器的内存水位，分别由三本不同的账决定：</p>
+
+      <ul>
+        <li><strong>延迟账：</strong>除了 STW 暂停，还包括跑在<strong>业务线程</strong>上的读 / 写屏障慢路径、申请内存失败时的 Allocation Stall，以及 JIT 去优化、JVMTI、JFR 等其他 safepoint。</li>
+        <li><strong>CPU 账：</strong>每次引用读写的屏障快路径、并发 GC 线程（标记、重定位、引用处理、记忆集扫描）占用的 CPU 与内存带宽；它们不与业务线程争抢「暂停时间」，但会直接吃掉吞吐与 CPU 余量。</li>
+        <li><strong>内存账：</strong>并发回收期间需要的堆余量、页侧转发表与记忆集位图等原生内存，以及运行期扩缩堆（commit / uncommit / page fault）带来的抖动。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 440" role="img" aria-label="ZGC 代价地图：延迟账包括几十微秒的 STW、业务线程上的屏障慢路径、Allocation Stall 与其他 safepoint；CPU 账包括每次读写的屏障快路径、并发 GC 线程与记忆集扫描；内存账包括约 10 到 25 百分比堆余量、转发表和位图等原生内存、扩缩堆抖动。三本账共同决定 p999、吞吐与内存占用。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">ZGC 代价地图：三本账共同决定 p999、吞吐与内存水位</text>
+
+            <!-- column 1: latency -->
+            <rect x="24" y="44" width="272" height="312" rx="14" fill="#ef4444" fill-opacity=".06" stroke="#ef4444" stroke-opacity=".35"/>
+            <text x="42" y="70" font-size="12" font-weight="800" class="svg-red">延迟账 · 业务线程感受到的等待</text>
+
+            <rect x="40" y="82" width="240" height="58" rx="9" class="svg-panel"/>
+            <text x="54" y="103" font-size="10.2" font-weight="700" class="svg-ink">STW Pause（几十 µs）</text>
+            <text x="54" y="120" font-size="9.2" class="svg-ink2">翻色 / 换位图 / 装转发表 / 线程同步</text>
+            <text x="54" y="133" font-size="8.8" class="svg-teal">通常很小，且与堆大小无关</text>
+
+            <rect x="40" y="148" width="240" height="62" rx="9" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".35"/>
+            <text x="54" y="169" font-size="10.2" font-weight="700" class="svg-ink">屏障慢路径（跑在业务线程）</text>
+            <text x="54" y="186" font-size="9.2" class="svg-ink2">翻色后首次访问：查转发表 / 修复 /</text>
+            <text x="54" y="200" font-size="9.2" class="svg-ink2">store buffer 满后进 C++ 慢路径</text>
+
+            <rect x="40" y="218" width="240" height="62" rx="9" fill="#ef4444" fill-opacity=".09" stroke="#ef4444" stroke-opacity=".45"/>
+            <text x="54" y="239" font-size="10.2" font-weight="700" class="svg-red">Allocation Stall（不在 Pause 里）</text>
+            <text x="54" y="256" font-size="9.2" class="svg-ink2">申请页失败 → 业务线程阻塞等内存</text>
+            <text x="54" y="270" font-size="9.2" class="svg-ink2">日志：Allocation Stall (thread) N ms</text>
+
+            <rect x="40" y="288" width="240" height="54" rx="9" class="svg-panel"/>
+            <text x="54" y="308" font-size="10.2" font-weight="700" class="svg-ink">其他 safepoint / 非 GC 因素</text>
+            <text x="54" y="325" font-size="9.2" class="svg-ink2">JIT 去优化、JVMTI、JFR、锁 / IO 等</text>
+
+            <!-- column 2: CPU -->
+            <rect x="314" y="44" width="272" height="312" rx="14" fill="#d97706" fill-opacity=".06" stroke="#d97706" stroke-opacity=".35"/>
+            <text x="332" y="70" font-size="12" font-weight="800" class="svg-amber">CPU 账 · 吞吐与资源的交换</text>
+
+            <rect x="330" y="82" width="240" height="58" rx="9" class="svg-panel"/>
+            <text x="344" y="103" font-size="10.2" font-weight="700" class="svg-ink">屏障快路径（每次引用读写）</text>
+            <text x="344" y="120" font-size="9.2" class="svg-ink2">读：去色 + 检查；写：融合检查 + 着色</text>
+            <text x="344" y="133" font-size="8.8" class="svg-muted">指针密集代码付费更多</text>
+
+            <rect x="330" y="148" width="240" height="62" rx="9" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".35"/>
+            <text x="344" y="169" font-size="10.2" font-weight="700" class="svg-ink">并发 GC 线程</text>
+            <text x="344" y="186" font-size="9.2" class="svg-ink2">标记、重定位、引用处理；默认并发线程</text>
+            <text x="344" y="200" font-size="9.2" class="svg-ink2">启发式约 25% CPU，且受堆大小约束</text>
+
+            <rect x="330" y="218" width="240" height="62" rx="9" class="svg-panel"/>
+            <text x="344" y="239" font-size="10.2" font-weight="700" class="svg-ink">记忆集与写屏障缓冲</text>
+            <text x="344" y="256" font-size="9.2" class="svg-ink2">老年代位图置位、年轻代扫描 previous、</text>
+            <text x="344" y="270" font-size="9.2" class="svg-ink2">store buffer 批量刷入的 C++ 开销</text>
+
+            <rect x="330" y="288" width="240" height="54" rx="9" fill="#d97706" fill-opacity=".07" stroke="#d97706" stroke-opacity=".3"/>
+            <text x="344" y="308" font-size="10.2" font-weight="700" class="svg-ink">公开吞吐口径</text>
+            <text x="344" y="325" font-size="9.2" class="svg-ink2">常见比 G1 低约 5–15%；分代已大幅缩小，</text>
+            <text x="344" y="338" font-size="9.2" class="svg-ink2">随堆、CPU、负载而变，必须实测</text>
+
+            <!-- column 3: memory -->
+            <rect x="604" y="44" width="272" height="312" rx="14" fill="#7c3aed" fill-opacity=".06" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="622" y="70" font-size="12" font-weight="800" class="svg-violet">内存账 · 用空间换并发</text>
+
+            <rect x="620" y="82" width="240" height="58" rx="9" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="634" y="103" font-size="10.2" font-weight="700" class="svg-ink">堆余量约 10–25%（经验区间）</text>
+            <text x="634" y="120" font-size="9.2" class="svg-ink2">并发分配窗口 + 疏散目标 + 突发缓冲</text>
+            <text x="634" y="133" font-size="8.8" class="svg-violet">不是官方硬公式，按负载实测</text>
+
+            <rect x="620" y="148" width="240" height="62" rx="9" class="svg-panel"/>
+            <text x="634" y="169" font-size="10.2" font-weight="700" class="svg-ink">原生元数据与辅助结构</text>
+            <text x="634" y="186" font-size="9.2" class="svg-ink2">页侧转发表、双缓冲记忆集位图、</text>
+            <text x="634" y="200" font-size="9.2" class="svg-ink2">标记栈、元空间 / 代码缓存 / 线程栈</text>
+
+            <rect x="620" y="218" width="240" height="62" rx="9" class="svg-panel"/>
+            <text x="634" y="239" font-size="10.2" font-weight="700" class="svg-ink">指针变宽（无压缩指针）</text>
+            <text x="634" y="256" font-size="9.2" class="svg-ink2">引用占 8 字节；引用密集堆可能比</text>
+            <text x="634" y="270" font-size="9.2" class="svg-ink2">G1 多占内存（紧凑对象头只省头部）</text>
+
+            <rect x="620" y="288" width="240" height="54" rx="9" class="svg-panel"/>
+            <text x="634" y="308" font-size="10.2" font-weight="700" class="svg-ink">扩缩堆与内存回归</text>
+            <text x="634" y="325" font-size="9.2" class="svg-ink2">uncommit 后重新 commit / page fault；</text>
+            <text x="634" y="338" font-size="9.2" class="svg-ink2">容器 RSS 需按堆 + 原生内存规划</text>
+
+            <!-- bottom -->
+            <rect x="24" y="368" width="852" height="52" rx="10" fill="#2563eb" fill-opacity=".07" stroke="#2563eb" stroke-opacity=".35"/>
+            <text x="42" y="390" font-size="10.8" class="svg-ink2">Pause 日志里的 50µs 只买了「延迟账」的第一格；p999 由三本账共同决定：屏障慢路径与 Stall 在业务线程上计时，</text>
+            <text x="42" y="409" font-size="10.8" class="svg-ink2">并发线程在 CPU 上计时，堆余量与原生元数据在内存上计时。排障第一步永远是：先确认尖刺记在哪本账上。</text>
+
+            <text x="24" y="434" font-size="9.8" class="svg-muted">并发线程启发式源自 JDK 27 zHeuristics.cpp（并行约 60% CPU、并发约 25% CPU，并受堆大小约束）；10–25% 余量为经验区间。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-1</span>
+          <span>ZGC 代价地图：延迟账（STW、屏障慢路径、Allocation Stall、其他 safepoint）、CPU 账（快路径、并发线程、记忆集）与内存账（余量、原生元数据、指针变宽）。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>屏障到底有多贵？</h3>
+
+      <p>「读屏障、写屏障」听起来只是多几条指令，但真实成本取决于代码访问引用字段的频率：</p>
+
+      <ul>
+        <li><strong>快路径：</strong>读屏障检查颜色并去色，在 x64 上可压到一次移位 / 位测试，AArch64 上也可用位测试完成检查；写屏障一次融合检查判断 SATB 与记忆集，通过后给新值着色。对基本类型数组、数值计算密集型代码，几乎没有额外成本。</li>
+        <li><strong>慢路径：</strong>读屏障遇到坏颜色（阶段刚翻转、对象被搬走）时进 C++ 查转发表、尝试 CAS 自愈；写屏障在 store buffer 满、首次写某字段、首次记录记忆集时进慢路径。慢路径「平时不常走，但每次走都由触发它的<strong>业务线程</strong>买单」，在大对象图遍历、序列化 / 反序列化、刚翻色后的集中访问里可能形成微秒到毫秒级的偶发抖动。</li>
+        <li><strong>指针密集度决定体感：</strong>链表 / 树 / 图遍历、缓存框架、ORM 序列化这类「每处理几个字节就要读一个引用」的程序，屏障执行次数远高于数值 / 日志 / IO 类代码，切换前应重点做 A/B。</li>
+      </ul>
+
+      <p>ZGC 没有任何一个「屏障开关」可以降低这笔 CPU 成本；它是换取亚毫秒停顿的基础。实践中能做的，是给足 CPU、减少无意义的引用读写（别把对象图搞得太深太杂），以及通过堆大小把 GC 频率控制在合理范围。</p>
+
+      <!-- ============ 9.2 ============ -->
+      <h2 id="s9-2"><span class="h-num">9.2</span><span class="h-text">堆余量：10–25% 从哪里来，怎么算</span></h2>
+
+      <p>Oracle 的 ZGC 调优文档只给了原则：<strong>必须给堆留出足够余量（headroom），让 GC 并发运行期间应用还能继续分配；余量需要多少取决于分配率与存活集，总体来说给得越多越好，但要在内存占用和 GC 频率之间找平衡。</strong>公开资料与工程实践中常说的「10–25%」是经验区间，不是 JDK 里的公式或硬指标。它主要来自三块叠加：</p>
+
+      <ol>
+        <li><strong>并发周期里的分配窗口：</strong>从本轮 GC 触发到本轮回收释放出可用页，应用线程一直在分配。周期越长、分配率越高，这段窗口吞掉的堆越多；若分配率突发，还要乘上 <code>ZAllocationSpikeTolerance</code>（默认 2.0）与约 3.3σ 的波动估计——这正是源码 <code>rule_minor_allocation_rate_dynamic</code> 的预测方式。</li>
+        <li><strong>疏散目标空间：</strong>并发复制要先把存活对象搬进目标页，旧页全部搬空后才能真正释放。虽然分代 ZGC 可以复用正在疏散的页、不必预留完整 to-space，但工作线程仍需一小部分目标页（<code>relocation_headroom</code>），堆越满越容易被迫原地重定位或退化为更保守的选择。</li>
+        <li><strong>突发与安全垫：</strong>分配尖峰、老年代暂时无法回收的大对象、以及「标记快结束但堆已经快满」的临界状态，都需要额外空间兜底；否则就会滑向 Allocation Stall。</li>
+      </ol>
+
+      <div class="codeblock"><code>所需余量的直觉公式（量级估算，非官方公式）：
+  最小余量 ≈ 分配速率 × 最长并发周期 + 疏散目标空间 + 突发安全垫
+
+示意：16GB 堆，业务峰值分配 500MB/s，一轮并发周期约 1.5s
+  → 仅并发窗口就要 500MB/s × 1.5s ≈ 0.75GB（约 4.7% 堆）
+  → 加上疏散目标与突发缓冲，留 15–20%（约 2.4–3.2GB）才比较从容
+  注：数字仅用于演示算法，真实取值请按你的分配率与 GC 周期日志估算。</code></div>
+
+      <h3>SoftMaxHeapSize：给「用多少」加一条软上限</h3>
+
+      <p>如果你不想把 <code>-Xmx</code> 调小（怕突发时 OOM），又不想平时让 ZGC 无节制占满最大堆，可以设置 <code>-XX:SoftMaxHeapSize</code>：ZGC 的启发式会尽量把堆控制在软上限以下（更积极地触发 GC）；但当不突破软上限就会导致分配停滞时，它仍可临时突破到 <code>-Xmx</code>，事后再收缩回来。一个典型组合是 <code>-Xmx8g -XX:SoftMaxHeapSize=6g</code>。</p>
+
+      <p>细节：如果命令行既没有显式指定 <code>-Xmx</code> / <code>-XX:MaxRAMPercentage</code>，也没有指定 <code>SoftMaxHeapSize</code>，JDK 27 源码会默认把 <code>SoftMaxHeapSize</code> 设为最大堆的 90%，避免软硬上限完全相同导致 GC 线程数等启发式抖动。</p>
+
+      <h3>Uncommit、大页与 AlwaysPreTouch：内存弹性 vs 延迟稳定</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>机制</th><th>JDK 27 默认行为</th><th>对延迟 / 内存的影响</th><th>怎么选</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>-XX:+ZUncommit</code></td>
+              <td>开启；<code>ZUncommitDelay=300</code> 秒</td>
+              <td>空闲内存归还 OS，省 RSS；但缩容后再次扩容需要 commit / 建页表 / 首次缺页，可能带来抖动。若 <code>-Xms == -Xmx</code>，uncommit 隐式禁用</td>
+              <td>内存敏感、流量波动大：保留默认；追求极低且稳定尾延迟：设 <code>Xms == Xmx</code>（自然关闭 uncommit），或显式关闭 / 延长 delay</td>
+            </tr>
+            <tr>
+              <td><code>-XX:+AlwaysPreTouch</code></td>
+              <td>关闭（<code>Pre-touch: Disabled</code>）</td>
+              <td>启动时把初始堆全部写入预触碰，启动变慢，但运行期第一次访问新页不再触发大量缺页中断，预热更平稳</td>
+              <td>低延迟服务、<code>Xms == Xmx</code> 时常开；若启动时间敏感，或采用 JDK 28（EA）的 JEP 545 / 546（扩容时并发预热 + 自适应堆），可不开</td>
+            </tr>
+            <tr>
+              <td><code>-XX:+UseLargePages</code></td>
+              <td>关闭（<code>Large Page Support: Disabled</code>）</td>
+              <td>ZGC 使用 2MB 大页，减少 TLB miss、提升访问效率；但 Linux 需提前配置 HugePages 池（通常需要 root）</td>
+              <td>Linux 生产可评估开启；同机其他 GC 也受益。透明大页（THP）对延迟敏感服务要谨慎，Oracle 文档并不推荐默认依赖它</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 440" role="img" aria-label="ZGC 堆余量构成示意：Xmx 内部分为存活集、并发周期分配窗口、疏散目标空间和突发安全垫；SoftMaxHeapSize 在 Xmx 内作为启发式软上限。下方时间线展示应用分配与并发标记、重定位交错进行，若余量不够就发生 Allocation Stall。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">堆余量不是「浪费」，而是并发回收期间的呼吸空间</text>
+
+            <!-- heap bar -->
+            <text x="24" y="62" font-size="10.6" class="svg-muted">-Xmx（硬上限）</text>
+            <rect x="24" y="70" width="852" height="58" rx="10" class="svg-panel"/>
+            <!-- live set -->
+            <rect x="30" y="76" width="250" height="46" rx="7" fill="#2563eb" fill-opacity=".22" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="155" y="98" text-anchor="middle" font-size="10.4" font-weight="700" class="svg-ink">存活集（GC 后仍活着）</text>
+            <text x="155" y="114" text-anchor="middle" font-size="8.8" class="svg-muted">不能回收，决定堆的下限</text>
+            <!-- headroom 1 -->
+            <rect x="286" y="76" width="128" height="46" rx="7" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="350" y="98" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">① 分配窗口</text>
+            <text x="350" y="114" text-anchor="middle" font-size="8.6" class="svg-muted">周期内继续 new</text>
+            <!-- headroom 2 -->
+            <rect x="420" y="76" width="142" height="46" rx="7" fill="#7c3aed" fill-opacity=".16" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="491" y="98" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">② 疏散目标空间</text>
+            <text x="491" y="114" text-anchor="middle" font-size="8.6" class="svg-muted">复制中的新副本 / 余量</text>
+            <!-- headroom 3 -->
+            <rect x="568" y="76" width="142" height="46" rx="7" fill="#d97706" fill-opacity=".16" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="639" y="98" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">③ 突发安全垫</text>
+            <text x="639" y="114" text-anchor="middle" font-size="8.6" class="svg-muted">分配尖峰 / 老年代压力</text>
+            <!-- unused/reserve -->
+            <rect x="716" y="76" width="154" height="46" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".35" stroke-dasharray="4 3"/>
+            <text x="793" y="98" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">未使用 / 预留</text>
+            <text x="793" y="114" text-anchor="middle" font-size="8.6" class="svg-muted">也可以拿来加余量</text>
+
+            <!-- soft max line -->
+            <line x1="713" y1="62" x2="713" y2="136" stroke="#7c3aed" stroke-width="2" stroke-dasharray="5 3"/>
+            <text x="713" y="52" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-violet">SoftMaxHeapSize（软上限）</text>
+            <text x="24" y="136" font-size="9.6" class="svg-muted">余量合计 ≈ ① + ② + ③；经验区间为堆的 10–25%（高分配率 / 大存活集偏上限，甚至更高）。SoftMax 突破后仍可临时用到 -Xmx。</text>
+
+            <!-- timeline -->
+            <text x="24" y="172" font-size="11.4" font-weight="800" class="svg-ink">为什么余量会在周期中被快速吃掉？</text>
+            <rect x="24" y="184" width="852" height="104" rx="10" class="svg-panel"/>
+            <!-- GC trigger -->
+            <line x1="250" y1="184" x2="250" y2="288" stroke="#d97706" stroke-width="1.5" stroke-dasharray="4 3"/>
+            <text x="258" y="232" font-size="8.8" class="svg-amber">GC 触发（按分配率预测提前）</text>
+            <!-- concurrent phases -->
+            <rect x="256" y="192" width="210" height="22" rx="5" fill="#0d9488" fill-opacity=".18" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="361" y="207" text-anchor="middle" font-size="8.8" class="svg-ink">Concurrent Mark（应用继续分配）</text>
+            <rect x="472" y="192" width="184" height="22" rx="5" fill="#7c3aed" fill-opacity=".16" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="564" y="207" text-anchor="middle" font-size="8.8" class="svg-ink">Concurrent Relocate（复制 + 收页）</text>
+            <line x1="662" y1="184" x2="662" y2="288" stroke="#0d9488" stroke-width="1.5" stroke-dasharray="4 3"/>
+            <text x="672" y="232" font-size="8.8" class="svg-teal">页回收释放，堆下降</text>
+            <!-- used heap curve (below phases) -->
+            <path d="M136 272 C 200 268, 230 264, 250 258 C 420 250, 540 244, 660 240 L 665 266 C 720 264, 790 261, 850 258" fill="none" stroke="#2563eb" stroke-width="2.2"/>
+            <text x="136" y="252" font-size="8.8" class="svg-blue">已用堆持续上升</text>
+            <text x="850" y="248" text-anchor="end" font-size="8.8" class="svg-muted">释放后可复用</text>
+            <!-- stall marker -->
+            <polygon points="430,166 422,180 438,180" fill="#ef4444"/>
+            <text x="430" y="160" text-anchor="middle" font-size="8.8" class="svg-red">若周期结束时堆已满 → Allocation Stall</text>
+
+            <!-- cards -->
+            <rect x="24" y="302" width="416" height="110" rx="12" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="40" y="326" font-size="10.8" font-weight="800" class="svg-teal">余量够不够，看这些信号</text>
+            <text x="40" y="348" font-size="10" class="svg-ink2">• Allocation Stalls 行是否非零 / JFR 是否有 ZAllocationStall</text>
+            <text x="40" y="368" font-size="10" class="svg-ink2">• GC 后 used vs Xmx：存活集占比长期 &gt; 70–80% 就偏紧</text>
+            <text x="40" y="388" font-size="10" class="svg-ink2">• 并发周期越来越长、GC 触发越来越密、软上限被频繁突破</text>
+            <text x="40" y="404" font-size="9.2" class="svg-muted">先加余量（增大 -Xmx），再考虑动启发式参数</text>
+
+            <rect x="460" y="302" width="416" height="110" rx="12" fill="#d97706" fill-opacity=".06" stroke="#d97706" stroke-opacity=".35"/>
+            <text x="476" y="326" font-size="10.8" font-weight="800" class="svg-amber">常见的反向操作（别做）</text>
+            <text x="476" y="348" font-size="10" class="svg-ink2">• 把堆压到刚好装下存活集，指望 ZGC「并发就不需要余量」</text>
+            <text x="476" y="368" font-size="10" class="svg-ink2">• 为了省内存同时设 Xmx≈存活集 + 关闭 uncommit + 不压测</text>
+            <text x="476" y="388" font-size="10" class="svg-ink2">• 容器 memory limit 直接设成 -Xmx，不留原生内存空间</text>
+            <text x="476" y="404" font-size="9.2" class="svg-muted">ZGC 省的是「停顿」，不是「空间」；空间太紧会换成 Stall 还账</text>
+
+            <text x="24" y="434" font-size="9.8" class="svg-muted">依据 Oracle JDK 27 ZGC 调优指南（Setting the Heap Size / Returning Unused Memory）与 JDK 27 源码 zDirector.cpp、zHeuristics.cpp；数值为示意。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-2</span>
+          <span>堆余量由并发分配窗口、疏散目标空间与突发安全垫叠加而成；经验区间 10–25%，余量不足就会在周期结束时变成 Allocation Stall。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 9.3 ============ -->
+      <h2 id="s9-3"><span class="h-num">9.3</span><span class="h-text">Allocation Stall：不在 Pause 里的「隐形停顿」</span></h2>
+
+      <p>如果只能记住一个 ZGC 排障关键词，那就是 <strong>Allocation Stall</strong>。它不会出现在 <code>Pause ...</code> 行里，也不会拉高 GC 日志里那些「几十 µs」的统计，却会让业务线程实打实地停住几毫秒甚至更久。</p>
+
+      <h3>它是什么：申请一页内存失败时发生了什么</h3>
+
+      <p>应用线程分配对象需要新页时，会向页分配器申请容量。源码 <code>ZPageAllocator::alloc_page_stall</code> 的逻辑可以简化为：</p>
+
+      <ol>
+        <li>申请 <code>claim_capacity</code> 失败（堆已达上限、无足够空闲页 / 未提交容量）且调用不允许 non-blocking 返回；</li>
+        <li>把这次分配请求挂进 <code>_stalled</code> 队列，同时<strong>异步触发一次年轻代 GC</strong>（cause 为 <code>Allocation Stall</code>；若此前已经历过一次年轻代回收仍无法满足，则会升级触发 Major GC）；</li>
+        <li>申请页的<strong>业务线程阻塞等待</strong>（<code>allocation-&gt;wait()</code>），直到 GC 释放页面或堆扩容满足它；</li>
+        <li>等待结束后提交一个 JFR <code>jdk.ZAllocationStall</code> 事件（含 type、size、持续时间和调用栈），并在 GC 日志打印 <code>Allocation Stall (thread) N ms</code>。</li>
+      </ol>
+
+      <p>所以你会在日志里同时看到两类行：一条是业务线程视角的 <code>Allocation Stall (main) 6.219ms</code>，另一条是 GC 视角的 <code>GC(5) Minor Collection (Allocation Stall)</code>。下面是从本机 JDK 25 实验里截出的真实日志：</p>
+
+      <div class="codeblock"><code><span class="cm"># 节选：JDK 25.0.5.1、-Xms64m -Xmx64m -XX:+UseZGC，64KB 块高速分配</span>
+[info][gc      ] Allocation Stall (main) 6.219ms
+[info][gc,alloc] GC(4) Y:                         Mark Start        Mark End      Relocate Start    Relocate End
+[info][gc,alloc] GC(4) Y: Allocation Stalls:          0                1                0                0
+[info][gc      ] GC(5) Minor Collection (Allocation Stall)
+[info][gc      ] GC(5) Minor Collection (Allocation Stall) 46M(72%)-&gt;56M(88%) 0.003s</code></div>
+
+      <p>看懂这几行：<code>Allocation Stall (main) 6.219ms</code> 是 main 线程等内存的真实耗时；GC(4) 统计表的四个数字对应 Mark Start / Mark End / Relocate Start / Relocate End 四个检查点累计的 stall 次数，<code>1</code> 表示 Mark End 之前已经有 1 次停滞；GC(5) 是这次 Stall 触发的异步年轻代回收，Pause 部分仍然只要几毫秒甚至更短，但业务线程的 6.219ms 已经等出去了。</p>
+
+      <h3>常见成因：从「最可能」到「最隐蔽」</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>成因</th><th>典型证据</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>堆太小 / 余量不足</td>
+              <td>GC 后 used 占 Xmx 比例长期偏高；Stall 在流量高峰集中出现</td>
+              <td>存活集 + 并发窗口超过堆容量，GC 来不及腾出页，最常见原因</td>
+            </tr>
+            <tr>
+              <td>分配速率突增</td>
+              <td>分配率曲线阶跃；批量任务 / 定时任务 / 缓存刷新启动时 Stall 增多</td>
+              <td>并发回收速度追不上分配速度；<code>ZAllocationSpikeTolerance</code> 只能提前一点触发，不能凭空增加空间</td>
+            </tr>
+            <tr>
+              <td>CPU 饥饿</td>
+              <td>容器 CPU throttle 升高；GC 线程 CPU 被压缩；宿主机争抢严重</td>
+              <td>GC 线程拿不到 CPU，周期被拉长，分配窗口随之变大，最终 stall</td>
+            </tr>
+            <tr>
+              <td>大对象 / 碎片</td>
+              <td>JFR 中 stall 的 <code>type=Large</code> 或 <code>size</code> 很大；日志里 Large Pages 多</td>
+              <td>Large 页需要连续 2MB 对齐空间，且永远不参与搬移，容易把堆切碎；短命大数组 / 大缓存尤其伤</td>
+            </tr>
+            <tr>
+              <td>老年代压力大</td>
+              <td>Major 越来越频繁；老年代 used 持续上涨；Stall 等待 Major 释放</td>
+              <td>对象活得比预期久（大缓存、会话、静态集合），分代优势被抵消；需要从对象生命周期入手</td>
+            </tr>
+            <tr>
+              <td>配置不合适</td>
+              <td><code>-XX:ZCollectionIntervalOnly</code>、定时触发、并发线程被调得过小、<code>ZAllocationSpikeTolerance</code> 过低等</td>
+              <td>启发式被关闭或削弱，GC 不能按分配率提前启动；或 <code>-XX:-ZProactive</code> 让预防性回收缺失</td>
+            </tr>
+            <tr>
+              <td>内存回收 / 扩缩抖动</td>
+              <td>日志出现 <code>Uncommit</code>，随后又 commit / 扩容；RSS 波动大；跨 cgroup 内存压力</td>
+              <td>uncommit 后重新扩堆要做 OS 提交与建页表；容器内存吃紧或换页让分配更慢</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 490" role="img" aria-label="Allocation Stall 因果链与排查流程：业务线程申请页失败后入队阻塞，同时异步触发年轻代 GC，等待内存满足后返回并记录 JFR ZAllocationStall 与日志 Allocation Stall。排查依次确认 stall 规模类型、检查堆余量存活集、CPU 与 throttle、分配率与大对象、配置，再按序加堆、加 CPU、降低分配率或最后更换收集器。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">Allocation Stall：因果链与五步排查</text>
+
+            <!-- causal chain top -->
+            <rect x="24" y="44" width="170" height="62" rx="9" class="svg-panel"/>
+            <text x="109" y="68" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">业务线程申请页</text>
+            <text x="109" y="84" text-anchor="middle" font-size="8.8" class="svg-muted">分配对象 / TLAB 用尽</text>
+            <text x="109" y="97" text-anchor="middle" font-size="8.8" class="svg-muted">Small / Medium / Large</text>
+            <path d="M196 75 L218 75" class="svg-line" stroke-width="1.5"/><polygon points="222,75 214,70 214,80" class="svg-muted"/>
+
+            <rect x="224" y="44" width="160" height="62" rx="9" fill="#d97706" fill-opacity=".1" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="304" y="68" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">claim 容量失败</text>
+            <text x="304" y="84" text-anchor="middle" font-size="8.8" class="svg-muted">堆满 / 无空闲页</text>
+            <text x="304" y="97" text-anchor="middle" font-size="8.8" class="svg-muted">或未提交容量不足</text>
+            <path d="M386 75 L408 75" class="svg-line" stroke-width="1.5"/><polygon points="412,75 404,70 404,80" class="svg-muted"/>
+
+            <rect x="414" y="44" width="204" height="62" rx="9" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="516" y="66" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-red">入队阻塞 + 异步触发 GC</text>
+            <text x="516" y="82" text-anchor="middle" font-size="8.8" class="svg-ink2">线程等待，不属于 STW Pause</text>
+            <text x="516" y="96" text-anchor="middle" font-size="8.8" class="svg-muted">cause = Allocation Stall（先 Minor → 必要时 Major）</text>
+            <path d="M620 75 L642 75" class="svg-line" stroke-width="1.5"/><polygon points="646,75 638,70 638,80" class="svg-muted"/>
+
+            <rect x="648" y="44" width="228" height="62" rx="9" fill="#0d9488" fill-opacity=".09" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="762" y="66" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-ink">GC 回收 / 扩容 → 唤醒</text>
+            <text x="762" y="82" text-anchor="middle" font-size="8.8" class="svg-ink2">记录 Allocation Stall (thread) N ms</text>
+            <text x="762" y="96" text-anchor="middle" font-size="8.8" class="svg-ink2">JFR：jdk.ZAllocationStall(type,size,stack)</text>
+
+            <!-- flow left: steps -->
+            <text x="24" y="142" font-size="11.4" font-weight="800" class="svg-ink">五步排查：先确认，再归因，最后处置</text>
+
+            <rect x="24" y="154" width="258" height="52" rx="9" class="svg-panel"/>
+            <text x="38" y="174" font-size="9.8" font-weight="700" class="svg-blue">① 确认 Stall 的规模与类型</text>
+            <text x="38" y="191" font-size="9" class="svg-ink2">grep "Allocation Stall" / JFR ZAllocationStall</text>
+            <text x="38" y="203" font-size="8.8" class="svg-muted">看次数、最大时长、type（Small/Medium/Large）</text>
+            <path d="M152 206 L152 218" class="svg-line" stroke-width="1.4"/><polygon points="152,222 147,214 157,214" class="svg-muted"/>
+
+            <rect x="24" y="224" width="258" height="54" rx="9" class="svg-panel"/>
+            <text x="38" y="244" font-size="9.8" font-weight="700" class="svg-blue">② 看堆余量与存活集</text>
+            <text x="38" y="261" font-size="9" class="svg-ink2">GC 后 used / Xmx、SoftMaxHeapSize、</text>
+            <text x="38" y="273" font-size="9" class="svg-ink2">并发周期长度；存活集是否吃掉大部分堆</text>
+            <path d="M152 278 L152 290" class="svg-line" stroke-width="1.4"/><polygon points="152,294 147,286 157,286" class="svg-muted"/>
+
+            <rect x="24" y="296" width="258" height="54" rx="9" class="svg-panel"/>
+            <text x="38" y="316" font-size="9.8" font-weight="700" class="svg-blue">③ 看 CPU 与容器限流</text>
+            <text x="38" y="333" font-size="9" class="svg-ink2">容器 throttle、业务与 GC CPU、GC 线程数、</text>
+            <text x="38" y="345" font-size="9" class="svg-ink2">是否有相邻进程争抢 CPU / 内存带宽</text>
+            <path d="M152 350 L152 362" class="svg-line" stroke-width="1.4"/><polygon points="152,366 147,358 157,358" class="svg-muted"/>
+
+            <rect x="24" y="368" width="258" height="54" rx="9" class="svg-panel"/>
+            <text x="38" y="388" font-size="9.8" font-weight="700" class="svg-blue">④ 看分配率与大对象尖峰</text>
+            <text x="38" y="405" font-size="9" class="svg-ink2">分配速率曲线、大数组 / 大缓存分配、</text>
+            <text x="38" y="417" font-size="9" class="svg-ink2">定时任务 / 批处理 / 缓存刷新是否叠加</text>
+            <path d="M152 422 L152 434" class="svg-line" stroke-width="1.4"/><polygon points="152,438 147,430 157,430" class="svg-muted"/>
+
+            <rect x="24" y="440" width="258" height="38" rx="9" fill="#7c3aed" fill-opacity=".09" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="38" y="463" font-size="9.6" font-weight="700" class="svg-violet">⑤ 检查配置：启发式是否被禁用 / 过度微调</text>
+
+            <!-- right: remedies -->
+            <rect x="308" y="154" width="568" height="154" rx="12" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="326" y="178" font-size="11" font-weight="800" class="svg-teal">处置优先级（从上到下，改动前一次只动一项）</text>
+            <text x="326" y="202" font-size="10" class="svg-ink2">1. 加余量：增大 -Xmx / 给堆多留 10–25%+，通常是最直接有效的一招。</text>
+            <text x="326" y="222" font-size="10" class="svg-ink2">2. 加 CPU：提高容器 CPU quota / 减少同机争抢；必要时调大 -XX:ConcGCThreads 并留出业务 CPU。</text>
+            <text x="326" y="242" font-size="10" class="svg-ink2">3. 削尖峰 / 降分配率：复用 buffer、分块处理大对象、给批任务限流、错开定时任务。</text>
+            <text x="326" y="262" font-size="10" class="svg-ink2">4. 治存活集：排查大缓存 / 静态集合 / 会话等长寿对象；Major 频繁说明老年代本身压力大。</text>
+            <text x="326" y="282" font-size="10" class="svg-ink2">5. 查配置与替代：恢复启发式；若 CPU / 内存约束无法满足，重新评估 G1 或其他收集器。</text>
+            <text x="326" y="300" font-size="9.2" class="svg-muted">不要只盯着 Pause 时长调参：Stall 是「容量 / 速度」问题，不是「同步点」问题。</text>
+
+            <rect x="308" y="322" width="568" height="156" rx="12" class="svg-panel"/>
+            <text x="326" y="346" font-size="11" font-weight="800" class="svg-ink">对应证据速查</text>
+            <text x="326" y="370" font-size="9.8" class="svg-ink2">• 日志：Allocation Stall (thread) N ms；GC(n) Minor/Major Collection (Allocation Stall)；gc+alloc 的 Allocation Stalls 表</text>
+            <text x="326" y="392" font-size="9.8" class="svg-ink2">• JFR：jdk.ZAllocationStall（duration / type / size / stack）配合 jdk.GCPhasePause、jdk.ZYoung/OldGarbageCollection</text>
+            <text x="326" y="414" font-size="9.8" class="svg-ink2">• 堆：GC(n) 汇总行的 used-&gt;used(capacity)；jcmd &lt;pid&gt; GC.heap_info；GC 日志堆统计</text>
+            <text x="326" y="436" font-size="9.8" class="svg-ink2">• CPU：容器 CPU throttling、GC CPU、业务 CPU、系统 load；JFR 采样 / JFR CPU load 事件</text>
+            <text x="326" y="458" font-size="9.8" class="svg-ink2">• 分配：分配率曲线；JFR ZPageAllocation（type、size、harvested、committed、nonBlocking、successful）</text>
+
+            <text x="24" y="486" font-size="9" class="svg-muted">依据 JDK 27 源码 zPageAllocator.cpp（alloc_page_stall / claim_capacity_or_stall）、JFR metadata.xml 与 JDK 25 实测日志。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-3</span>
+          <span>Allocation Stall 因果链与五步排查：业务线程因申请页失败而阻塞，同时触发异步 GC；先确认类型与规模，再依次查堆余量、CPU、分配尖峰与配置。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 9.4 ============ -->
+      <h2 id="s9-4"><span class="h-num">9.4</span><span class="h-text">参数清单：常用的、一般不动的、诊断的</span></h2>
+
+      <p>ZGC 的设计哲学是「开箱即用」。官方文档说它自适应地调整代大小、GC 线程数与晋升阈值，<strong>主要的调优旋钮就是堆大小</strong>。下表把 JDK 27 中真正可能与 ZGC 打交道的参数按用途分组（默认值取自 JDK 27 源码 <code>z_globals.hpp</code> 与 <code>zArguments.cpp</code>，并在 JDK 25 本机核对过行为）。</p>
+
+      <h3>第一组：真正值得先动的（堆、内存与线程）</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>参数</th><th>JDK 27 默认</th><th>作用与适用场景</th><th>建议</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>-XX:+UseZGC</code></td>
+              <td>关闭（默认 G1）</td>
+              <td>启用 ZGC；JDK 15 起为正式产品特性，无需解锁实验选项</td>
+              <td>只需这一个开关；JDK 24+ 不要再加 <code>-XX:+ZGenerational</code></td>
+            </tr>
+            <tr>
+              <td><code>-Xms</code> / <code>-Xmx</code></td>
+              <td><code>Xmx</code> 默认物理内存 1/4</td>
+              <td>最小 / 最大堆。ZGC 最有效的调优手段：加大 <code>-Xmx</code> 可降低 GC 频率、减小 Stall 概率</td>
+              <td>按存活集 + 10–25%+ 余量设置；极低延迟可 <code>Xms == Xmx</code>，否则可让堆弹性伸缩</td>
+            </tr>
+            <tr>
+              <td><code>-XX:SoftMaxHeapSize</code></td>
+              <td>未显式指定堆上限时取最大堆的 90%</td>
+              <td>软上限：启发式尽量把堆维持在此值以下；为防止 stall 允许临时突破到 <code>-Xmx</code></td>
+              <td>想给内存占用设「日常上限」又保留突发空间时使用，如 <code>-Xmx8g -XX:SoftMaxHeapSize=6g</code></td>
+            </tr>
+            <tr>
+              <td><code>-XX:+UseLargePages</code></td>
+              <td>关闭</td>
+              <td>使用 2MB 大页，降低 TLB miss；需 OS 预配大页池（Linux 通常需 root）</td>
+              <td>Linux 生产可评估；开启前先确认 <code>HugePages</code> 配置与第三方监控兼容</td>
+            </tr>
+            <tr>
+              <td><code>-XX:+AlwaysPreTouch</code></td>
+              <td>关闭</td>
+              <td>启动时预触碰初始堆，减少运行期缺页中断；启动变慢</td>
+              <td><code>Xms == Xmx</code> 的低延迟服务推荐；JDK 28（EA）的 JEP 545 会在扩容时由 GC 线程并发预触碰，可替代启动期预触碰</td>
+            </tr>
+            <tr>
+              <td><code>-XX:+ZUncommit</code><br><code>-XX:ZUncommitDelay=300</code></td>
+              <td>开启；延迟 300 秒</td>
+              <td>把空闲超过 delay 的堆内存归还 OS；<code>Xms == Xmx</code> 时隐式禁用</td>
+              <td>内存敏感保留默认；极低延迟且内存充足可设 <code>Xms == Xmx</code> 或关闭 uncommit</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ConcGCThreads=N</code></td>
+              <td>自动：约 25% CPU（并受堆大小上限约束）</td>
+              <td>控制每代并发 GC 线程规模的上限基数；调大加快并发标 / 搬，调小给业务让 CPU</td>
+              <td>仅在确认 CPU 分配不均（GC 慢或业务被抢）时考虑，并配合压测</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ParallelGCThreads=N</code></td>
+              <td>自动：约 60% CPU（并受堆大小约束）</td>
+              <td>并行阶段（主要影响很短 STW 里的并行工作与线程池上限）的线程基数</td>
+              <td>一般不动；容器里先确认 JVM 识别到的 CPU 数是否正确</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>第二组：启发式策略参数（了解即可，通常保持默认）</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>参数</th><th>默认</th><th>含义</th><th>何时才考虑改</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>-XX:ZAllocationSpikeTolerance</code></td>
+              <td><code>2.0</code></td>
+              <td>分配率预测的尖峰容忍倍数：源码用 <code>max(预测, 均值) × 该倍数 + 约 3.3σ</code> 估计最坏分配率，并据此提前触发 GC</td>
+              <td>分配到尖峰明显、Stall 偶发且堆暂时加不了时，可适量调高（更早 GC，多花 CPU）；调低会更晚触发</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZProactive</code></td>
+              <td><code>true</code></td>
+              <td>启用预防性（Proactive）Major GC，在堆增长但尚未告急时提前回收老年代</td>
+              <td>一般保持开启；关闭可能省一点后台 CPU，但会增加突发时 Stall / 紧急 Major 的风险</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZFragmentationLimit</code></td>
+              <td><code>5.0</code></td>
+              <td>老年代页进入疏散集的碎片 / 收益门槛（百分比）</td>
+              <td>默认即可；调高更保守（少搬老年代、容忍碎片），调低更积极压缩</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZYoungCompactionLimit</code></td>
+              <td><code>25.0</code></td>
+              <td>年轻代页进入疏散集的收益 / 压实门槛（百分比）</td>
+              <td>默认即可；调高更倾向原地老化，调低更积极搬移年轻代</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZCollectionInterval=N</code><br><code>-XX:ZCollectionIntervalMajor=N</code><br><code>-XX:ZCollectionIntervalMinor=N</code></td>
+              <td>Major/Minor <code>-1</code>（禁用）；<code>ZCollectionInterval</code> 为 <code>ZCollectionIntervalMajor</code> 的兼容别名（默认 0）</td>
+              <td>按固定秒数强制触发 Major / Minor GC</td>
+              <td>主要用于实验 / 固定节奏压测；生产一般不需要，尤其不要同时忽略启发式</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZCollectionIntervalOnly</code></td>
+              <td><code>false</code></td>
+              <td>只用定时器做 GC 决策，关闭分配率、High Usage、Proactive、Warmup 等启发式规则</td>
+              <td>仅调试 / 实验用途；生产开启会大幅增加 Stall 风险</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>第三组：诊断与验证参数（需要 <code>-XX:+UnlockDiagnosticVMOptions</code>，生产慎用）</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>参数</th><th>默认</th><th>用途与注意</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>-XX:ZStatisticsInterval=10</code></td>
+              <td>10 秒（诊断）</td>
+              <td>周期打印 <code>gc+stats</code> 汇总统计的间隔；适合短时压测观察各阶段耗时、MMU、转发量等</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZYoungGCThreads=N</code><br><code>-XX:ZOldGCThreads=N</code></td>
+              <td>0（自动；诊断）</td>
+              <td>分别指定年轻代 / 老年代并发工作线程数，不能超过 <code>ConcGCThreads</code></td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZTenuringThreshold=N</code></td>
+              <td><code>-1</code>（自动；诊断）</td>
+              <td>强制晋升阈值（0–15）；一般保持自动，手工固定只在定位「晋升过多 / 过少」实验时用</td>
+            </tr>
+            <tr>
+              <td><code>-XX:ZBufferStoreBarriers=true</code></td>
+              <td>true（诊断）</td>
+              <td>是否启用写屏障缓冲（中路径）；关闭后慢路径调用变多，仅供性能对照实验</td>
+            </tr>
+            <tr>
+              <td><code>-XX:+ZVerifyRoots</code> / <code>+ZVerifyObjects</code> / <code>+ZVerifyMarking</code> / <code>+ZVerifyForwarding</code> / <code>+ZVerifyRemembered</code></td>
+              <td>调试版默认部分开启；产品版多为 false</td>
+              <td>GC 正确性校验开关，开销很大，只在排查疑似 GC bug 或做实验时短时开启</td>
+            </tr>
+            <tr>
+              <td><code>-XX:+ZStressRelocateInPlace</code></td>
+              <td>false（诊断）</td>
+              <td>强制所有页原地重定位的压力测试选项，用于测试而非生产</td>
+            </tr>
+            <tr>
+              <td><code>-XX:+UseNUMA</code></td>
+              <td>支持 NUMA 的平台（如 Linux）上 ZGC 默认启用；Windows 等平台显示 Disabled</td>
+              <td>多 NUMA 节点机器上按节点分配内存；一般保持默认，虚拟化环境按实际拓扑评估</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">已经移除 / 不再适用 / 容易误用的选项</span>
+        <ul>
+          <li><code>-XX:+ZGenerational</code>：JDK 24 随单代模式移除（JEP 490）。JDK 25 实测会打印 <code>Ignoring option ZGenerational; support was removed in 24.0</code> 并继续启动；不要以为它还在生效。</li>
+          <li>单代时代的 <code>-XX:+ZUnmapBadViews</code>、多映射 / 视图验证等选项已随单代实现一起退场；旧文章里的单代调优参数不要照搬。</li>
+          <li><code>-Xmn</code>、<code>-XX:NewRatio</code>、<code>-XX:MaxGCPauseMillis</code>、<code>-XX:+UseCompressedOops</code>、G1 的 <code>G1*</code> 参数：对 ZGC 不适用、无意义或被强制忽略，迁移时清掉以免误导。</li>
+          <li>JDK 28（EA）新增 <code>-XX:+ZAdaptiveHeapSizing</code> 与 <code>-XX:ZGCIntensity</code>（默认 5）；JDK 25 / 27 尚无这两个选项，第 10 章展开。</li>
+        </ul>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 450" role="img" aria-label="ZGC 参数地图：第一象限堆与内存，包含 Xms Xmx、SoftMaxHeapSize、UseLargePages、AlwaysPreTouch、ZUncommit 等；第二象限 CPU 与线程，包含 ConcGCThreads、ParallelGCThreads、ZYoungGCThreads、ZOldGCThreads；第三象限启发式，包含 ZAllocationSpikeTolerance、ZProactive、ZFragmentationLimit、ZYoungCompactionLimit、定时回收；第四象限诊断观测，包含 GC 日志、JFR、ZStatisticsInterval、ZTenuringThreshold 与验证选项。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">ZGC 参数地图：先动左上角，其他按需</text>
+
+            <!-- quadrant 1 -->
+            <rect x="24" y="44" width="414" height="178" rx="12" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".4"/>
+            <rect x="40" y="56" width="86" height="20" rx="10" fill="#0d9488" fill-opacity=".16"/>
+            <text x="83" y="70" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-teal">优先调整</text>
+            <text x="136" y="71" font-size="11.4" font-weight="800" class="svg-ink">堆与内存</text>
+            <text x="40" y="98" font-size="10" class="svg-ink2">• -Xms / -Xmx：先给够存活集 + 10–25%+ 余量</text>
+            <text x="40" y="118" font-size="10" class="svg-ink2">• -XX:SoftMaxHeapSize：日常软上限，突发可突破</text>
+            <text x="40" y="138" font-size="10" class="svg-ink2">• -XX:+UseLargePages：2MB 大页（需 OS 配置）</text>
+            <text x="40" y="158" font-size="10" class="svg-ink2">• -XX:+AlwaysPreTouch：预触碰（启动慢、运行稳）</text>
+            <text x="40" y="178" font-size="10" class="svg-ink2">• -XX:+ZUncommit / ZUncommitDelay=300：归还空闲内存</text>
+            <text x="40" y="200" font-size="9.4" class="svg-muted">这组直接决定 Stall 概率、RSS 与尾延迟稳定性</text>
+
+            <!-- quadrant 2 -->
+            <rect x="462" y="44" width="414" height="178" rx="12" fill="#d97706" fill-opacity=".06" stroke="#d97706" stroke-opacity=".35"/>
+            <rect x="478" y="56" width="86" height="20" rx="10" fill="#d97706" fill-opacity=".16"/>
+            <text x="521" y="70" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-amber">按需调整</text>
+            <text x="574" y="71" font-size="11.4" font-weight="800" class="svg-ink">CPU 与线程</text>
+            <text x="478" y="98" font-size="10" class="svg-ink2">• -XX:ConcGCThreads：每代并发线程上限基数（默认约 25% CPU）</text>
+            <text x="478" y="118" font-size="10" class="svg-ink2">• -XX:ParallelGCThreads：并行阶段基数（默认约 60% CPU）</text>
+            <text x="478" y="138" font-size="10" class="svg-ink2">• -XX:ZYoungGCThreads / ZOldGCThreads（诊断）：分代线程数</text>
+            <text x="478" y="158" font-size="10" class="svg-ink2">• -XX:+UseNUMA：支持 NUMA 的平台默认启用，多节点受益</text>
+            <text x="478" y="178" font-size="10" class="svg-ink2">• 容器：先确认 CPU quota / ActiveProcessorCount 是否被正确识别</text>
+            <text x="478" y="200" font-size="9.4" class="svg-muted">目标：GC 抢得够快，同时给业务线程留足 CPU</text>
+
+            <!-- quadrant 3 -->
+            <rect x="24" y="236" width="414" height="176" rx="12" class="svg-panel"/>
+            <rect x="40" y="248" width="92" height="20" rx="10" fill="#94a3b8" fill-opacity=".18"/>
+            <text x="86" y="262" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-muted">一般不动</text>
+            <text x="142" y="263" font-size="11.4" font-weight="800" class="svg-ink">启发式策略</text>
+            <text x="40" y="290" font-size="10" class="svg-ink2">• ZAllocationSpikeTolerance=2.0：分配尖峰容忍倍数（调高更早 GC）</text>
+            <text x="40" y="310" font-size="10" class="svg-ink2">• ZProactive=true：预防性 Major 回收</text>
+            <text x="40" y="330" font-size="10" class="svg-ink2">• ZFragmentationLimit=5.0 / ZYoungCompactionLimit=25.0：疏散门槛</text>
+            <text x="40" y="350" font-size="10" class="svg-ink2">• ZCollectionInterval* / ZCollectionIntervalOnly：定时回收（实验）</text>
+            <text x="40" y="370" font-size="10" class="svg-ink2">• ZTenuringThreshold=-1：自动晋升阈值</text>
+            <text x="40" y="394" font-size="9.4" class="svg-muted">改之前先加堆 / CPU 或削分配尖峰；一次只动一项</text>
+
+            <!-- quadrant 4 -->
+            <rect x="462" y="236" width="414" height="176" rx="12" fill="#2563eb" fill-opacity=".05" stroke="#2563eb" stroke-opacity=".3"/>
+            <rect x="478" y="248" width="92" height="20" rx="10" fill="#2563eb" fill-opacity=".14"/>
+            <text x="524" y="262" text-anchor="middle" font-size="9.2" font-weight="700" class="svg-blue">观测 / 诊断</text>
+            <text x="580" y="263" font-size="11.4" font-weight="800" class="svg-ink">先看见，再调参</text>
+            <text x="478" y="290" font-size="10" class="svg-ink2">• -Xlog:gc*：Pause、阶段、Allocation Stalls、tenuring、MMU 等</text>
+            <text x="478" y="310" font-size="10" class="svg-ink2">• JFR profile：GCPhasePause、GCPhaseConcurrent、ZAllocationStall、</text>
+            <text x="478" y="326" font-size="10" class="svg-ink2">　 ZYoung/OldGarbageCollection、ZRelocationSet、ZPageAllocation 等</text>
+            <text x="478" y="346" font-size="10" class="svg-ink2">• jfr view gc-pauses / gc-concurrent-phases；jcmd GC.heap_info</text>
+            <text x="478" y="366" font-size="10" class="svg-ink2">• ZStatisticsInterval=10（诊断）、ZVerify*（校验，开销大）</text>
+            <text x="478" y="390" font-size="9.4" class="svg-muted">90% 的问题用「gc* 日志 + JFR + 堆/CPU 指标」就能定位</text>
+
+            <text x="24" y="438" font-size="9.8" class="svg-muted">默认值依据 JDK 27 z_globals.hpp / zArguments.cpp；标「诊断」项需 -XX:+UnlockDiagnosticVMOptions；JDK 28 EA 新增 ZAdaptiveHeapSizing / ZGCIntensity 见第 10 章。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-4</span>
+          <span>ZGC 参数地图：优先调堆与内存；CPU 线程按需；启发式与诊断参数保持默认，先靠日志和 JFR 看清再动手。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 9.5 ============ -->
+      <h2 id="s9-5"><span class="h-num">9.5</span><span class="h-text">监控与观测：日志、JFR 与 jcmd</span></h2>
+
+      <h3>GC 日志：先保证「该记的都记下来」</h3>
+
+      <p>一条够用的启动参数：</p>
+
+      <div class="codeblock"><code>-Xlog:gc*:file=gc-%p.log:time,uptime,level,tags:filecount=5,filesize=50m</code></div>
+
+      <p><code>gc*</code> 会带上所有 <code>gc</code> 子标签的 info 日志，包括 <code>gc,init</code>（堆、页大小、线程数、uncommit 状态）、<code>gc,phases</code>（Pause 与并发阶段耗时）、<code>gc,reloc</code>（选区、tenuring threshold、Forwarding Usage）、<code>gc,alloc</code>（Allocation Stalls 表）以及周期性 <code>gc,stats</code>（MMU、Age Table、堆统计等；输出较多，压测时适合，生产可按需收窄到 <code>gc,gc+phases,gc+alloc=info</code>）。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>日志关键字</th><th>看什么</th><th>正常 / 异常信号</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Pause ...</code></td>
+              <td>Pause Mark Start / Mark End / Relocate Start（以及 Major 的 Pause Verify 等）耗时</td>
+              <td>正常几十 µs；持续显著升高时查 JFR 确认是否 GC safepoint 本身变慢（例如根处理、线程同步）</td>
+            </tr>
+            <tr>
+              <td><code>Concurrent ...</code></td>
+              <td>Concurrent Mark / Relocate / Select Relocation Set 等并发阶段耗时</td>
+              <td>不是停顿；周期变长会把分配窗口拉大，是余量不足的先兆</td>
+            </tr>
+            <tr>
+              <td><code>Allocation Stall</code> / <code>Allocation Stalls:</code></td>
+              <td>业务线程等待时长、四次检查点的 stall 计数</td>
+              <td>出现即说明容量 / 速度跟不上，是 p999 尖刺的头号嫌疑</td>
+            </tr>
+            <tr>
+              <td><code>Minor / Major Collection (...) used-&gt;used(capacity)</code></td>
+              <td>每次回收前后堆占用；回收后的 used 近似存活集</td>
+              <td>回收后 used / capacity 长期 &gt; 70–80% 说明余量偏紧</td>
+            </tr>
+            <tr>
+              <td><code>Using tenuring threshold</code> / <code>Forwarding Usage</code></td>
+              <td>动态晋升阈值、转发表内存</td>
+              <td>阈值异常低 / 高可结合 Age Table 判断对象生命周期；Forwarding 过高关注元数据内存</td>
+            </tr>
+            <tr>
+              <td><code>MMU:</code></td>
+              <td>2ms / 5ms / 10ms / 20ms / 50ms / 100ms 窗口内的最小 mutator 利用率</td>
+              <td>反映暂停分布的整体健康度；突然下降说明停顿或 stall 变频繁</td>
+            </tr>
+            <tr>
+              <td><code>Soft Max Capacity</code> / <code>Uncommit</code></td>
+              <td>软上限是否被突破；内存是否频繁 uncommit / 再 commit</td>
+              <td>频繁突破软上限 = 需要更多余量或更大 SoftMax；频繁 uncommit 抖动可考虑 Xms=Xmx</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>JFR：把 Pause、并发阶段与 Stall 放进同一条时间线</h3>
+
+      <p>JDK 25 / 27 的 <code>profile</code> 与 <code>default</code> JFR 配置默认已经开启 ZGC 相关事件（<code>ZAllocationStall</code>、<code>ZPageAllocation</code> 阈值 0 / 1ms，并带调用栈），不需要额外解锁：</p>
+
+      <div class="codeblock"><code># 启动时录制（profile 配置）
+java -XX:+UseZGC -Xms8g -Xmx8g \
+     -XX:StartFlightRecording=filename=zgc.jfr,settings=profile,dumponexit=true \
+     -jar app.jar
+
+# 运行中开启（JDK 25 实测可用）
+jcmd &lt;pid&gt; JFR.start name=zgc settings=profile filename=zgc.jfr duration=120s
+jcmd &lt;pid&gt; JFR.dump  name=zgc filename=zgc.jfr
+
+# 常用查看命令
+jfr summary zgc.jfr
+jfr view --width 120 gc-pauses zgc.jfr             # Pause 的分位数与最大值
+jfr view --width 120 gc-concurrent-phases zgc.jfr  # 并发阶段最长 / 平均耗时
+jfr view --width 120 safepoints zgc.jfr            # 非 GC 的 safepoint 也在这里
+jfr print --events jdk.ZAllocationStall --stack-depth 5 zgc.jfr</code></div>
+
+      <p><code>jfr view gc-pauses</code> 的输出在本机 JDK 25 上长这样（示例数据来自小堆高压实验，P99 只有 0.0155 ms，但同一录制里 <code>jdk.ZAllocationStall</code> 有 145 次、单次最长数毫秒）：</p>
+
+      <div class="codeblock"><code>GC Pauses
+---------
+Total Pause Time: 5.93 ms
+Number of Pauses: 960
+Minimum Pause Time: 0.00100 ms
+Median Pause Time: 0.00570 ms
+Average Pause Time: 0.00617 ms
+P90 Pause Time: 0.0102 ms
+P95 Pause Time: 0.0120 ms
+P99 Pause Time: 0.0155 ms
+...
+Maximum Pause Time: 0.0272 ms     <span class="cm"># Pause 很漂亮（P99.9 也只有 0.0272ms）</span>
+
+jdk.ZAllocationStall {
+  duration = 7.08 ms
+  type = "Small"
+  size = 2.0 MB
+  stackTrace = [ Churn.main(String[]) line: 16 ]
+}                                  <span class="cm"># 但业务线程实打实等了 7.08 ms</span></code></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>JFR 事件</th><th>关键字段</th><th>用途</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>jdk.GCPhasePause</code></td>
+              <td><code>name</code>、<code>duration</code>、<code>gcId</code></td>
+              <td>所有 STW 暂停阶段（ZGC 的 Pause Mark Start / End / Relocate Start，以及其它 GC 的 Pause）；看分位数与最大值的首选</td>
+            </tr>
+            <tr>
+              <td><code>jdk.GCPhaseConcurrent</code></td>
+              <td><code>name</code>、<code>duration</code>、<code>gcId</code></td>
+              <td>并发阶段（Concurrent Mark、Relocate、Process Non-Strong、Classes Unlink 等）；判断并发周期是否变长</td>
+            </tr>
+            <tr>
+              <td><code>jdk.ZAllocationStall</code></td>
+              <td><code>type</code>（Small / Medium / Large）、<code>size</code>、<code>duration</code>、<code>stackTrace</code></td>
+              <td>直接定位「业务线程等内存」的次数、时长、规模和触发代码位置（哪一行分配）</td>
+            </tr>
+            <tr>
+              <td><code>jdk.ZYoungGarbageCollection</code> / <code>jdk.ZOldGarbageCollection</code></td>
+              <td><code>gcId</code>、<code>tenuringThreshold</code>（年轻代）</td>
+              <td>区分 Minor / Major 次数与持续时间；观察晋升阈值随负载的变化</td>
+            </tr>
+            <tr>
+              <td><code>jdk.ZRelocationSet</code> / <code>jdk.ZRelocationSetGroup</code></td>
+              <td><code>total</code>、<code>empty</code>、<code>relocate</code>；<code>candidatePages</code>、<code>selectedPages</code></td>
+              <td>看每次回收疏散了多少页、释放了多少空页，判断是「垃圾多」还是「疏散不动」</td>
+            </tr>
+            <tr>
+              <td><code>jdk.ZPageAllocation</code></td>
+              <td><code>type</code>、<code>size</code>、<code>harvested</code>、<code>committed</code>、<code>nonBlocking</code>、<code>successful</code></td>
+              <td>看分配页是否走了缓存 / 复用（harvested）还是新 commit，以及是否有 nonBlocking 失败（Large 页碎片线索）</td>
+            </tr>
+            <tr>
+              <td><code>jdk.ZUncommit</code></td>
+              <td><code>uncommitted</code></td>
+              <td>内存归还 OS 的时机与数量；排查缩容后重新扩容的延迟抖动</td>
+            </tr>
+            <tr>
+              <td><code>jdk.SafepointBegin</code></td>
+              <td><code>safepointId</code>、<code>duration</code>（触发操作见 <code>jdk.ExecuteVMOperation</code>）</td>
+              <td>非 GC 的 safepoint（去优化、JVMTI、JFR 等）也会暂停线程；与 <code>GCPhasePause</code> 对照可排除误判</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>jcmd 与其他观测</h3>
+
+      <ul>
+        <li><code>jcmd &lt;pid&gt; GC.heap_info</code>：快速查看当前 ZGC 堆使用、容量与页类型统计；</li>
+        <li><code>jcmd &lt;pid&gt; GC.class_histogram</code> / <code>GC.heap_dump filename=heap.hprof</code>：查存活对象由什么构成（注意 heap dump 会触发相关 GC 动作，生产先评估）；</li>
+        <li><code>-XX:NativeMemoryTracking=summary</code> + <code>jcmd &lt;pid&gt; VM.native_memory summary</code>：排查容器 RSS 高于 Xmx 时，堆外的元空间、线程栈、GC 数据结构等占用；</li>
+        <li>容器层：CPU throttling、memory limit 与 working set、page cache；JFR 的 <code>jdk.CPULoad</code>、<code>jdk.ContainerCPUThrottling</code>、<code>jdk.ContainerMemoryUsage</code> 等事件（按发行版可用）。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 420" role="img" aria-label="ZGC 观测仪表板示意：四张图分别为请求 p999 与 GC 暂停、Allocation Stall 对齐；堆使用与 SoftMax、Xmx 及 GC 后存活集；业务 CPU、GC CPU 与容器限流；暂停分位数与 safepoint 对比。通过时间线对齐区分 GC 暂停、Allocation Stall、CPU 饥饿与其他 safepoint。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">观测仪表板示意：把四张图放在同一条时间线上看</text>
+
+            <!-- panel 1 -->
+            <rect x="24" y="44" width="414" height="162" rx="12" class="svg-panel"/>
+            <text x="40" y="66" font-size="10.8" font-weight="800" class="svg-ink">① 请求 p999 vs GC Pause / Allocation Stall</text>
+            <line x1="48" y1="180" x2="420" y2="180" class="svg-line" stroke-width="1.2"/>
+            <line x1="48" y1="80" x2="48" y2="180" class="svg-line" stroke-width="1.2"/>
+            <!-- tiny pause lines -->
+            <line x1="100" y1="178" x2="100" y2="172" stroke="#0d9488" stroke-width="2"/>
+            <line x1="170" y1="178" x2="170" y2="173" stroke="#0d9488" stroke-width="2"/>
+            <line x1="250" y1="178" x2="250" y2="172" stroke="#0d9488" stroke-width="2"/>
+            <line x1="340" y1="178" x2="340" y2="173" stroke="#0d9488" stroke-width="2"/>
+            <!-- stall bars -->
+            <rect x="210" y="148" width="10" height="32" rx="2" fill="#ef4444" fill-opacity=".75"/>
+            <rect x="300" y="126" width="10" height="54" rx="2" fill="#ef4444" fill-opacity=".8"/>
+            <!-- request latency line -->
+            <path d="M50 160 C 90 158, 140 160, 200 158 C 214 138, 218 146, 228 160 C 260 161, 290 158, 300 130 C 308 150, 316 158, 360 160 L 416 159" fill="none" stroke="#2563eb" stroke-width="2"/>
+            <text x="56" y="96" font-size="8.8" class="svg-blue">蓝 = 请求 p999</text>
+            <text x="142" y="96" font-size="8.8" class="svg-teal">青 = Pause（极细线）</text>
+            <text x="304" y="96" font-size="8.8" class="svg-red">红 = Stall 柱</text>
+            <text x="48" y="198" font-size="8.8" class="svg-muted">p999 尖刺与红色 Stall 柱对齐，而不是与青色的 Pause 对齐 → 先查 Stall</text>
+
+            <!-- panel 2 -->
+            <rect x="462" y="44" width="414" height="162" rx="12" class="svg-panel"/>
+            <text x="478" y="66" font-size="10.8" font-weight="800" class="svg-ink">② 堆使用 vs SoftMax / Xmx / 存活集</text>
+            <line x1="486" y1="180" x2="858" y2="180" class="svg-line" stroke-width="1.2"/>
+            <line x1="486" y1="80" x2="486" y2="180" class="svg-line" stroke-width="1.2"/>
+            <!-- thresholds -->
+            <line x1="486" y1="100" x2="858" y2="100" stroke="#2563eb" stroke-width="1.4" stroke-dasharray="5 3"/>
+            <text x="492" y="96" font-size="8.6" class="svg-blue">-Xmx</text>
+            <line x1="486" y1="124" x2="858" y2="124" stroke="#7c3aed" stroke-width="1.4" stroke-dasharray="5 3"/>
+            <text x="492" y="120" font-size="8.6" class="svg-violet">SoftMaxHeapSize</text>
+            <!-- sawtooth used -->
+            <path d="M490 152 L530 128 L532 150 L574 120 L576 148 L620 122 L622 146 L668 116 L670 140 L716 118 L718 142 L764 114 L766 136 L812 112 L814 132 L856 108 L858 128" fill="none" stroke="#0d9488" stroke-width="1.8"/>
+            <!-- live line -->
+            <path d="M490 158 C 560 156, 640 150, 720 142 C 780 136, 820 132, 856 126" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="3 3"/>
+            <text x="486" y="198" font-size="8.8" class="svg-muted">锯齿 = 已用堆，蓝虚线 = GC 后存活集；贴近 SoftMax / Xmx 或锯齿变密 → 余量不足</text>
+
+            <!-- panel 3 -->
+            <rect x="24" y="222" width="414" height="152" rx="12" class="svg-panel"/>
+            <text x="40" y="244" font-size="10.8" font-weight="800" class="svg-ink">③ CPU：业务 / GC / 容器限流</text>
+            <line x1="48" y1="352" x2="420" y2="352" class="svg-line" stroke-width="1.2"/>
+            <line x1="48" y1="260" x2="48" y2="352" class="svg-line" stroke-width="1.2"/>
+            <rect x="60" y="316" width="54" height="36" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="64" y="330" width="54" height="22" rx="3" fill="#0d9488" fill-opacity=".45"/>
+            <rect x="132" y="304" width="54" height="48" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="136" y="326" width="54" height="26" rx="3" fill="#0d9488" fill-opacity=".45"/>
+            <rect x="204" y="300" width="54" height="52" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="208" y="318" width="54" height="34" rx="3" fill="#ef4444" fill-opacity=".45"/>
+            <rect x="276" y="296" width="54" height="56" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="280" y="310" width="54" height="42" rx="3" fill="#ef4444" fill-opacity=".5"/>
+            <rect x="348" y="300" width="54" height="52" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="352" y="324" width="54" height="28" rx="3" fill="#0d9488" fill-opacity=".45"/>
+            <text x="60" y="274" font-size="8.8" class="svg-blue">蓝 = 业务 CPU</text>
+            <text x="150" y="274" font-size="8.8" class="svg-teal">青 = GC CPU</text>
+            <text x="240" y="274" font-size="8.8" class="svg-red">红 = 限流 / 抢占</text>
+            <text x="48" y="372" font-size="8.8" class="svg-muted">业务 + GC 长期贴近上限、throttle 增多 → GC 被饿住，先加 CPU 或降载</text>
+
+            <!-- panel 4 -->
+            <rect x="462" y="222" width="414" height="152" rx="12" class="svg-panel"/>
+            <text x="478" y="244" font-size="10.8" font-weight="800" class="svg-ink">④ Pause 分位数 + 其他 safepoint</text>
+            <!-- mini bars -->
+            <line x1="486" y1="350" x2="858" y2="350" class="svg-line" stroke-width="1.2"/>
+            <rect x="500" y="334" width="34" height="16" rx="3" fill="#0d9488" fill-opacity=".5"/>
+            <rect x="548" y="330" width="34" height="20" rx="3" fill="#0d9488" fill-opacity=".5"/>
+            <rect x="596" y="322" width="34" height="28" rx="3" fill="#0d9488" fill-opacity=".5"/>
+            <rect x="644" y="304" width="34" height="46" rx="3" fill="#0d9488" fill-opacity=".5"/>
+            <text x="500" y="300" font-size="8.6" class="svg-teal">GC Pause P50/P99/P99.9/Max</text>
+            <rect x="710" y="318" width="38" height="32" rx="3" fill="#d97706" fill-opacity=".45"/>
+            <rect x="764" y="296" width="38" height="54" rx="3" fill="#ef4444" fill-opacity=".45"/>
+            <rect x="818" y="326" width="34" height="24" rx="3" fill="#7c3aed" fill-opacity=".4"/>
+            <text x="710" y="288" font-size="8.6" class="svg-amber">非 GC Safepoint</text>
+            <text x="478" y="368" font-size="8.8" class="svg-muted">Pause 分位漂亮但 p999 差 → 看右边：Stall、其他 safepoint、慢路径、业务本身</text>
+
+            <rect x="24" y="392" width="852" height="24" rx="7" fill="#2563eb" fill-opacity=".06"/>
+            <text x="40" y="408" font-size="9.8" class="svg-ink2">排障顺序：先把四张图按同一时钟对齐 → 判断尖刺记在「延迟账 / CPU 账 / 内存账」哪一本 → 再做针对性处置。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-5</span>
+          <span>观测仪表板示意：把请求 p999、Allocation Stall、堆存活集、CPU 限流与 safepoint 放在同一时间线上对齐，避免只会盯着 Pause 时长。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 9.6 ============ -->
+      <h2 id="s9-6"><span class="h-num">9.6</span><span class="h-text">排障剧本：五种常见症状</span></h2>
+
+      <p>把前面所有工具收束成可直接照做的剧本。遇到问题时，先对号入座，再按「先看什么 → 常见原因 → 处置」推进。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>症状</th><th>先看什么</th><th>常见原因</th><th>处置</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>接口 p999 尖刺，但 GC 日志 Pause 都 &lt;100µs</td>
+              <td>JFR：<code>ZAllocationStall</code> 与请求时间线是否对齐；再看 <code>GCPhasePause</code>、<code>SafepointBegin</code> 是否落在尖刺时刻；最后分段排查屏障慢路径与业务 / IO / 锁</td>
+              <td>① Allocation Stall；② 非 GC safepoint（去优化、JVMTI、JFR 等）；③ 读 / 写屏障慢路径（翻色后集中访问、对象图遍历）；④ 业务本身的慢 SQL / 下游 / 锁竞争</td>
+              <td>先消除 Stall（见下一行）或降低分配尖峰；确认其他 safepoint 来源并收窄触发条件；对屏障慢路径，检查翻色后是否有集中大对象图遍历，拉长压测对照或减少引用密集热路径；业务因素单独治理</td>
+            </tr>
+            <tr>
+              <td>日志频繁出现 <code>Allocation Stall</code>，或 JFR 中 ZAllocationStall 持续增长</td>
+              <td>①②③④ 步：stall 的 type / size / 时长与调用栈；GC 后 used / Xmx；CPU throttle；分配率曲线与大对象</td>
+              <td>堆余量不足；分配率超过回收速度；CPU 被限流；大对象 / 老年代压力；启发式被削弱（定时回收、线程过少）</td>
+              <td>优先加 <code>-Xmx</code> 给余量；加 CPU / 查限流；削峰、复用大 buffer、错开批任务；清理长寿对象；恢复默认启发式；约束无法满足时重新评估 G1（见第 8 章）</td>
+            </tr>
+            <tr>
+              <td>Pause 偶发超过 1ms（或明显变长）</td>
+              <td>JFR <code>GCPhasePause</code> 的 <code>name</code> 与时长；对照 <code>SafepointBegin</code> 里其他操作的耗时；检查宿主机 CPU 争抢 / 线程调度延迟</td>
+              <td>Pause 阶段仍要做根处理、线程同步、交换位图等固定工作，在 CPU 被严重争抢或线程数很多、Roots 很多时会变长；也可能是把非 GC safepoint 误当成 GC Pause</td>
+              <td>先确认是否真的是 GC Pause；若是，降低宿主机 / 容器 CPU 争抢、检查线程数与根集；对照版本已知问题；不要用 <code>MaxGCPauseMillis</code> 之类的无效参数</td>
+            </tr>
+            <tr>
+              <td>堆占用居高不下，Major 越来越频繁</td>
+              <td>GC 后 used（存活集）趋势；<code>GC.class_histogram</code> 或 heap dump；Age Table / tenuring threshold；Major 回收量</td>
+              <td>对象真的活着（大缓存、会话、静态集合、内存泄漏），不是 GC 不努力；反分代负载导致不断晋升</td>
+              <td>用 heap dump / 直方图定位大对象与持有链，修泄漏或给缓存设上限 / TTL / 堆外方案；这是应用问题，加 GC 参数无效</td>
+            </tr>
+            <tr>
+              <td>容器 RSS 高于 Xmx，或被 OOMKilled</td>
+              <td><code>VM.native_memory summary</code>（需 NMT）；容器 memory limit 与 working set；堆 committed、元空间、线程数、直接缓冲、代码缓存</td>
+              <td>容器 limit 只按 <code>-Xmx</code> 设置，没给堆外内存留余量；元空间 / 直接内存 / 线程栈 / GC 元数据 / 代码缓存叠加</td>
+              <td>容器内存 limit 至少为 <code>Xmx</code> + 原生内存余量（按 NMT 实测）；限制元空间 / 线程数 / 直接缓冲；必要时合理下调 Xmx 并保持 10–25% 余量，不要靠压缩余量硬塞</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">排障三句话</span>
+        <ol>
+          <li><strong>先对齐时间线：</strong>请求尖刺、JFR <code>ZAllocationStall</code>、<code>GCPhasePause</code>、<code>SafepointBegin</code> 放在同一时钟下看，先确认是不是 ZGC 的锅。</li>
+          <li><strong>停顿看 Pause，等待看 Stall，吞吐看 CPU：</strong>三本账用三套指标，不要拿 <code>Concurrent Relocate</code> 的毫秒数当停顿，也不要拿 Pause 50µs 当尾延迟保证。</li>
+          <li><strong>先从容量和负载下手：</strong>加堆余量、加 CPU、削分配尖峰，比调启发式参数更稳、更可解释；绝大多数线上问题到这一步就结束了。</li>
+        </ol>
+      </div>
+
+      <!-- ============ 9.7 ============ -->
+      <h2 id="s9-7"><span class="h-num">9.7</span><span class="h-text">小结</span></h2>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>三本代价账：</strong>延迟账（STW、业务线程上的屏障慢路径、Allocation Stall、其他 safepoint）、CPU 账（屏障快路径、并发 GC 线程、记忆集维护）、内存账（堆余量、转发表 / 位图等原生内存、无压缩指针带来的放大、扩缩堆抖动）。Pause 只是延迟账的一小格。</li>
+          <li><strong>堆余量 10–25% 的来历：</strong>并发周期内继续分配 + 疏散目标空间 + 突发安全垫的叠加，是经验区间而非官方硬公式。Oracle 的原则是「给够余量，越多越从容但别浪费」；可用 <code>SoftMaxHeapSize</code> 设日常软上限、<code>ZUncommit</code> 调内存弹性、<code>Xms == Xmx + AlwaysPreTouch</code> 换稳定低延迟，Linux 可评估 2MB 大页。</li>
+          <li><strong>Allocation Stall：</strong>业务线程申请页失败后入队阻塞并触发异步 Minor GC，等待时间不进 Pause 却实打实影响 p999。日志认 <code>Allocation Stall (thread) N ms</code> 与 <code>Minor Collection (Allocation Stall)</code>，JFR 认 <code>jdk.ZAllocationStall</code>。常见成因：堆余量不足、分配尖峰、CPU 饥饿、大对象 / 老年代压力、启发式被削弱、uncommit 抖动。</li>
+          <li><strong>参数克制：</strong>常用的是 <code>-Xms/-Xmx</code>、<code>SoftMaxHeapSize</code>、<code>UseLargePages</code>、<code>AlwaysPreTouch</code>、<code>ZUncommit</code> 与线程参数；启发式参数（<code>ZAllocationSpikeTolerance=2.0</code>、<code>ZProactive=true</code>、<code>ZFragmentationLimit=5.0</code>、<code>ZYoungCompactionLimit=25.0</code> 等）一般不动；<code>ZTenuringThreshold</code>、<code>ZYoungGCThreads</code>、<code>ZOldGCThreads</code>、<code>ZVerify*</code> 属诊断项；<code>ZGenerational</code> 与单代多映射选项已移除。</li>
+          <li><strong>观测工具链：</strong><code>-Xlog:gc*</code> 看 Pause / 并发阶段 / Allocation Stalls / tenuring / Forwarding / MMU；JFR 的 <code>GCPhasePause</code>、<code>GCPhaseConcurrent</code>、<code>ZAllocationStall</code>、<code>ZYoung/OldGarbageCollection</code>、<code>ZRelocationSet</code>、<code>ZPageAllocation</code>、<code>ZUncommit</code>、<code>SafepointBegin</code> 是主线，配合 <code>jfr view gc-pauses</code> 与 <code>jcmd</code>。</li>
+          <li><strong>排障顺序：</strong>先对齐时间线确认锅在谁，再按「加堆余量 → 加 CPU → 削分配尖峰 / 治存活集 → 查配置 → 最后考虑换收集器」处置；大多数问题来自容量与负载，而不是参数没调对。</li>
+        </ol>
+      </section>
+
+      <h2 id="s9-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>GC 日志里所有 Pause 行都不超过 100µs，但接口 p999 仍有 8ms 尖刺。列出至少三类 ZGC 相关原因，并说明各自查什么证据。</summary>
+          <div class="answer">
+            <p>① <strong>Allocation Stall</strong>：应用线程申请页失败被阻塞数毫秒；证据是 GC 日志中的 <code>Allocation Stall (thread) N ms</code>、<code>Minor Collection (Allocation Stall)</code> 行，以及 JFR 的 <code>jdk.ZAllocationStall</code> 事件（含 duration、type、size、stackTrace），把它的起止时间与 p999 尖刺对齐。② <strong>屏障慢路径</strong>：翻色或重定位后，业务线程首次访问坏颜色引用时进 C++ 慢路径修复 / 转发，或写屏障缓冲满后进 C++ 慢路径；它计入业务线程延迟而不在 GC Pause 中。JFR 没有单独一条「慢路径耗时」事件，需要结合「Pause 时间点对不上尖刺」「分配正常」「排除其他 safepoint」来推断，并可通过减少翻色后的集中大对象图遍历或做 A/B 验证。③ <strong>非 GC safepoint 或业务自身原因</strong>：JIT 去优化、JVMTI、JFR、锁竞争、慢 SQL / 下游也会停世界或拖慢请求；证据是 JFR <code>jdk.SafepointBegin</code> 事件与业务链路追踪 / 线程栈。注意 <code>Concurrent Relocate</code> 持续时间不是停顿。</p>
+          </div>
+        </details>
+        <details>
+          <summary>为什么 16GB 堆、500MB/s 峰值分配、单轮并发周期 1.5s 的服务，不能把堆压到只比存活集多一点？请用余量构成算一笔粗略的账。</summary>
+          <div class="answer">
+            <p>因为 GC 并发运行期间应用线程不会停：仅「并发窗口」就需要 500MB/s × 1.5s ≈ 0.75GB 的空间来承接新分配；如果周期里还有尖峰，按 <code>ZAllocationSpikeTolerance</code> 的保守预测还需要更多。同时并发重定位需要目标页 / 疏散余量，老年代暂时无法释放的页、突发安全垫也要计入。加上这些之后，即便存活集只占 12GB，留给并发回收的空间也很容易被吃光，一旦申请页失败就会触发 Allocation Stall，业务线程直接阻塞。因此经验上要在存活集之外留出约 10–25% 甚至更多余量；具体比例应看 GC 周期日志、GC 后存活集和 JFR 里有没有 Stall 来定，而不是拍脑袋。</p>
+          </div>
+        </details>
+        <details>
+          <summary>观察到 <code>Allocation Stall</code> 持续增长，列出你的排查顺序与对应处置。为什么「先加堆」通常比「调 <code>ZAllocationSpikeTolerance</code>」更优先？</summary>
+          <div class="answer">
+            <p>排查顺序：① 用日志 / JFR 确认 Stall 的次数、最大时长、type（Small / Medium / Large）与调用栈；② 看 GC 后 used / Xmx 与存活集占比、并发周期长度、SoftMax 是否频繁被突破；③ 看容器 CPU throttle、业务与 GC CPU、GC 线程数；④ 看分配率曲线是否尖峰、是否有大对象 / 批任务 / 缓存刷新的集中分配；⑤ 检查是否误用了 <code>ZCollectionIntervalOnly</code>、过小的 <code>ConcGCThreads</code> 等配置。处置：加 <code>-Xmx</code> 余量、加 CPU / 查限流、削减分配尖峰与大对象、治理长寿对象，最后才考虑换 GC。优先加堆是因为 Stall 的根本矛盾是「可用空间 / 回收速度跟不上分配」，加堆直接扩大空间；而 <code>ZAllocationSpikeTolerance</code> 只是让 GC 更早触发（更保守预测），在堆本身不够大时会增加 GC 频率与 CPU 消耗，甚至让情况更糟，属于堆暂时不能加时的辅助手段。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch08.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 8 章　ZGC、G1、Shenandoah、Parallel 全面对比与选型</span>
+      </a>
+      <a class="nav-card next" href="ch10.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 10 章　动手实验、前沿演进与附录</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 4 篇 · 第 9 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

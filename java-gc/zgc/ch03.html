@@ -30,6 +30,10 @@
       <a href="ch04.html">第 4 章</a>
       <a href="ch05.html">第 5 章</a>
       <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html">第 9 章</a>
+      <a href="ch10.html">第 10 章</a>
     </nav>
     <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
       <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
@@ -50,10 +54,10 @@
         <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
         <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
         <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
-        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
-        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
-        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
-        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+        <li><a href="ch07.html"><span class="num">07</span><span>分代 ZGC 大升级</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch09.html"><span class="num">09</span><span>代价、调优与排障</span></a></li>
+        <li><a href="ch10.html"><span class="num">10</span><span>实验、前沿与附录</span></a></li>
       </ul>
     </nav>
     <nav class="side-block" aria-label="本章目录">
@@ -131,9 +135,9 @@
             </tr>
             <tr>
               <td>Medium（中页）</td>
-              <td>4 / 8 / 16 / 32 MB，随 <code>-Xmx</code> 变化；堆 &lt; 128 MB 时关闭</td>
+              <td>2–32 MB 动态范围：上限 = clamp(3.125% × <code>-Xmx</code>, 2MB, 32MB) 向下取 2 的幂；堆 &lt; 128 MB 时关闭</td>
               <td>中等大小对象</td>
-              <td>对象大小 ≤ 中页的 1/8（如 32 MB 中页 → ≤ 4 MB）</td>
+              <td>对象大小 ≤ 中页上限的 1/8（上限 32 MB → ≤ 4 MB）；页大小可在下限与上限之间变化</td>
             </tr>
             <tr>
               <td>Large（大页）</td>
@@ -147,7 +151,7 @@
 
       <figure class="figure">
         <div class="fig-body">
-          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="ZGC 三种 Region 尺寸与对象放置规则：Small 2MB 放不超过 256KB 的对象，Medium 随 -Xmx 为 4 到 32MB 且堆小于 128MB 时关闭，Large 按 2MB 取整且一页一对象">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="ZGC 三种 Region 尺寸与对象放置规则：Small 2MB 放不超过 256KB 的对象；Medium 中页上限由 -Xmx 决定，范围 2 到 32MB 且堆小于 128MB 时关闭；Large 按 2MB 取整且一页一对象">
             <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">ZGC 的 Region（ZPage）：三种尺寸，按对象大小分配</text>
 
             <!-- small -->
@@ -164,8 +168,8 @@
 
             <!-- medium -->
             <rect x="30" y="152" width="330" height="96" rx="12" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".45"/>
-            <text x="46" y="176" font-size="12.5" font-weight="800" class="svg-ink">Medium 页 · 4 / 8 / 16 / 32 MB</text>
-            <text x="46" y="195" font-size="11" class="svg-ink2">对象 ≤ 中页的 1/8（32MB 页 → ≤ 4 MB）</text>
+            <text x="46" y="176" font-size="12.2" font-weight="800" class="svg-ink">Medium 页 · 2–32 MB 动态范围（上限跟 -Xmx 走）</text>
+            <text x="46" y="195" font-size="11" class="svg-ink2">对象 ≤ 中页上限的 1/8（上限 32MB → ≤ 4 MB）</text>
             <rect x="46" y="208" width="86" height="24" rx="4" fill="#0d9488" fill-opacity=".28"/>
             <rect x="140" y="208" width="60" height="24" rx="4" fill="#0d9488" fill-opacity=".28"/>
             <rect x="208" y="208" width="110" height="24" rx="4" fill="#0d9488" fill-opacity=".28"/>
@@ -187,9 +191,9 @@
 
             <!-- right table -->
             <rect x="380" y="44" width="490" height="312" rx="12" class="svg-panel"/>
-            <text x="398" y="70" font-size="12.5" font-weight="800" class="svg-ink">Medium 页尺寸由最大堆（-Xmx）决定</text>
+            <text x="398" y="70" font-size="12.2" font-weight="800" class="svg-ink">Medium 页：上限与范围由最大堆（-Xmx）决定</text>
             <text x="398" y="100" font-size="10.5" font-weight="700" class="svg-muted">-Xmx</text>
-            <text x="592" y="100" font-size="10.5" font-weight="700" class="svg-muted">中页大小</text>
+            <text x="592" y="100" font-size="10.5" font-weight="700" class="svg-muted">中页上限</text>
             <text x="716" y="100" font-size="10.5" font-weight="700" class="svg-muted">单对象上限（1/8）</text>
             <line x1="398" y1="110" x2="852" y2="110" class="svg-line" stroke-width="1"/>
             <text x="398" y="136" font-size="11.3" class="svg-ink2">≥ 1024 MB</text><text x="592" y="136" font-size="11.3" class="svg-ink2">32 MB</text><text x="716" y="136" font-size="11.3" class="svg-ink2">4 MB</text>
@@ -198,9 +202,10 @@
             <text x="398" y="220" font-size="11.3" class="svg-ink2">≥ 128 MB</text><text x="592" y="220" font-size="11.3" class="svg-ink2">4 MB</text><text x="716" y="220" font-size="11.3" class="svg-ink2">512 KB</text>
             <text x="398" y="248" font-size="11.3" class="svg-ink2">&lt; 128 MB</text><text x="592" y="248" font-size="11.3" class="svg-ink2">关闭</text><text x="716" y="248" font-size="11.3" class="svg-ink2">仅小页 / 大页</text>
             <line x1="398" y1="264" x2="852" y2="264" class="svg-grid" stroke-width="1" stroke-dasharray="3 3"/>
-            <text x="398" y="288" font-size="11" class="svg-ink2">1/8 规则：单对象最多占页 12.5%，控制页内对齐浪费。</text>
-            <text x="398" y="310" font-size="11" class="svg-ink2">放不进中页的对象独占一个 Large 页，按 2 MB 紧贴大小取整。</text>
-            <text x="398" y="336" font-size="11" class="svg-muted">（数据来源：Oracle dev.java《Deep Dive into ZGC Architecture》，JDK 27）</text>
+            <text x="398" y="288" font-size="10.6" class="svg-ink2">上限 = 3.125% × -Xmx（夹在 2–32MB，向下取 2 的幂）；&lt; 128MB 关闭。</text>
+            <text x="398" y="310" font-size="10.6" class="svg-ink2">实际范围 [下限, 上限]：下限 = 单对象上限对齐 2MB；如 128MB 堆为 Range [2M,4M]。</text>
+            <text x="398" y="332" font-size="10.6" class="svg-ink2">≥ 1GB 典型范围 [4M,32M]；放不进中页的对象独占 Large 页（2MB 紧贴取整）。</text>
+            <text x="398" y="350" font-size="10.2" class="svg-muted">（依据 JDK 27 源码 zHeuristics.cpp 与 Oracle dev.java《Deep Dive into ZGC Architecture》）</text>
 
             <!-- bottom -->
             <rect x="30" y="376" width="840" height="42" rx="10" class="svg-panel"/>
@@ -209,7 +214,7 @@
         </div>
         <figcaption>
           <span class="fig-no">图 3-1</span>
-          <span>三种 Region 与对象的匹配规则：无论对象多大，总能找到一个「不超过 1/8 浪费」的落脚页。</span>
+          <span>三种 Region 与对象的匹配规则：无论对象多大，总能找到合适的落脚页；中页上限随最大堆变化，实际页大小在 [下限, 上限] 内动态选择。</span>
           <span class="fig-zoom">点击放大</span>
         </figcaption>
       </figure>
@@ -577,7 +582,7 @@
       <section class="recap" aria-label="本章要点回顾">
         <h2>本章要点回顾</h2>
         <ol>
-          <li><strong>Region（ZPage）三种尺寸：</strong>Small 2 MB（对象 ≤ 256 KB）、Medium 4–32 MB（随 -Xmx 变化，堆 &lt; 128 MB 关闭，对象 ≤ 页的 1/8）、Large 按 2 MB 紧贴且一页一对象；分代后每页属于 Young 或 Old。</li>
+          <li><strong>Region（ZPage）三种尺寸：</strong>Small 2 MB（对象 ≤ 256 KB）、Medium 2–32 MB 动态范围（上限随 -Xmx 变化，堆 &lt; 128 MB 关闭，对象 ≤ 上限的 1/8）、Large 按 2 MB 紧贴且一页一对象；分代后每页属于 Young 或 Old。</li>
           <li><strong>对象头不记 GC 状态：</strong>ZGC 把存活记在页级 live map、把搬迁去向记在页级 forwarding table、把引用状态记在染色指针里；JEP 450 确认 ZGC 是唯一用独立转发表的 HotSpot GC，因此天然兼容紧凑对象头。</li>
           <li><strong>染色指针：</strong>64 位引用由高位地址 + 低位元数据组成。经典单代用高位 4 位（Marked0/Marked1/Remapped/Finalizable）+ 三视图多映射；分代 ZGC 用低 16 位中的 12 位（<code>RRRR MM mm FF rr</code>）+ 4 位保留，高位放地址，无多映射。</li>
           <li><strong>good / bad 翻转：</strong>「好颜色」是全局基准；在暂停点翻转一次 + patch 屏障立即数，就能让全堆旧引用同时过期（O(1)），之后由读屏障按需自愈。</li>

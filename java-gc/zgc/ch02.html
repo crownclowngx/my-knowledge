@@ -26,10 +26,14 @@
       <a href="index.html">导读</a>
       <a href="ch01.html">第 1 章</a>
       <a href="ch02.html" class="active" aria-current="page">第 2 章</a>
-          <a href="ch03.html">第 3 章</a>
+      <a href="ch03.html">第 3 章</a>
       <a href="ch04.html">第 4 章</a>
       <a href="ch05.html">第 5 章</a>
       <a href="ch06.html">第 6 章</a>
+      <a href="ch07.html">第 7 章</a>
+      <a href="ch08.html">第 8 章</a>
+      <a href="ch09.html">第 9 章</a>
+      <a href="ch10.html">第 10 章</a>
     </nav>
     <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
       <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
@@ -50,10 +54,10 @@
         <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
         <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
         <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
-        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
-        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
-        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
-        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+        <li><a href="ch07.html"><span class="num">07</span><span>分代 ZGC 大升级</span></a></li>
+        <li><a href="ch08.html"><span class="num">08</span><span>横向对比与选型</span></a></li>
+        <li><a href="ch09.html"><span class="num">09</span><span>代价、调优与排障</span></a></li>
+        <li><a href="ch10.html"><span class="num">10</span><span>实验、前沿与附录</span></a></li>
       </ul>
     </nav>
     <nav class="side-block" aria-label="本章目录">
@@ -422,7 +426,7 @@
       <div class="grid-3">
         <div class="mini-card term-card">
           <h4>Region（ZPage）</h4>
-          <p>堆不是一整块，而是被动态切成三种页：<strong>小页 2MB</strong>（放 ≤256KB 的对象）、<strong>中页 4–32MB</strong>（随 -Xmx 变化，堆小于 128MB 时不启用）、<strong>大对象页</strong>（按 2MB 取整，一页一个对象）。分代后每个 Region 归属年轻代或老年代，密集区域可「就地老化」。</p>
+          <p>堆不是一整块，而是被动态切成三种页：<strong>小页 2MB</strong>（放 ≤256KB 的对象）、<strong>中页 2–32MB 动态范围</strong>（上限按 -Xmx 计算，堆小于 128MB 时不启用）、<strong>大对象页</strong>（按 2MB 取整，一页一个对象）。分代后每个 Region 归属年轻代或老年代，密集区域可「就地老化」。</p>
           <span class="where">第 3、7 章展开</span>
         </div>
         <div class="mini-card term-card">
@@ -513,7 +517,7 @@
             <!-- bottom panel -->
             <rect x="26" y="244" width="846" height="88" rx="14" class="svg-panel"/>
             <text x="44" y="268" font-size="12.5" font-weight="800" class="svg-ink">舞台与档案</text>
-            <text x="44" y="290" font-size="11.3" class="svg-ink2">Region（ZPage）：堆切成 2MB / 4–32MB / 大对象页，分属年轻代或老年代 —— 标记与搬移都在这里发生</text>
+            <text x="44" y="290" font-size="11.3" class="svg-ink2">Region（ZPage）：堆切成 2MB 小页 / 2–32MB 中页 / 大对象页，分属年轻代或老年代 —— 标记与搬移都在这里发生</text>
             <text x="44" y="310" font-size="11.3" class="svg-ink2">记忆集（Remembered Set）：老年代中可能指向年轻代的字段位图，写屏障维护，年轻代回收时当作额外根</text>
           </svg>
         </div>
