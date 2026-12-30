@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 章 ZGC 全景图与演进史：先建立正确的心智模型 · ZGC 知识梳理</title>
+<meta name="description" content="第 2 章：一句话概括 ZGC、三把钥匙、回收周期鸟瞰时间线、JDK 11 到 JDK 27 的版本演进，以及六个核心名词与常见误解。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html" class="active" aria-current="page">第 2 章</a>
+          <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html" class="active" aria-current="page"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 1 篇 · 为什么</div>
+      <h1>第 2 章　ZGC 全景图与演进史：先建立正确的心智模型</h1>
+      <p class="lead">
+        第 1 章说明了 ZGC 为什么存在。这一章先不钻细节，而是给你一张可以挂在墙上的地图：
+        ZGC 用哪三把钥匙把停顿压进微秒，它的完整回收周期长什么样，从 JDK 11 到 JDK 27 经历了哪些关键变化，
+        以及后面每一章会拆解哪一块。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：入门 → 进阶</span>
+        <span class="chip">约 18 分钟</span>
+        <span class="chip">前置：第 1 章</span>
+        <span class="chip chip-teal">配图 3 张</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 2.1 ============ -->
+      <h2 id="s2-1"><span class="h-num">2.1</span><span class="h-text">一句话、三把钥匙</span></h2>
+
+      <div class="thesis">
+        <span class="thesis-tag">先用一句话记住</span>
+        <p>ZGC 把所有重活——<strong>标记、重定位、引用处理、类卸载</strong>——都挪到应用线程照常运行时<strong>并发</strong>完成；STW 暂停里只剩线程同步、切换全局状态这类<strong>固定量级</strong>的动作，所以停顿与堆大小、存活集大小无关。</p>
+      </div>
+
+      <p>这句话里的每个词后面都有机关。拆开看，是「三把钥匙」：</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">钥匙一</span>
+          <h4>染色指针 Colored Pointer</h4>
+          <p>把 GC 状态直接写进引用本身。64 位指针的地址空间远没用完，空出来的位可以放几个「颜色位」（元数据位），用来记录本轮回收是否已标记、地址是否已重映射。可以把它想成贴在每条引用上的小标签：屏障扫一眼标签就知道要不要处理。一个全局的「好颜色」就是所有屏障比对的基准。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">钥匙二</span>
+          <h4>读屏障 / 写屏障</h4>
+          <p>JIT 在程序读、写引用字段的地方插入一小段检查代码：读到「坏颜色」就走慢路径，当场修正并写回；写入引用时顺手记录跨代引用、配合 SATB（开始时快照）做标记。屏障是业务线程替 GC 干活的「兼职点」。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">钥匙三</span>
+          <h4>并发标记与并发重定位</h4>
+          <p>有了前两把钥匙，GC 线程就能在业务线程运行时遍历对象图、搬运对象。业务线程若读到指向旧地址的引用，读屏障会在它使用之前把引用换算到新地址——搬对象不再需要全世界停下来。</p>
+        </div>
+      </div>
+
+      <p>正确性的直觉是这样的：对象搬家后，旧位置留下指向新地址的<strong>转发信息（转发指针）</strong>；业务线程读到指向旧地址的引用时，读屏障会把它换算成新地址，并把修正结果写回原字段（<strong>自愈</strong>），下次读取直接走快路径。一直没人读到过的旧引用，则由 GC 在后续阶段统一处理。于是「并发搬对象」这个传统收集器最头疼的问题，被拆解成了每次读引用时一次极便宜的检查。</p>
+
+      <div class="callout note">
+        <span class="c-label">关于「颜色」的两个细节</span>
+        <p>单代 ZGC（JDK 21 之前）把元数据位放在指针高位，并借助多映射内存实现快速 remap；<strong>分代 ZGC（JDK 21+）改用低位元数据、高位地址的布局，并移除了多映射内存</strong>——具体位布局与改动原因放在第 3 章和第 7 章。这里只要记住：指针自带颜色，是后面一切的起点。</p>
+      </div>
+
+      <!-- ============ 2.2 ============ -->
+      <h2 id="s2-2"><span class="h-num">2.2</span><span class="h-text">目标与硬指标</span></h2>
+      <p>官方口径里最常被引用的几个数字，先把它们对齐：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>指标</th><th>官方口径</th><th>怎么理解</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>STW 停顿</td>
+              <td>≤ 1ms（JEP 439 目标）；实测通常几十 µs</td>
+              <td>只统计 Stop-The-World 暂停；不含读屏障慢路径与 allocation stall</td>
+            </tr>
+            <tr>
+              <td>堆大小</td>
+              <td>数百 MB – 多 TB（单代上限约 16TB；分代布局为更大堆留出空间）</td>
+              <td>停顿不随堆大小、存活集增长</td>
+            </tr>
+            <tr>
+              <td>吞吐</td>
+              <td>JEP 333 目标：相对 G1 下降 ≤ 15%</td>
+              <td>公开测试里分代 ZGC 与 G1 的差距大致在 5–15% 区间，因负载而异</td>
+            </tr>
+            <tr>
+              <td>手工配置</td>
+              <td>最少调优：无需配置代大小、GC 线程数、对象存活时间（JEP 439 目标）</td>
+              <td>但堆大小（-Xms / -Xmx）仍应合理设置并压测</td>
+            </tr>
+            <tr>
+              <td>平台</td>
+              <td>Linux / macOS / Windows，x64 与 AArch64</td>
+              <td>初始（JDK 11）仅支持 Linux/x64</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">口径提醒：「停顿」不等于「延迟」</span>
+        <p>官方说的 &lt;1ms 是 STW 暂停时间。ZGC 还有两类<strong>不在暂停里、却能拉高请求尾延迟</strong>的开销：读屏障慢路径（由触发它的业务线程承担）和 CPU 不足时的 allocation stall（分配线程阻塞等待内存）。它们会在第 9 章详细讨论。</p>
+      </div>
+
+      <!-- ============ 2.3 ============ -->
+      <h2 id="s2-3"><span class="h-num">2.3</span><span class="h-text">一次 GC 的鸟瞰时间线</span></h2>
+      <p>不管单代还是分代，ZGC 的一个回收周期都由「几个极短的 STW 停顿」与「几段长长的并发工作」交替组成。以分代 ZGC 为例（JDK 25 / 27），一个周期的骨架如下：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 292" role="img" aria-label="分代 ZGC 一个回收周期的时间线：Pause Mark Start、并发标记、Pause Mark End、并发准备重定位、Pause Relocate Start、并发重定位，三个 STW 均约为几十微秒">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">分代 ZGC 的一个回收周期（简化）：3 个极短 STW + 3 段并发工作</text>
+
+            <!-- STW labels -->
+            <text x="101" y="56" text-anchor="middle" font-size="12.5" font-weight="700" class="svg-ink">Pause Mark Start</text>
+            <text x="101" y="74" text-anchor="middle" font-size="11" class="svg-muted">≈ 几十 µs</text>
+            <line x1="101" y1="83" x2="101" y2="99" class="svg-stroke-red" stroke-width="1.2" stroke-dasharray="2 2"/>
+
+            <text x="391" y="56" text-anchor="middle" font-size="12.5" font-weight="700" class="svg-ink">Pause Mark End</text>
+            <text x="391" y="74" text-anchor="middle" font-size="11" class="svg-muted">≈ 几十 µs</text>
+            <line x1="391" y1="83" x2="391" y2="99" class="svg-stroke-red" stroke-width="1.2" stroke-dasharray="2 2"/>
+
+            <text x="621" y="56" text-anchor="middle" font-size="12.5" font-weight="700" class="svg-ink">Pause Relocate Start</text>
+            <text x="621" y="74" text-anchor="middle" font-size="11" class="svg-muted">≈ 几十 µs</text>
+            <line x1="621" y1="83" x2="621" y2="99" class="svg-stroke-red" stroke-width="1.2" stroke-dasharray="2 2"/>
+
+            <!-- concurrent bands -->
+            <rect x="120" y="116" width="262" height="46" rx="9" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="251" y="144" text-anchor="middle" font-size="12.5" font-weight="600" class="svg-ink">并发标记 Concurrent Mark</text>
+
+            <rect x="404" y="116" width="208" height="46" rx="9" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="508" y="144" text-anchor="middle" font-size="12.5" font-weight="600" class="svg-ink">并发准备重定位</text>
+
+            <rect x="634" y="116" width="226" height="46" rx="9" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="747" y="144" text-anchor="middle" font-size="12.5" font-weight="600" class="svg-ink">并发重定位 + 按需自愈</text>
+
+            <!-- STW ticks -->
+            <rect x="98" y="102" width="6" height="76" rx="3" fill="#ef4444"/>
+            <rect x="388" y="102" width="6" height="76" rx="3" fill="#ef4444"/>
+            <rect x="618" y="102" width="6" height="76" rx="3" fill="#ef4444"/>
+
+            <!-- axis -->
+            <line x1="40" y1="180" x2="846" y2="180" class="svg-line" stroke-width="1.5"/>
+            <polygon points="856,180 846,175.5 846,184.5" class="svg-muted"/>
+            <text x="862" y="184" font-size="11" class="svg-muted">时间</text>
+
+            <!-- info boxes -->
+            <rect x="30" y="198" width="408" height="82" rx="12" class="svg-panel"/>
+            <text x="46" y="222" font-size="12.5" font-weight="800" class="svg-red">STW 暂停里做什么</text>
+            <text x="46" y="243" font-size="11.5" class="svg-ink2">线程到安全点、切换全局「好颜色」、交换记忆集位图</text>
+            <text x="46" y="262" font-size="11.5" class="svg-ink2">安装转发信息 —— 工作量近乎常数，与堆大小无关。</text>
+
+            <rect x="462" y="198" width="408" height="82" rx="12" class="svg-panel"/>
+            <text x="478" y="222" font-size="12.5" font-weight="800" class="svg-teal">并发阶段做什么（重活）</text>
+            <text x="478" y="243" font-size="11.5" class="svg-ink2">标记存活对象、挑选疏散区、搬运对象、修正过期引用</text>
+            <text x="478" y="262" font-size="11.5" class="svg-ink2">以及引用处理、类卸载 —— 工作量随对象数量增长。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-1</span>
+          <span>一个回收周期的鸟瞰（简化示意，非等比例）：红色细条是 STW，其余时间是并发工作。第 6 章会逐阶段拆开。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>阶段</th><th>类型</th><th>做什么（一句话）</th><th>详述</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Pause Mark Start</td><td>STW</td><td>切换全局「好颜色」，宣告标记开始</td><td>第 4、6 章</td></tr>
+            <tr><td>Concurrent Mark</td><td>并发</td><td>从根出发遍历对象图，标记存活对象</td><td>第 4 章</td></tr>
+            <tr><td>Pause Mark End</td><td>STW</td><td>收尾握手，完成剩余标记工作</td><td>第 4、6 章</td></tr>
+            <tr><td>Concurrent Prepare for Relocation</td><td>并发</td><td>挑选稀疏区域作疏散集，准备转发信息</td><td>第 5、6 章</td></tr>
+            <tr><td>Pause Relocate Start</td><td>STW</td><td>再次切换颜色、安装转发信息</td><td>第 5、6 章</td></tr>
+            <tr><td>Concurrent Relocate</td><td>并发</td><td>搬移对象，读屏障按需修正旧引用，回收空区域</td><td>第 5 章</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>时间线里反复出现「切换好颜色」，可以先用一个直觉理解它：每条引用上都带着颜色，GC 只要在安全点把全局的「好颜色」改成另一个值，堆里所有旧引用就同时变成「待检查」——相当于挪动球门，而不是跑去改每一条引用。之后哪个线程读到旧颜色，屏障就顺手把它修正过来。这也解释了为什么 Pause Mark Start 只需要几微秒：它真正改的只是几个全局开关。</p>
+
+      <p>分代之后还有两个维度需要知道：</p>
+      <ul>
+        <li><strong>Minor GC</strong>：只回收年轻代，发生得频繁；年轻代里朝生夕灭的对象让每次回收的工作量都很小。</li>
+        <li><strong>Major GC</strong>：同时处理年轻代与老年代，发生频率低；Minor 与 Major 甚至可以并发进行（Oracle dev.java 对 JDK 27 ZGC 的说明）。</li>
+        <li>哪怕 Major GC 也全程并发：ZGC <strong>没有传统意义上把整个堆 STW 压缩的 Full GC</strong>。</li>
+      </ul>
+
+      <div class="callout key">
+        <span class="c-label">记住这一句</span>
+        <p>STW 里只做「切换状态、线程同步」这类常数级工作；凡是要随对象数量增长的工作，统统放在并发阶段。这就是「停顿与堆大小无关」的全部秘密。</p>
+      </div>
+
+      <!-- ============ 2.4 ============ -->
+      <h2 id="s2-4"><span class="h-num">2.4</span><span class="h-text">版本演进年表：从实验特性到唯一形态</span></h2>
+      <p>读 ZGC 的资料时，年份非常重要：JDK 21 之前只有<strong>单代 ZGC</strong>；JDK 21 引入<strong>分代 ZGC</strong>，JDK 24 起只剩分代一种形态。两者的指针布局、屏障、实现细节差别很大，下面这条时间线可以当作全书的版本坐标。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 350" role="img" aria-label="ZGC 版本演进时间轴：JDK 11 实验特性，JDK 14 支持 macOS 与 Windows，JDK 15 转正，JDK 16 并发线程栈处理，JDK 21 分代 ZGC，JDK 23 分代默认，JDK 24 移除单代，JDK 25 首个分代 ZGC 的 LTS；JDK 26/27 继续演进">
+            <!-- era backgrounds -->
+            <rect x="30" y="46" width="440" height="242" rx="14" fill="#2563eb" fill-opacity=".05" stroke="#2563eb" stroke-opacity=".18"/>
+            <rect x="482" y="46" width="388" height="242" rx="14" fill="#7c3aed" fill-opacity=".06" stroke="#7c3aed" stroke-opacity=".2"/>
+            <text x="48" y="32" font-size="12" font-weight="800" class="svg-blue">单代 ZGC 时代（JDK 11 – JDK 23，JDK 24 移除）</text>
+            <text x="500" y="32" font-size="12" font-weight="800" class="svg-violet">分代 ZGC 时代（JDK 21 起）</text>
+            <line x1="476" y1="24" x2="476" y2="296" class="svg-stroke-muted" stroke-width="1.4" stroke-dasharray="4 4" opacity=".6"/>
+
+            <!-- timeline -->
+            <line x1="56" y1="182" x2="852" y2="182" class="svg-stroke-muted" stroke-width="2"/>
+
+            <!-- event 1: JDK 11 above -->
+            <circle cx="100" cy="182" r="6" fill="#2563eb"/>
+            <line x1="100" y1="130" x2="100" y2="174" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="100" y="88" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 11 · 2018</text>
+            <text x="100" y="106" text-anchor="middle" font-size="11" class="svg-ink2">JEP 333 实验特性</text>
+            <text x="100" y="122" text-anchor="middle" font-size="11" class="svg-muted">Linux/x64，单代</text>
+
+            <!-- event 2: JDK 14 below -->
+            <circle cx="205" cy="182" r="6" fill="#2563eb"/>
+            <line x1="205" y1="190" x2="205" y2="214" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="205" y="236" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 14 · 2020</text>
+            <text x="205" y="254" text-anchor="middle" font-size="11" class="svg-ink2">支持 macOS / Windows</text>
+            <text x="205" y="270" text-anchor="middle" font-size="11" class="svg-muted">JEP 364 / 365</text>
+
+            <!-- event 3: JDK 15 above -->
+            <circle cx="310" cy="182" r="6" fill="#2563eb"/>
+            <line x1="310" y1="130" x2="310" y2="174" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="310" y="88" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 15 · 2020</text>
+            <text x="310" y="106" text-anchor="middle" font-size="11" class="svg-ink2">JEP 377 转正</text>
+            <text x="310" y="122" text-anchor="middle" font-size="11" class="svg-muted">成为正式产品特性</text>
+
+            <!-- event 4: JDK 16 below -->
+            <circle cx="415" cy="182" r="6" fill="#2563eb"/>
+            <line x1="415" y1="190" x2="415" y2="214" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="415" y="236" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 16 · 2021</text>
+            <text x="415" y="254" text-anchor="middle" font-size="11" class="svg-ink2">JEP 376 并发栈处理</text>
+            <text x="415" y="270" text-anchor="middle" font-size="11" class="svg-muted">停顿进入亚毫秒</text>
+
+            <!-- event 5: JDK 21 above (LTS) -->
+            <circle cx="538" cy="182" r="10" fill="none" stroke="#7c3aed" stroke-width="1.5"/>
+            <circle cx="538" cy="182" r="6" fill="#7c3aed"/>
+            <line x1="538" y1="130" x2="538" y2="174" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="538" y="88" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 21 · 2023 LTS</text>
+            <text x="538" y="106" text-anchor="middle" font-size="11" class="svg-ink2">JEP 439 分代 ZGC</text>
+            <text x="538" y="122" text-anchor="middle" font-size="10.5" class="svg-muted">-XX:+ZGenerational</text>
+
+            <!-- event 6: JDK 23 below -->
+            <circle cx="640" cy="182" r="6" fill="#7c3aed"/>
+            <line x1="640" y1="190" x2="640" y2="214" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="640" y="236" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 23 · 2024</text>
+            <text x="640" y="254" text-anchor="middle" font-size="11" class="svg-ink2">JEP 474 分代默认</text>
+            <text x="640" y="270" text-anchor="middle" font-size="11" class="svg-muted">单代开始退场</text>
+
+            <!-- event 7: JDK 24 above -->
+            <circle cx="750" cy="182" r="6" fill="#7c3aed"/>
+            <line x1="750" y1="130" x2="750" y2="174" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="750" y="88" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 24 · 2025</text>
+            <text x="750" y="106" text-anchor="middle" font-size="11" class="svg-ink2">JEP 490 移除单代</text>
+            <text x="750" y="122" text-anchor="middle" font-size="11" class="svg-muted">只剩分代模式</text>
+
+            <!-- event 8: JDK 25 below (LTS) -->
+            <circle cx="835" cy="182" r="10" fill="none" stroke="#7c3aed" stroke-width="1.5"/>
+            <circle cx="835" cy="182" r="6" fill="#7c3aed"/>
+            <line x1="835" y1="190" x2="835" y2="214" class="svg-stroke-muted" stroke-width="1.3"/>
+            <text x="835" y="236" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">JDK 25 · 2025 LTS</text>
+            <text x="835" y="254" text-anchor="middle" font-size="11" class="svg-ink2">首个分代 ZGC 的 LTS</text>
+            <text x="835" y="270" text-anchor="middle" font-size="11" class="svg-muted">JEP 519 紧凑对象头</text>
+
+            <!-- footer badges -->
+            <rect x="30" y="300" width="420" height="38" rx="10" class="svg-panel"/>
+            <text x="46" y="324" font-size="11.5" class="svg-ink2">JDK 26（2026）：JEP 516 AOT 对象缓存扩展到 ZGC</text>
+            <rect x="465" y="300" width="405" height="38" rx="10" class="svg-panel"/>
+            <text x="481" y="324" font-size="11.5" class="svg-ink2">JDK 27（2026）：JEP 534 紧凑对象头默认开启</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-2</span>
+          <span>ZGC 版本演进时间轴（圆环 = LTS 版本）：JDK 11 实验 → 15 转正 → 16 亚毫秒 → 21 分代 → 23 分代默认 → 24 移除单代 → 25 首个分代 ZGC 的 LTS。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>版本（时间）</th><th>JEP</th><th>变化</th><th>怎么开启</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>JDK 11（2018）</td><td>JEP 333</td>
+              <td>ZGC 作为实验特性登场：单代、并发压缩、染色指针 + 读屏障，目标停顿 ≤10ms，仅 Linux/x64</td>
+              <td><code>-XX:+UnlockExperimentalVMOptions</code><br><code>-XX:+UseZGC</code></td>
+            </tr>
+            <tr>
+              <td>JDK 14（2020）</td><td>JEP 364 / 365</td>
+              <td>移植到 macOS 与 Windows（实验性）</td>
+              <td>同上</td>
+            </tr>
+            <tr>
+              <td>JDK 15（2020）</td><td>JEP 377</td>
+              <td>转为正式产品特性</td>
+              <td><code>-XX:+UseZGC</code></td>
+            </tr>
+            <tr>
+              <td>JDK 16（2021）</td><td>JEP 376</td>
+              <td>并发线程栈处理：根扫描移出 STW，停顿降到亚毫秒级</td>
+              <td><code>-XX:+UseZGC</code></td>
+            </tr>
+            <tr>
+              <td>JDK 21（2023，LTS）</td><td>JEP 439</td>
+              <td>分代 ZGC：年轻代 / 老年代独立回收，新增写屏障、精确记忆集、SATB 标记</td>
+              <td><code>-XX:+UseZGC</code> <code>-XX:+ZGenerational</code></td>
+            </tr>
+            <tr>
+              <td>JDK 23（2024）</td><td>JEP 474</td>
+              <td>分代模式成为默认，非分代模式被弃用</td>
+              <td><code>-XX:+UseZGC</code></td>
+            </tr>
+            <tr>
+              <td>JDK 24（2025）</td><td>JEP 490</td>
+              <td>移除非分代模式，只剩分代一种形态</td>
+              <td><code>-XX:+UseZGC</code></td>
+            </tr>
+            <tr>
+              <td>JDK 25（2025，LTS）</td><td>JEP 519</td>
+              <td>首个只含分代 ZGC 的 LTS；紧凑对象头转正（对象头从 12 字节缩到 8 字节，对 ZGC 同样减负）</td>
+              <td><code>-XX:+UseZGC</code></td>
+            </tr>
+            <tr>
+              <td>JDK 26（2026）</td><td>JEP 516</td>
+              <td>AOT（提前计算并缓存对象）对象缓存扩展到任意 GC（含 ZGC），改善启动与预热</td>
+              <td><code>-XX:+UseZGC</code></td>
+            </tr>
+            <tr>
+              <td>JDK 27（2026）</td><td>JEP 534 / 523</td>
+              <td>紧凑对象头默认开启；G1 成为所有环境默认 GC（ZGC 的对照基线更统一）</td>
+              <td><code>-XX:+UseZGC</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout note">
+        <span class="c-label">一个说明分代威力的公开数据</span>
+        <p>JEP 439 给出的 Apache Cassandra 基准中：分代 ZGC 只需非分代 ZGC 约 <strong>1/4 的堆</strong>，就达到后者约 <strong>4 倍的吞吐</strong>，同时停顿仍保持在 1ms 以下。这说明分代不是锦上添花，而是让 ZGC 从「延迟特化」走向「通用可用」的关键一步。</p>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">读旧文章先看年份</span>
+        <p>网上很多 ZGC 图解讲的是单代 ZGC（JDK 21 之前）：指针颜色位较少、用三份虚拟地址的<strong>多映射内存</strong>（ps 显示的堆内存约为实际 3 倍）。分代 ZGC 已明确<strong>移除多映射内存</strong>，改用显式屏蔽与转换（JEP 439），指针布局也改成低位元数据、高位地址。看到「3 倍内存」「多映射」的说法，先确认文章写于哪一年。</p>
+      </div>
+
+      <!-- ============ 2.5 ============ -->
+      <h2 id="s2-5"><span class="h-num">2.5</span><span class="h-text">六个核心名词（先混个脸熟）</span></h2>
+      <p>后面的章节会反复用到这几个词。这里先给最短的定义，能对上号即可，不必现在就深究——每个词都标了展开的章节。</p>
+
+      <div class="grid-3">
+        <div class="mini-card term-card">
+          <h4>Region（ZPage）</h4>
+          <p>堆不是一整块，而是被动态切成三种页：<strong>小页 2MB</strong>（放 ≤256KB 的对象）、<strong>中页 4–32MB</strong>（随 -Xmx 变化，堆小于 128MB 时不启用）、<strong>大对象页</strong>（按 2MB 取整，一页一个对象）。分代后每个 Region 归属年轻代或老年代，密集区域可「就地老化」。</p>
+          <span class="where">第 3、7 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>染色指针 <span class="en">Colored Pointer</span></h4>
+          <p>64 位引用里除了对象地址，还带若干元数据位（「颜色」）。JDK 27 的分代 ZGC 用掉 16 个保留位中的 12 个：重映射位 4 个、老年代标记位 2 个、年轻代标记位 2 个、终结器位 2 个、记忆集位 2 个，其余保留。颜色表示「当前回收周期里这个引用是否已处理」。</p>
+          <span class="where">第 3、4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>读屏障 <span class="en">Load Barrier</span></h4>
+          <p>JIT 在「从堆里读取引用」处注入的检查代码。快路径只做一次位判断；颜色不对就进慢路径，修正指针并<strong>写回字段</strong>（自愈）。分代 ZGC 中，读屏障只负责去掉元数据位和修正指向被移动对象的过期引用。</p>
+          <span class="where">第 4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>写屏障 <span class="en">Store Barrier</span></h4>
+          <p>分代 ZGC 新增，在「向字段写入引用」处执行：给指针加颜色、维护记忆集、配合 SATB（开始时快照：把回收开始时仍可达的对象视为存活，旧引用被覆盖前由写屏障报告给 GC）把被覆盖的旧引用报告出去。读操作约是写操作的 4 倍（80/20 比例），把标记工作从读屏障挪到写屏障能省下可观的 CPU。</p>
+          <span class="where">第 4、7 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>转发 / 转发表 <span class="en">Forwarding Table</span></h4>
+          <p>重定位时，对象从旧地址搬到新地址，「旧地址 → 新地址」的转发信息会记在页侧转发表里（不是写进旧对象头）。业务线程通过读屏障读到旧地址时，就按转发表改道到新位置——这是「并发搬对象」仍然正确的前提，第 5 章详解。</p>
+          <span class="where">第 5 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>记忆集 <span class="en">Remembered Set</span></h4>
+          <p>记录「老年代里哪些字段可能指向年轻代对象」。分代 ZGC 用精确到字段的位图实现：每个老年代 Region 一对双缓冲位图，年轻代回收开始时原子交换——而不是传统「卡表」那种按 512 字节粗粒度记录的位图。年轻代回收时，记忆集里的字段会被当作额外的根来扫描。</p>
+          <span class="where">第 7 章展开</span>
+        </div>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 346" role="img" aria-label="ZGC 机制链条：染色指针、读写屏障、并发标记与重定位、极短 STW 同步四步；底部说明 Region 与记忆集的角色">
+            <!-- card 1 -->
+            <rect x="26" y="52" width="174" height="164" rx="14" class="svg-panel"/>
+            <circle cx="52" cy="78" r="13" fill="#2563eb" fill-opacity=".13"/>
+            <text x="52" y="82.5" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-blue">1</text>
+            <text x="72" y="82" font-size="12.5" font-weight="800" class="svg-ink">染色指针</text>
+            <text x="42" y="100" font-size="10" class="svg-muted">Colored Pointer</text>
+            <text x="42" y="124" font-size="11" class="svg-ink2">引用 = 地址 + 颜色位</text>
+            <text x="42" y="144" font-size="11" class="svg-ink2">自带标记、重映射状态</text>
+            <text x="42" y="164" font-size="11" class="svg-ink2">一次位判断：指针新吗</text>
+
+            <!-- arrow 1 -->
+            <line x1="204" y1="134" x2="242" y2="134" class="svg-line" stroke-width="2"/>
+            <polygon points="248,134 239,129 239,139" class="svg-muted"/>
+            <text x="225" y="120" text-anchor="middle" font-size="10.2" class="svg-muted">提供颜色</text>
+
+            <!-- card 2 -->
+            <rect x="250" y="52" width="174" height="164" rx="14" class="svg-panel"/>
+            <circle cx="276" cy="78" r="13" fill="#2563eb" fill-opacity=".13"/>
+            <text x="276" y="82.5" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-blue">2</text>
+            <text x="296" y="82" font-size="12.5" font-weight="800" class="svg-ink">读 / 写屏障</text>
+            <text x="266" y="100" font-size="10" class="svg-muted">Load &amp; Store Barrier</text>
+            <text x="266" y="124" font-size="11" class="svg-ink2">读：检查颜色，坏则修正</text>
+            <text x="266" y="144" font-size="11" class="svg-ink2">写：记跨代引用（记忆集）</text>
+            <text x="266" y="164" font-size="11" class="svg-ink2">写：配合 SATB 标记存活</text>
+
+            <!-- arrow 2 -->
+            <line x1="428" y1="134" x2="466" y2="134" class="svg-line" stroke-width="2"/>
+            <polygon points="472,134 463,129 463,139" class="svg-muted"/>
+            <text x="449" y="120" text-anchor="middle" font-size="10.2" class="svg-muted">读时修正</text>
+
+            <!-- card 3 -->
+            <rect x="474" y="52" width="174" height="164" rx="14" class="svg-panel"/>
+            <circle cx="500" cy="78" r="13" fill="#2563eb" fill-opacity=".13"/>
+            <text x="500" y="82.5" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-blue">3</text>
+            <text x="520" y="82" font-size="12.5" font-weight="800" class="svg-ink">并发标记/重定位</text>
+            <text x="490" y="100" font-size="10" class="svg-muted">Mark · Relocate</text>
+            <text x="490" y="124" font-size="11" class="svg-ink2">GC 线程与屏障干重活</text>
+            <text x="490" y="144" font-size="11" class="svg-ink2">遍历对象图、搬移存活对象</text>
+            <text x="490" y="164" font-size="11" class="svg-ink2">旧引用被读到就改道</text>
+
+            <!-- arrow 3 -->
+            <line x1="652" y1="134" x2="690" y2="134" class="svg-line" stroke-width="2"/>
+            <polygon points="696,134 687,129 687,139" class="svg-muted"/>
+            <text x="673" y="120" text-anchor="middle" font-size="10.2" class="svg-muted">并发完成</text>
+
+            <!-- card 4 -->
+            <rect x="698" y="52" width="174" height="164" rx="14" class="svg-panel"/>
+            <circle cx="724" cy="78" r="13" fill="#ef4444" fill-opacity=".14"/>
+            <text x="724" y="82.5" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-red">4</text>
+            <text x="744" y="82" font-size="12.5" font-weight="800" class="svg-ink">极短 STW 同步</text>
+            <text x="714" y="100" font-size="10" class="svg-muted">STW Sync</text>
+            <text x="714" y="124" font-size="11" class="svg-ink2">线程同步、切全局好颜色</text>
+            <text x="714" y="144" font-size="11" class="svg-ink2">交换位图、安装转发信息</text>
+            <text x="714" y="164" font-size="11" class="svg-ink2">几十 µs，与堆大小无关</text>
+
+            <!-- bottom panel -->
+            <rect x="26" y="244" width="846" height="88" rx="14" class="svg-panel"/>
+            <text x="44" y="268" font-size="12.5" font-weight="800" class="svg-ink">舞台与档案</text>
+            <text x="44" y="290" font-size="11.3" class="svg-ink2">Region（ZPage）：堆切成 2MB / 4–32MB / 大对象页，分属年轻代或老年代 —— 标记与搬移都在这里发生</text>
+            <text x="44" y="310" font-size="11.3" class="svg-ink2">记忆集（Remembered Set）：老年代中可能指向年轻代的字段位图，写屏障维护，年轻代回收时当作额外根</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 2-3</span>
+          <span>ZGC 的机制链条：染色指针提供状态 → 屏障在读写时修正与记账 → 标记和重定位并发完成 → STW 只剩微秒级同步。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 2.6 ============ -->
+      <h2 id="s2-6"><span class="h-num">2.6</span><span class="h-text">先破除五个常见误解</span></h2>
+      <p>这些说法在面试和技术文章里很常见，先在这里校准；后面章节会逐一给出依据。</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">误解 1</span>
+          <h4>「ZGC 完全没有停顿。」</h4>
+          <p>事实：仍有微秒级的 STW 同步点；而且停顿不是唯一影响尾延迟的东西——屏障慢路径、allocation stall、安全点同步都会让请求变慢。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 2</span>
+          <h4>「ZGC 只适合 TB 级大堆。」</h4>
+          <p>事实：几 GB 的小服务同样可能收获更低的 p999（第 1 章 4 核 4 GB 的微服务实验）；但堆很小、或 CPU 已经很紧张时，额外开销不划算。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 3</span>
+          <h4>「分代 ZGC 也像 G1 一样靠 STW 疏散年轻代。」</h4>
+          <p>事实：分代 ZGC 的年轻代、老年代回收都并发执行，没有 STW 搬对象的阶段；正确性由读写屏障、染色指针和精确记忆集保证。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 4</span>
+          <h4>「ZGC 的分代模式还在用多映射内存。」</h4>
+          <p>事实：多映射是单代 ZGC（JDK 21 之前）的做法；分代 ZGC 已移除（JEP 439），ps 显示的堆内存不再虚高约 3 倍。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">误解 5</span>
+          <h4>「ZGC 一定比 G1 快。」</h4>
+          <p>事实：吞吐通常比 G1 低 5–15%（公开测试口径）；它是用吞吐、CPU 和堆余量换延迟，CPU 打满时甚至可能因 allocation stall 输给 G1。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">一句话校准</span>
+          <h4>ZGC 是「延迟特化」而不是「全面更快」。</h4>
+          <p>先问自己的 SLA 和 CPU 余量，再问该不该切 ZGC——第 8 章会给出完整的选型决策树。</p>
+        </div>
+      </div>
+
+      <!-- ============ 要点回顾 ============ -->
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>一句话：</strong>重活全部并发化，STW 只剩固定量级的同步动作，因此停顿与堆大小 / 存活集无关。</li>
+          <li><strong>三把钥匙：</strong>染色指针（把状态写进引用）、读 / 写屏障（读时修正、写时记账）、并发标记与重定位（重活并发做）。</li>
+          <li><strong>一个周期：</strong>3 个极短 STW + 3 段并发（Mark / Prepare / Relocate）；分代后有 Minor 与 Major，都并发，没有 STW Full GC。</li>
+          <li><strong>版本坐标：</strong>JDK 11 实验 → 15 转正 → 16 亚毫秒 → 21 分代 → 23 分代默认 → 24 移除单代 → 25 首个分代 ZGC 的 LTS → 26 / 27 继续演进。</li>
+          <li><strong>分代 ZGC 的关键改造：</strong>移除多映射内存，改用读写屏障 + 精确双缓冲记忆集 + SATB；读屏障约为写屏障的 4 倍频率，所以把标记工作挪到了写屏障。</li>
+        </ol>
+      </section>
+
+      <h2 id="s2-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>用自己的话解释：为什么 ZGC 的停顿不随堆大小增长？</summary>
+          <div class="answer">
+            <p>STW 阶段只做线程同步、切换全局「好颜色」、交换记忆集位图、安装转发信息等固定量级工作；标记、重定位等随对象数量增长的工作全部在并发阶段完成，并由读 / 写屏障保证业务线程始终看到一致的引用。所以暂停时长不再取决于堆里有多少对象。</p>
+          </div>
+        </details>
+        <details>
+          <summary>分代 ZGC 的「分代」和 G1 的分代有什么本质区别？</summary>
+          <div class="answer">
+            <p>G1 的年轻代 / 混合回收需要 STW 来疏散对象；分代 ZGC 的年轻代与老年代回收同样并发执行，没有 STW 搬移对象的阶段。它靠染色指针 + 读写屏障 + 精确到字段的双缓冲记忆集 + 就地老化（age in place）来保证正确性与效率，也不存在把整个堆停下来的 Full GC。</p>
+          </div>
+        </details>
+        <details>
+          <summary>在 JDK 21 和 JDK 25 上启用分代 ZGC，参数有什么不同？</summary>
+          <div class="answer">
+            <p>JDK 21 需要显式开启：<code>-XX:+UseZGC -XX:+ZGenerational</code>。JDK 23 起分代模式已是默认，JDK 24 移除了单代模式，所以 JDK 25 只需 <code>-XX:+UseZGC</code>。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch01.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 1 章　为什么需要 ZGC：GC 停顿的根源</span>
+      </a>
+      <a class="nav-card next" href="ch03.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 3 章　地基：堆布局、Region 与染色指针</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 1 篇 · 第 2 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

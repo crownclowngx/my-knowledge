@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 章 为什么需要 ZGC：GC 停顿的根源 · ZGC 知识梳理</title>
+<meta name="description" content="第 1 章：GC 的标记、回收、压缩三件事，STW 停顿的根源，吞吐/延迟/内存三角，传统收集器的停顿账单，以及 ZGC 的承诺与代价。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html" class="active" aria-current="page">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+          <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html" class="active" aria-current="page"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 1 篇 · 为什么</div>
+      <h1>第 1 章　为什么需要 ZGC：GC 停顿的根源</h1>
+      <p class="lead">
+        你写的业务代码跑得好好的，接口却偶尔冒出几百毫秒的毛刺；日志里没有慢 SQL，下游也没有超时。
+        很多时候，元凶不是业务逻辑，而是 JVM 为了保证内存安全而按下的一次「暂停键」。
+        要理解 ZGC 为什么被设计成这样，先要弄清楚：GC 的停顿到底从哪里来，又为什么在传统收集器里越来越贵。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：入门</span>
+        <span class="chip">约 15 分钟</span>
+        <span class="chip">前置：了解对象与堆的基本概念</span>
+        <span class="chip chip-teal">配图 5 张</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 1.1 ============ -->
+      <h2 id="s1-1"><span class="h-num">1.1</span><span class="h-text">一次 GC 到底在做什么</span></h2>
+      <p>自动内存管理替我们做了两件事：给新对象分配空间，把不再使用的对象回收掉。把一个对象判定为「垃圾」并腾出空间的过程，通常可以拆成三件事：<strong>标记（Mark）</strong>、<strong>回收（Sweep / Reclaim）</strong>、<strong>压缩（Compact，也叫重定位 Relocate）</strong>。</p>
+
+      <h3 id="s1-1-1">标记：从 GC Roots 出发找「还活着的对象」</h3>
+      <p>JVM 判断对象是否存活用的是<strong>可达性分析</strong>：从一组称为 GC Roots 的起点出发（线程栈帧里的局部变量、静态字段、JNI 引用、类对象等），沿着对象之间的引用一路遍历；能被走到的对象是存活的，走不到的就是垃圾。这一步只<em>读取</em>对象图，不改变任何对象的地址——后面你会看到，正是这个性质让「并发标记」成为可能。</p>
+
+      <h3 id="s1-1-2">回收：把垃圾占的位置变成「可用」</h3>
+      <p>标记结束后，垃圾对象占据的内存可以被回收。但如果只是简单地把这些空间标成空闲，堆里很快会变得千疮百孔：总空闲量明明够，却找不到一块足够大的<strong>连续空间</strong>去分配大对象——这就是内存碎片。</p>
+
+      <h3 id="s1-1-3">压缩：把活对象搬在一起</h3>
+      <p>为了对抗碎片，几乎所有现代收集器都会在某个时刻<strong>搬动存活对象</strong>，把它们紧凑地排列到堆的一端，另一端留下整块的连续空闲空间。这一步会改变对象的物理地址，因此也被称为重定位（Relocation）。怎么把对象搬走、又不让正在使用这些对象的业务线程读错，是后面几章的核心难题。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 300" role="img" aria-label="GC 三件事示意图：标记出存活对象，把垃圾位置回收为空闲，再把存活对象压缩到一起留下连续空闲空间">
+            <!-- titles -->
+            <text x="20" y="34" font-size="14.5" font-weight="800" class="svg-ink">① 标记 Mark</text>
+            <text x="320" y="34" font-size="14.5" font-weight="800" class="svg-ink">② 回收 Reclaim</text>
+            <text x="620" y="34" font-size="14.5" font-weight="800" class="svg-ink">③ 压缩 Compact</text>
+
+            <!-- GC Roots annotation -->
+            <text x="96" y="56" font-size="10.5" class="svg-muted">GC Roots</text>
+            <line x1="96" y1="60" x2="64" y2="86" class="svg-stroke-muted" stroke-width="1.2" stroke-dasharray="2 2"/>
+            <polygon points="59,90 67,85 69,90" class="svg-muted"/>
+
+            <!-- ===== Panel 1 ===== -->
+            <rect x="20" y="66" width="260" height="190" rx="12" class="svg-panel"/>
+            <!-- row 1 -->
+            <rect x="38" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="59" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="90" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="111" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="142" y="90" width="42" height="42" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4 3"/>
+            <text x="163" y="116" text-anchor="middle" font-size="10.5" class="svg-muted">垃圾</text>
+            <rect x="194" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="215" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <!-- row 2 -->
+            <rect x="38" y="148" width="42" height="42" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4 3"/>
+            <text x="59" y="174" text-anchor="middle" font-size="10.5" class="svg-muted">垃圾</text>
+            <rect x="90" y="148" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="111" y="174" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="142" y="148" width="42" height="42" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4 3"/>
+            <text x="163" y="174" text-anchor="middle" font-size="10.5" class="svg-muted">垃圾</text>
+            <rect x="194" y="148" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="215" y="174" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <!-- row 3 -->
+            <rect x="38" y="206" width="64" height="34" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="70" y="227" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="112" y="206" width="64" height="34" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4 3"/>
+            <text x="144" y="227" text-anchor="middle" font-size="10.5" class="svg-muted">垃圾</text>
+            <rect x="186" y="206" width="56" height="34" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="214" y="227" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+
+            <!-- arrow 1 -->
+            <line x1="286" y1="161" x2="311" y2="161" class="svg-line" stroke-width="2"/>
+            <polygon points="319,161 310,155.5 310,166.5" class="svg-muted"/>
+
+            <!-- ===== Panel 2 ===== -->
+            <rect x="320" y="66" width="260" height="190" rx="12" class="svg-panel"/>
+            <rect x="338" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="359" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="390" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="411" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="442" y="90" width="42" height="42" rx="7" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-width="1.2" stroke-dasharray="4 4"/>
+            <text x="463" y="116" text-anchor="middle" font-size="10" class="svg-muted">空</text>
+            <rect x="494" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="515" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="338" y="148" width="42" height="42" rx="7" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-width="1.2" stroke-dasharray="4 4"/>
+            <text x="359" y="174" text-anchor="middle" font-size="10" class="svg-muted">空</text>
+            <rect x="390" y="148" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="411" y="174" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="442" y="148" width="42" height="42" rx="7" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-width="1.2" stroke-dasharray="4 4"/>
+            <text x="463" y="174" text-anchor="middle" font-size="10" class="svg-muted">空</text>
+            <rect x="494" y="148" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="515" y="174" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="338" y="206" width="64" height="34" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="370" y="227" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="412" y="206" width="64" height="34" rx="7" fill="none" stroke="#94a3b8" stroke-opacity=".55" stroke-width="1.2" stroke-dasharray="4 4"/>
+            <text x="444" y="227" text-anchor="middle" font-size="10" class="svg-muted">空</text>
+            <rect x="486" y="206" width="56" height="34" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="514" y="227" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+
+            <!-- arrow 2 -->
+            <line x1="586" y1="161" x2="611" y2="161" class="svg-line" stroke-width="2"/>
+            <polygon points="619,161 610,155.5 610,166.5" class="svg-muted"/>
+
+            <!-- ===== Panel 3 ===== -->
+            <rect x="620" y="66" width="260" height="190" rx="12" class="svg-panel"/>
+            <rect x="630" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="651" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="682" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="703" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="734" y="90" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="755" y="116" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="630" y="148" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="651" y="174" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="682" y="148" width="42" height="42" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="703" y="174" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="630" y="206" width="64" height="34" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="662" y="227" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <rect x="704" y="206" width="56" height="34" rx="7" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="732" y="227" text-anchor="middle" font-size="11" class="svg-ink">活</text>
+            <!-- continuous free space -->
+            <rect x="786" y="84" width="80" height="158" rx="8" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-dasharray="5 4" stroke-width="1.4"/>
+            <text x="826" y="156" text-anchor="middle" font-size="12" font-weight="700" class="svg-ink2">连续</text>
+            <text x="826" y="174" text-anchor="middle" font-size="12" font-weight="700" class="svg-ink2">空闲</text>
+
+            <!-- descriptions -->
+            <text x="150" y="284" text-anchor="middle" font-size="12" class="svg-muted">从 GC Roots 出发，标记所有可达对象</text>
+            <text x="450" y="284" text-anchor="middle" font-size="12" class="svg-muted">不可达对象被回收，空间可复用</text>
+            <text x="750" y="284" text-anchor="middle" font-size="12" class="svg-muted">存活对象紧凑排列，空闲空间连续</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-1</span>
+          <span>一次 GC 的三件事：标记（读图）→ 回收（腾位置）→ 压缩（搬对象、改引用）。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout key">
+        <span class="c-label">记住分工</span>
+        <p>标记是「读图」，回收是「腾位置」，压缩是「改图」——要移动对象，就必须改动指向它的引用。并发做标记相对容易；难的是<strong>并发地搬动对象</strong>，这正是 ZGC 全部复杂性的来源。</p>
+      </div>
+
+      <!-- ============ 1.2 ============ -->
+      <h2 id="s1-2"><span class="h-num">1.2</span><span class="h-text">STW 是怎么发生的：为什么不能一边跑一边收</span></h2>
+      <p>运行中的业务线程在 GC 的语境里叫 <strong>mutator</strong>（变更者）——它一边分配新对象，一边修改对象之间的引用。如果 GC 线程和 mutator 同时操作对象图，会面临两类危险。</p>
+
+      <h3 id="s1-2-1">危险一：漏标——把活对象当成垃圾</h3>
+      <p>举个具体例子：GC 之前已经扫描完对象 C，以后不会再回头看它。这时 mutator 把原本挂在 A 下面的 B 摘下来、改挂到 C 下面，并删掉 A→B 的引用。GC 既不会再扫 C，也读不到已被删掉的 A→B，于是把实际仍然存活的 B 判成垃圾回收掉——程序随后访问它，轻则读到脏数据，重则直接崩溃。并发标记要解决的正是这种「漏标」。</p>
+
+      <h3 id="s1-2-2">危险二：对象搬家——旧地址失效</h3>
+      <p>搬移对象后，所有指向旧地址的引用都必须更新。如果 mutator 手里正攥着一个旧地址，就会读到旧副本、或把数据写到不再有效的位置。而要在一次操作里原子地修正分布在 TB 级堆中、几十亿条引用，根本做不到。</p>
+
+      <p>所以传统收集器退一步：干脆<strong>暂停所有应用线程</strong>（Stop-The-World，简称 STW），让线程先跑到安全点（Safepoint，JVM 预先选定的可安全暂停的位置，例如方法调用处、循环回退处）停住，完成标记或搬移，再让业务线程继续。这就是 GC 停顿。</p>
+
+      <h3 id="s1-2-3">停顿的时间都花在哪</h3>
+      <p>一次 STW 停顿通常由这些部分组成：</p>
+      <ul>
+        <li><strong>根扫描</strong>：线程栈、寄存器、JNI 全局引用、静态字段等根对象。</li>
+        <li><strong>标记</strong>：沿对象图遍历存活对象，工作量与存活对象数量相关。</li>
+        <li><strong>复制 / 疏散 / 压缩</strong>：把存活对象搬到新位置并修正引用——通常是最贵的一段。</li>
+        <li><strong>引用处理与类卸载</strong>：弱引用、软引用、虚引用、finalizer、类元数据回收等。</li>
+        <li><strong>安全点本身的开销</strong>：让所有线程跑到安全点、同步、再恢复。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 264" role="img" aria-label="一次 STW 停顿的构成：根扫描、标记可达对象、复制/重定位存活对象、引用处理、其他；其中标记和复制与存活对象数量成正比">
+            <defs>
+              <clipPath id="barclip1"><rect x="40" y="64" width="820" height="54" rx="10"/></clipPath>
+            </defs>
+            <g clip-path="url(#barclip1)">
+              <rect x="40" y="64" width="110" height="54" fill="#64748b"/>
+              <rect x="150" y="64" width="250" height="54" fill="#2563eb"/>
+              <rect x="400" y="64" width="250" height="54" fill="#7c3aed"/>
+              <rect x="650" y="64" width="110" height="54" fill="#0d9488"/>
+              <rect x="760" y="64" width="100" height="54" fill="#94a3b8"/>
+            </g>
+            <text x="95" y="96" text-anchor="middle" font-size="12.5" font-weight="600" fill="#ffffff">根扫描</text>
+            <text x="275" y="96" text-anchor="middle" font-size="12.5" font-weight="600" fill="#ffffff">标记可达对象</text>
+            <text x="525" y="96" text-anchor="middle" font-size="12.5" font-weight="600" fill="#ffffff">复制 / 重定位存活对象</text>
+            <text x="705" y="96" text-anchor="middle" font-size="12.5" font-weight="600" fill="#ffffff">引用处理</text>
+            <text x="810" y="96" text-anchor="middle" font-size="12.5" font-weight="600" fill="#ffffff">其他</text>
+
+            <!-- brace under mark + copy -->
+            <path d="M150 132 q0 12 12 12 H638 q12 0 12 -12" fill="none" class="svg-stroke-red" stroke-width="2"/>
+            <line x1="400" y1="146" x2="400" y2="152" class="svg-stroke-red" stroke-width="2"/>
+            <text x="400" y="180" text-anchor="middle" font-size="13" font-weight="700" class="svg-red">与存活对象数量成正比 —— 堆越大、活对象越多，这段停顿越长</text>
+            <text x="95" y="180" text-anchor="middle" font-size="11.5" class="svg-muted">根扫描</text>
+            <text x="760" y="180" text-anchor="middle" font-size="11.5" class="svg-muted">引用处理 / 类卸载等</text>
+
+            <!-- callout -->
+            <rect x="40" y="204" width="820" height="46" rx="12" class="svg-panel"/>
+            <text x="60" y="232" font-size="13" class="svg-ink">ZGC 的做法：把根扫描、标记、重定位、引用处理全部并发化 → STW 只剩极短的同步动作</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-2</span>
+          <span>一次 STW 停顿的构成（示意）：真正昂贵的是与存活对象数成正比的部分，传统收集器只能把它们留在暂停里。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout note">
+        <span class="c-label">口径提醒：GC 停顿 ≠ 尾延迟</span>
+        <p>本节说的「停顿」特指 STW 暂停时间。生产上影响 p999 尾延迟的还有应用线程自己的延迟：读屏障慢路径（读取对象引用时的检查代码走了慢路径，第 2 章会介绍）、分配内存时的阻塞（allocation stall）、安全点同步、JIT 去优化、JVMTI 代理等。它们不在 GC pause 的统计里，却同样会让请求变慢——后面讲 ZGC 的代价时，这一点非常关键。</p>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">关键洞察</span>
+        <p>停顿长短，取决于「必须停下手头工作才能做的事」有多少。传统收集器里，这个量随存活对象数量增长；ZGC 的思路，就是把它压成一个与堆大小无关的常数。</p>
+      </div>
+
+      <!-- ============ 1.3 ============ -->
+      <h2 id="s1-3"><span class="h-num">1.3</span><span class="h-text">吞吐、延迟与内存：不可能三角</span></h2>
+      <p>评价一个 GC，通常看三个互相牵制的指标：</p>
+      <ul>
+        <li><strong>吞吐（Throughput）</strong>：CPU 时间有多少花在业务代码上、多少花在 GC 上。停顿少而短，吞吐未必高——并发 GC 的线程也在吃 CPU。</li>
+        <li><strong>延迟（Latency）</strong>：单次停顿有多长、尾延迟有多稳定。对在线服务来说，用户感受到的是 p99 / p999（分别表示 99%、99.9% 的请求延迟不超过这个值），而不是平均值。</li>
+        <li><strong>内存与资源开销（Footprint）</strong>：堆要留多少余量、GC 自身要多少元数据、并发线程占多少 CPU。</li>
+      </ul>
+      <p>三者很难同时最优：想减少停顿，就要把更多工作挪到并发阶段、加入屏障（在读写对象引用的地方插入检查代码，第 2 章会展开），CPU 与内存开销就会上升；想省内存，回收就不能太频繁，单次回收的工作量又会变大。每类收集器本质上都是在这个三角形里选了一个位置。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 366" role="img" aria-label="吞吐、延迟、内存不可能三角：ZGC 靠近低延迟顶点，Parallel 靠近高吞吐顶点，G1 位于中间，Serial 偏小堆简单场景">
+            <polygon points="450,80 170,300 730,300" fill="#2563eb" fill-opacity=".04" stroke="#94a3b8" stroke-opacity=".55" stroke-width="2.5" stroke-linejoin="round"/>
+
+            <!-- vertex badges -->
+            <rect x="372" y="12" width="156" height="50" rx="12" class="svg-panel"/>
+            <text x="450" y="35" text-anchor="middle" font-size="15" font-weight="800" class="svg-ink">低延迟</text>
+            <text x="450" y="52" text-anchor="middle" font-size="11" class="svg-muted">停顿短、可预测</text>
+
+            <rect x="96" y="308" width="184" height="50" rx="12" class="svg-panel"/>
+            <text x="188" y="330" text-anchor="middle" font-size="15" font-weight="800" class="svg-ink">高吞吐</text>
+            <text x="188" y="347" text-anchor="middle" font-size="11" class="svg-muted">单位时间做更多事</text>
+
+            <rect x="620" y="308" width="184" height="50" rx="12" class="svg-panel"/>
+            <text x="712" y="330" text-anchor="middle" font-size="14.5" font-weight="800" class="svg-ink">低内存 / 低开销</text>
+            <text x="712" y="347" text-anchor="middle" font-size="11" class="svg-muted">更少堆余量与额外 CPU</text>
+
+            <!-- center note -->
+            <text x="450" y="190" text-anchor="middle" font-size="12" class="svg-muted">三者相互牵制：改变收集器，就是在这里选位置</text>
+
+            <!-- collectors -->
+            <circle cx="450" cy="116" r="7" fill="#7c3aed"/>
+            <text x="600" y="108" font-size="12.5" font-weight="700" class="svg-violet">ZGC：延迟优先</text>
+            <line x1="458" y1="114" x2="592" y2="104" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="3 3" opacity=".7"/>
+
+            <circle cx="450" cy="218" r="7" fill="#0d9488"/>
+            <text x="432" y="223" text-anchor="end" font-size="12.5" font-weight="700" class="svg-ink2">G1：均衡（默认）</text>
+
+            <circle cx="315" cy="252" r="7" fill="#2563eb"/>
+            <text x="329" y="256" font-size="12.5" font-weight="700" class="svg-ink2">Parallel：吞吐优先</text>
+
+            <circle cx="604" cy="270" r="6" fill="#64748b"/>
+            <text x="590" y="274" text-anchor="end" font-size="12.5" font-weight="700" class="svg-ink2">Serial：小堆 / 简单</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-3</span>
+          <span>不可能三角：ZGC 明确地把重心放在「低延迟」一端，用一部分吞吐与资源开销换取可预测的停顿。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>对号入座：<strong>Serial</strong> 实现最简单、额外开销小，适合小堆/单核，但全程 STW；<strong>Parallel</strong> 多线程 STW，吞吐优先；<strong>G1</strong> 吞吐与延迟折中，强调可配置的停顿目标；<strong>ZGC / Shenandoah</strong>（后者是另一款低延迟收集器）延迟优先，把停顿压到亚毫秒级，代价是更多 CPU 开销与堆余量。</p>
+
+      <!-- ============ 1.4 ============ -->
+      <h2 id="s1-4"><span class="h-num">1.4</span><span class="h-text">传统收集器的停顿账单</span></h2>
+      <p>下面按「停顿发生在哪」来盘点几个主流收集器。这里说的都是量级，具体数字会随堆大小、存活集、硬件和负载剧烈变化。先约定两个后面会反复出现的词：<strong>疏散（evacuation）</strong>指把一批存活对象复制到新区域、再把原区域整体腾空；<strong>混合回收（Mixed GC）</strong>指 G1 在一轮回收里同时处理年轻代和一部分老年代；<strong>Full GC</strong> 则指退化成整堆 STW 的兜底回收，是最不希望出现的情况。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>收集器</th><th>怎么工作</th><th>停顿主要来自</th><th>典型停顿与风险</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Serial</td>
+              <td>单线程全程 STW，标记-清理 / 压缩</td>
+              <td>整个回收过程</td>
+              <td>小堆（几十 MB）可接受；堆稍大即数百 ms 级。JDK 27 之前，小型容器 / 开发机甚至可能被自动选中；JDK 27 起 G1 在所有环境默认（JEP 523）</td>
+            </tr>
+            <tr>
+              <td>Parallel</td>
+              <td>多线程全程 STW，吞吐优先</td>
+              <td>整个回收过程，与存活对象数成正比</td>
+              <td>吞吐高；停顿百 ms 到秒级，且随存活集增长</td>
+            </tr>
+            <tr>
+              <td>CMS</td>
+              <td>老年代并发标记 + 并发清除（不压缩）；年轻代仍 STW 复制；Full GC 用 Serial Old 压缩</td>
+              <td>年轻代复制；对象放不进老年代（晋升失败）或并发回收跟不上（并发模式失败）后触发的 Full GC</td>
+              <td>常规几十 ms；并发失败后退化为数秒级 Full GC，且碎片会反噬。JDK 9 弃用（JEP 291），JDK 14 移除（JEP 363）</td>
+            </tr>
+            <tr>
+              <td>G1</td>
+              <td>分区 Region + 并发标记（老年代）+ STW 疏散（年轻代 / 混合 GC）+ Full GC 兜底</td>
+              <td>疏散 / 复制存活对象；停顿目标默认 200ms（软目标）</td>
+              <td>年轻代 GC 约 10–50ms；混合 GC 贴近目标；Full GC 回退可达秒级；humongous 大对象易引发问题</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>截至 JDK 27 仍是默认 GC 的 G1 值得多展开几句：</p>
+      <ul>
+        <li>堆被切成 1–32MB（2 的幂）的许多小房间，叫 Region。回收时按「垃圾最多优先」挑几个房间，把里面还活着的对象复制到别的房间，再把挑中的房间整体腾空——这就是疏散；只收年轻代叫 Young GC，同时收一部分老年代叫 Mixed GC；</li>
+        <li>老年代标记是并发的，但<strong>疏散阶段必须 STW</strong>；</li>
+        <li><code>-XX:MaxGCPauseMillis</code>（默认 200ms）是<strong>软目标</strong>：G1 据此决定每轮最多疏散几个房间，但不保证每轮都不超；</li>
+        <li>三类情况容易击穿目标：单对象超过 Region 一半的 humongous（巨型对象）分配（JDK 26 起 G1 可更早回收含引用的此类对象，但问题并未消失）、并发标记赶不上分配速度导致的 Full GC 回退、混合回收对存活数据量估计失准。大堆上的 Full GC 可能持续数秒。</li>
+      </ul>
+
+      <div class="callout warn">
+        <span class="c-label">200ms 是软目标，不是上限</span>
+        <p>很多故障报告里写着「设置了 <code>MaxGCPauseMillis=100</code>，为什么还有 1 秒的停顿」——因为它是 G1 调整工作量的启发式目标，不是硬实时上限。一旦触发 Full GC 回退，停顿由整个存活集决定，参数拦不住。而且停顿目标也不包含下一节会讲到的 allocation stall 等应用线程延迟。</p>
+      </div>
+
+      <p>为了建立量级概念，看一组 OpenJDK 在 JEP 333（JDK Enhancement Proposal，即 JDK 增强提案；这里是 ZGC 首次发布的提案，JDK 11）里公布的 SPECjbb2015（常用的 Java 服务器基准测试）数据：128 GB 堆，对比 G1 与 ZGC 的暂停时间。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>指标（128 GB 堆）</th><th>G1</th><th>ZGC（JDK 11，单代）</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>平均停顿</td><td>156.8 ms</td><td>1.09 ms</td></tr>
+            <tr><td>P99 停顿</td><td>428.1 ms</td><td>1.51 ms</td></tr>
+            <tr><td>最大停顿</td><td>543.8 ms</td><td>1.68 ms</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 360" role="img" aria-label="SPECjbb2015 128GB 堆停顿对比：G1 平均 156.8 毫秒、P99 428.1 毫秒、最大 543.8 毫秒；ZGC 平均 1.09 毫秒、P99 1.51 毫秒、最大 1.68 毫秒，线性比例尺下几乎为零">
+            <text x="70" y="30" font-size="12.5" font-weight="800" class="svg-ink">SPECjbb2015 暂停时间对比（128 GB 堆，JEP 333 公布数据）</text>
+            <text x="70" y="52" font-size="11" class="svg-muted">暂停时间（ms）· 越低越好</text>
+
+            <!-- grid & axis -->
+            <line x1="70" y1="80" x2="520" y2="80" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="153.3" x2="520" y2="153.3" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="226.7" x2="520" y2="226.7" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="300" x2="520" y2="300" class="svg-line" stroke-width="1.2"/>
+            <line x1="70" y1="74" x2="70" y2="300" class="svg-line" stroke-width="1.2"/>
+            <text x="62" y="84" text-anchor="end" font-size="11" class="svg-muted">600</text>
+            <text x="62" y="157" text-anchor="end" font-size="11" class="svg-muted">400</text>
+            <text x="62" y="231" text-anchor="end" font-size="11" class="svg-muted">200</text>
+            <text x="62" y="304" text-anchor="end" font-size="11" class="svg-muted">0</text>
+
+            <!-- G1 bars -->
+            <rect x="103" y="242.5" width="30" height="57.5" rx="3" fill="#f97316"/>
+            <rect x="143" y="143" width="30" height="157" rx="3" fill="#ea580c"/>
+            <rect x="183" y="100.6" width="30" height="199.4" rx="3" fill="#dc2626"/>
+            <text x="118" y="236" text-anchor="middle" font-size="11" font-weight="700" class="svg-amber">156.8</text>
+            <text x="158" y="136" text-anchor="middle" font-size="11" font-weight="700" class="svg-amber">428.1</text>
+            <text x="198" y="93" text-anchor="middle" font-size="11" font-weight="700" class="svg-amber">543.8</text>
+            <text x="118" y="318" text-anchor="middle" font-size="10.5" class="svg-muted">平均</text>
+            <text x="158" y="318" text-anchor="middle" font-size="10.5" class="svg-muted">P99</text>
+            <text x="198" y="318" text-anchor="middle" font-size="10.5" class="svg-muted">最大</text>
+            <text x="158" y="338" text-anchor="middle" font-size="13" font-weight="800" class="svg-ink">G1</text>
+
+            <!-- ZGC bars (near zero on this scale) -->
+            <rect x="263" y="298" width="30" height="2" rx="1" fill="#7c3aed"/>
+            <rect x="303" y="298" width="30" height="2" rx="1" fill="#7c3aed"/>
+            <rect x="343" y="298" width="30" height="2" rx="1" fill="#7c3aed"/>
+            <text x="278" y="318" text-anchor="middle" font-size="10.5" class="svg-muted">平均</text>
+            <text x="318" y="318" text-anchor="middle" font-size="10.5" class="svg-muted">P99</text>
+            <text x="358" y="318" text-anchor="middle" font-size="10.5" class="svg-muted">最大</text>
+            <text x="318" y="338" text-anchor="middle" font-size="13" font-weight="800" class="svg-ink">ZGC</text>
+
+            <!-- ZGC annotation -->
+            <rect x="254" y="130" width="212" height="70" rx="9" fill="var(--surface)" opacity=".94"/>
+            <text x="262" y="149" font-size="12" font-weight="700" class="svg-violet">ZGC（JDK 11）</text>
+            <text x="262" y="167" font-size="11.5" class="svg-ink2">平均 1.09 ms · P99 1.51 ms</text>
+            <text x="262" y="184" font-size="11.5" class="svg-ink2">最大 1.68 ms</text>
+            <line x1="300" y1="194" x2="300" y2="288" stroke="#7c3aed" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <polygon points="300,296 295,286 305,286" fill="#7c3aed"/>
+
+            <!-- inset: zoom into ZGC -->
+            <rect x="560" y="60" width="310" height="236" rx="14" class="svg-panel"/>
+            <text x="578" y="86" font-size="12.5" font-weight="800" class="svg-ink">放大看 ZGC（0–2 ms 刻度）</text>
+            <line x1="578" y1="180" x2="852" y2="180" class="svg-grid" stroke-width="1" stroke-dasharray="3 3"/>
+            <text x="850" y="175" text-anchor="end" font-size="10" class="svg-muted">1 ms</text>
+            <rect x="596" y="173.7" width="40" height="76.3" rx="3" fill="#8b5cf6"/>
+            <rect x="680" y="144.3" width="40" height="105.7" rx="3" fill="#7c3aed"/>
+            <rect x="764" y="132.4" width="40" height="117.6" rx="3" fill="#6d28d9"/>
+            <text x="616" y="166" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-violet">1.09 ms</text>
+            <text x="700" y="137" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-violet">1.51 ms</text>
+            <text x="784" y="125" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-violet">1.68 ms</text>
+            <line x1="578" y1="250" x2="852" y2="250" class="svg-line" stroke-width="1.2"/>
+            <text x="616" y="270" text-anchor="middle" font-size="11" class="svg-muted">平均</text>
+            <text x="700" y="270" text-anchor="middle" font-size="11" class="svg-muted">P99</text>
+            <text x="784" y="270" text-anchor="middle" font-size="11" class="svg-muted">最大</text>
+            <text x="578" y="286" font-size="10.8" class="svg-muted">最大 1.68 ms ≈ G1 平均停顿的 1%</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-4</span>
+          <span>SPECjbb2015（128 GB 堆，JEP 333 公布数据）：线性比例尺下 ZGC 的柱子几乎贴着 0，右侧放大后才看得清——这就是「量级差距」。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>注意这是 JDK 11 时代的实验结果，今天（JDK 25 / 27）的绝对数值会不同；但量级关系非常直观：G1 的停顿随存活集膨胀到几百毫秒，ZGC 把它压进毫秒以内，而且<strong>最大停顿和平均停顿几乎一样</strong>——几乎没有长尾尖刺。同一份 JEP 里，ZGC 的吞吐目标是与 G1 相比下降不超过 15%。</p>
+
+      <!-- ============ 1.5 ============ -->
+      <h2 id="s1-5"><span class="h-num">1.5</span><span class="h-text">堆越大，为什么停顿越贵</span></h2>
+      <p>停顿的成本来自「要处理多少对象」，而不是「GC 代码写得多快」。以三种压缩策略为例：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>策略</th><th>代表</th><th>停顿量级</th><th>随堆增长？</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>全程 STW 压缩</td><td>Serial / Parallel</td><td>与存活对象数成正比；100 GB 存活对象可达秒级</td><td>是</td></tr>
+            <tr><td>分区疏散 + 记忆集</td><td>G1</td><td>与单个区域的疏散量相关，几十 ms 级；但 Full GC 回退时仍要全堆 STW</td><td>部分</td></tr>
+            <tr><td>并发压缩 + 屏障</td><td>ZGC / Shenandoah</td><td>只与根集、线程同步等固定工作相关，亚毫秒级</td><td>否</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 336" role="img" aria-label="停顿随堆规模增长示意图：G1 停顿随存活集增长，ZGC 保持亚毫秒水平线；右侧列出三种压缩策略的停顿复杂度">
+            <text x="70" y="32" font-size="12.5" font-weight="800" class="svg-ink">单次停顿随堆规模的变化（示意）</text>
+            <text x="70" y="50" font-size="11" class="svg-muted">停顿时间</text>
+            <line x1="70" y1="56" x2="70" y2="280" class="svg-line" stroke-width="1.2"/>
+            <line x1="70" y1="280" x2="520" y2="280" class="svg-line" stroke-width="1.2"/>
+
+            <!-- G1 area + curve -->
+            <path d="M80 262 C 170 250, 240 232, 300 196 S 420 84, 512 62 L512 280 L80 280 Z" fill="#f97316" fill-opacity=".07"/>
+            <path d="M80 262 C 170 250, 240 232, 300 196 S 420 84, 512 62" fill="none" stroke="#f97316" stroke-width="3" stroke-linecap="round"/>
+            <text x="508" y="48" text-anchor="end" font-size="11.5" font-weight="700" fill="#f97316">G1：随堆增长 →</text>
+
+            <!-- ZGC flat line -->
+            <line x1="80" y1="270" x2="512" y2="267" stroke="#7c3aed" stroke-width="3" stroke-linecap="round"/>
+            <text x="320" y="254" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7c3aed">ZGC：亚毫秒，与堆大小无关</text>
+
+            <text x="96" y="298" text-anchor="middle" font-size="11" class="svg-muted">小堆</text>
+            <text x="300" y="298" text-anchor="middle" font-size="11" class="svg-muted">100 GB</text>
+            <text x="498" y="298" text-anchor="middle" font-size="11" class="svg-muted">1 TB</text>
+            <text x="520" y="320" text-anchor="end" font-size="11" class="svg-muted">堆规模 / 存活集 →</text>
+            <text x="70" y="324" font-size="11" class="svg-muted">示意：仅表达增长趋势，不对应具体数值</text>
+
+            <!-- strategy cards -->
+            <rect x="560" y="56" width="310" height="62" rx="12" class="svg-panel"/>
+            <text x="578" y="80" font-size="12.5" font-weight="800" class="svg-ink">① 全程 STW 压缩 — 停顿 O(存活集)</text>
+            <text x="578" y="101" font-size="11" class="svg-ink2">Serial / Parallel：100 GB 存活可达秒级</text>
+
+            <rect x="560" y="128" width="310" height="62" rx="12" class="svg-panel"/>
+            <text x="578" y="152" font-size="12.5" font-weight="800" class="svg-ink">② 分区疏散 + 记忆集 — O(区域)</text>
+            <text x="578" y="173" font-size="11" class="svg-ink2">G1：几十 ms 级；Full GC 回退仍可达秒级</text>
+
+            <rect x="560" y="200" width="310" height="62" rx="12" class="svg-panel"/>
+            <text x="578" y="224" font-size="12.5" font-weight="800" class="svg-ink">③ 并发压缩 + 屏障 — O(根集 / 同步)</text>
+            <text x="578" y="245" font-size="11" class="svg-ink2">ZGC / Shenandoah：亚毫秒，与堆大小无关</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 1-5</span>
+          <span>三种压缩策略的停顿复杂度：只有把压缩搬到并发阶段，停顿才不再随堆规模增长。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>云原生把这个问题进一步放大：</p>
+      <ul>
+        <li>容器里多个 JVM 共享 CPU 与内存带宽，GC 线程抢资源，停顿更容易抖动；</li>
+        <li>微服务调用链一次请求横跨 5–10 个服务，任何一个节点偶发 50ms 停顿，落在该次调用上的请求就会变慢，进而拉高整条链路的 p99 / p999；</li>
+        <li>弹性伸缩让单实例「又大又忙」：缓存、会话都往内存里放，存活集越来越大。</li>
+      </ul>
+      <p>这就是 ZGC 选择第三条路——<strong>并发压缩 + 屏障</strong>——的原因。</p>
+
+      <!-- ============ 1.6 ============ -->
+      <h2 id="s1-6"><span class="h-num">1.6</span><span class="h-text">ZGC 的承诺与代价</span></h2>
+
+      <h3 id="s1-6-1">官方目标（JEP 333，2018）</h3>
+      <ul>
+        <li>停顿不超过 10ms（当时的目标；JDK 16 引入并发线程栈处理后，停顿进一步压到 1ms 以内）；</li>
+        <li>支持从几百 MB 到多 TB 的堆；</li>
+        <li>相比 G1，吞吐下降不超过 15%；</li>
+        <li>基于染色指针与加载屏障，为后续 GC 特性打基础；</li>
+        <li>初始仅支持 Linux/x64（后来扩展到 macOS、Windows，x64 与 AArch64）。</li>
+      </ul>
+      <p>分代 ZGC（JEP 439，JDK 21）又追加了目标：停顿保持 ≤1ms；降低分配停顿（allocation stall）风险、堆内存开销和 GC 的 CPU 开销；并且<strong>几乎不需要手工调优</strong>——不需要手配代大小、GC 线程数、对象晋升年龄。</p>
+
+      <h3 id="s1-6-2">换来了什么，付出了什么</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>ZGC 的表现</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>STW 停顿</td><td>通常几十 µs，官方目标 ≤1ms，与堆大小 / 存活集无关</td><td>STW 只做线程同步、切换全局颜色、交换位图等固定工作</td></tr>
+            <tr><td>吞吐</td><td>公开测试中通常比 G1 低约 5–15%；分代 ZGC 已大幅缩小差距</td><td>屏障与并发线程消耗 CPU，随负载而异，必须实测</td></tr>
+            <tr><td>内存</td><td>需要比 G1 多留约 10–25% 堆余量</td><td>并发重定位期间新旧对象并存；堆越满，回收压力越大</td></tr>
+            <tr><td>调优</td><td>参数少，默认行为稳定</td><td>但极端分配率 / CPU 不足时仍会出问题</td></tr>
+            <tr><td>风险点</td><td>allocation stall、屏障慢路径、安全点同步</td><td>它们不叫「停顿」，却会影响 p999 尾延迟</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>两个实测对照（Gunnar Morling 在 JDK 25 上做的对比实验）：</p>
+      <ul>
+        <li><strong>典型微服务</strong>（Quarkus，4 核 4 GB，1000 请求/秒）：G1 与 ZGC 在 p50–p99 几乎一致；p999 与 p9999 上 ZGC 明显更好。JFR 里 G1 出现 &gt;20ms 的 GC 停顿并对应请求毛刺，而 ZGC 最长停顿约 50µs。</li>
+        <li><strong>CPU 打满的高分配场景</strong>（16 核跑满，分配率约 30 GB/s）：G1 的延迟反而更低。原因是 ZGC 的并发线程抢不到 CPU，来不及回收内存，只能让分配线程等待——这就是 allocation stall。</li>
+      </ul>
+
+      <div class="callout key">
+        <span class="c-label">低停顿 ≠ 低延迟</span>
+        <p>ZGC 消灭的是「GC 停顿」，但尾延迟还受两类因素影响：读屏障慢路径的耗时（由触发它的业务线程承担），以及 CPU 不足时的 allocation stall。所以「停顿 50µs」和「请求永远不会慢」是两回事——第 9 章会讲怎么监测与处理。</p>
+      </div>
+
+      <!-- ============ 要点回顾 ============ -->
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li>一次 GC 分为<strong>标记、回收、压缩</strong>三件事；标记是「读图」，压缩（重定位）要「改图」。</li>
+          <li>STW 的根源是并发修改对象图、移动对象带来的正确性问题；停顿时间取决于「必须停下来做的工作量」。</li>
+          <li>吞吐、延迟、内存不可兼得。<strong>G1</strong> 在三角形中间，<strong>ZGC</strong> 明确站在延迟一端。</li>
+          <li>传统收集器的停顿随存活集增长：G1 年轻代 / 混合 GC 约十毫秒到 200ms，Full GC 回退可达秒级。JEP 333 的 128 GB SPECjbb 数据里，G1 最大停顿 543.8ms，ZGC 为 1.68ms。</li>
+          <li>ZGC 用大约 5–15% 的吞吐、额外的 CPU 与 10–25% 堆余量，换来与堆大小无关的亚毫秒停顿；但 <strong>allocation stall 与屏障慢路径</strong>仍会影响尾延迟。</li>
+        </ol>
+      </section>
+
+      <h2 id="s1-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么「并发标记」比「并发重定位」容易实现？</summary>
+          <div class="answer">
+            <p>标记只读取对象图、修改 GC 自己的元数据（标记位），不改动对象地址，也不影响业务线程使用对象；重定位会改变对象地址，业务线程手里的旧地址随时可能失效，必须额外引入机制（转发信息 + 读屏障 + 染色指针）在读取时纠正引用，才能保证正确性。</p>
+          </div>
+        </details>
+        <details>
+          <summary>给 G1 设置 <code>-XX:MaxGCPauseMillis=100</code>，能保证停顿不超过 100ms 吗？为什么？</summary>
+          <div class="answer">
+            <p>不能。它是 G1 调整每次回收工作量的软目标，不是硬上限：humongous 大对象分配、并发标记跟不上导致的 Full GC 回退、混合回收对存活量估计失准，都会击穿目标。另外，停顿目标也不包含 allocation stall 等应用线程延迟。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一个 128 GB 堆、存活 80 GB 的服务，为什么「换更大的堆」不能解决停顿问题，反而可能更糟？</summary>
+          <div class="answer">
+            <p>停顿成本与存活对象数量正相关。存活 80 GB 时，全程 STW 的压缩本身就要处理大量对象；更大的堆往往意味着更长的并发标记周期与更高的回收失败风险，一旦回退到 Full GC，需要停顿处理的数据更多、耗时更长。所以「加内存」解决不了停顿，只是把问题推迟。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="index.html">
+        <span class="dir">← 返回导读</span>
+        <span class="t">导读与阅读路线</span>
+      </a>
+      <a class="nav-card next" href="ch02.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 2 章　ZGC 全景图与演进史</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 1 篇 · 第 1 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

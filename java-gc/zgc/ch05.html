@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 5 章 并发重定位：边跑边搬家的艺术 · ZGC 知识梳理</title>
+<meta name="description" content="第 5 章：ZGC 的疏散区选择与原地老化、页侧转发表（Forwarding Table）为什么让旧页立即复用、并发重定位的三步（复制 / 自愈 / remap），以及读屏障慢路径的完整决策流程。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html" class="active" aria-current="page">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html" class="active" aria-current="page"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 2 篇 · 原理</div>
+      <h1>第 5 章　并发重定位：边跑边搬家的艺术</h1>
+      <p class="lead">
+        标记只回答了「谁还活着」。ZGC 接下来要把存活对象按区域搬走，把垃圾页整页回收——而且要一边搬，一边让应用线程照常读写。
+        对象地址变了，别人手里的引用怎么办？这一章拆开并发重定位的全部机关：转发表、读屏障慢路径、自愈，以及为什么
+        <code>Pause Relocate Start</code> 仍然只有几十微秒。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：深入</span>
+        <span class="chip">约 24 分钟</span>
+        <span class="chip">前置：第 3、4 章</span>
+        <span class="chip chip-teal">配图 4 张</span>
+        <span class="chip chip-violet">基准：JDK 21+ 分代 ZGC</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 5.1 ============ -->
+      <h2 id="s5-1"><span class="h-num">5.1</span><span class="h-text">为什么一定要搬家</span></h2>
+
+      <p>如果只做标记和清理、从不移动对象，运行久的 JVM 迟早会碎片化：空闲内存总量看起来还很多，却找不到一块足够大的连续空间放置中等对象；分配也不能再用廉价的「指针一跳」。所以现代收集器都要做<strong>压缩（compaction）</strong>。</p>
+      <p>ZGC 的压缩方式不是「把整个堆停下来重排」，而是<strong>按页疏散（evacuation）</strong>：挑出一批 Region（疏散集 Relocation Set），把这些页里的<strong>存活对象</strong>复制到其他页里紧凑排列；一页里的存活对象都搬走后，整页立即变回空闲页。ZGC 只搬活对象、按页推进，这正是它能并发化的结构基础。</p>
+
+      <div class="callout key">
+        <span class="c-label">一句话</span>
+        <p>标记回答「谁活着」；重定位回答「把活着的人搬去更紧凑的房子，把腾出的整栋楼立刻回收」。难点只有一个：<strong>搬家期间，别人手里还拿着旧地址</strong>——如何保证任何人任何时候访问都不出错？</p>
+      </div>
+
+      <!-- ============ 5.2 ============ -->
+      <h2 id="s5-2"><span class="h-num">5.2</span><span class="h-text">选哪些页来搬：Relocation Set 与原地老化</span></h2>
+
+      <p>并发标记结束后，GC 知道每个 Region 的存活字节与垃圾字节。接下来的并发准备阶段（日志里的 <code>Concurrent Reset Relocation Set</code>、<code>Concurrent Select Relocation Set</code>）要回答：哪些页值得搬？</p>
+
+      <h3>年轻代：按页的「密度」决定搬还是原地不动</h3>
+      <p>JEP 439 专门描述了 <em>Dense heap regions</em> 策略：年轻代里不同 Region 的存活率差别很大——通常较新的页（刚分配）存活对象更多，而较老的年轻代页里大部分对象已经死掉。ZGC 分析页密度后：</p>
+      <ul>
+        <li><strong>稀疏页（垃圾多、存活少）</strong>：疏散收益高 → 选入疏散集；搬走少量存活对象，整页释放。</li>
+        <li><strong>密集页（太满 / 疏散成本高）</strong>：不搬 → <strong>原地老化（age in place）</strong>：页留在原地，整页保留为年轻代的 Survivor 区，或直接晋升为老年代页。对象不动，自然也没有疏散开销；给它们「再死一次」的机会，等下一次年轻代回收再看。</li>
+        <li><strong>大对象页</strong>：一页只有一个对象，搬起来很贵；得益于原地老化，大对象可以放心地先分配在年轻代——活着就原地晋升，死了就整页回收，不必像其他 GC 那样一开始就塞进老年代。</li>
+      </ul>
+
+      <p><strong>年龄记在「页」上，不在对象头里。</strong>源码里的页年龄枚举 <code>ZPageAge</code> 是 <code>Eden → Survivor1 → … → Survivor14 → Old</code>：年轻代有 15 级年龄，再加老年代一档。所谓「原地老化」，就是把整页的年龄推进一档（整页保留为 Survivor 或晋升 Old），不需要逐个对象去改年龄字段；日志 <code>Age Table</code> 里按 Eden / Survivor 等年龄分行的统计就是这么来的。</p>
+
+      <h3>老年代：挑垃圾比例高的页</h3>
+      <p>老年代页通常更「满」，ZGC 只选择垃圾占比达到阈值的页进入老年代疏散集；其余页保持不动，等后续回收。日志里的 <code>Relocation</code> 表会把 Small / Medium / Large 页的候选数（Candidates）、选中数（Selected）、就地重定位数（In-Place）、大小、搬空（Empty）与已搬迁字节（Relocated）逐项列出（第 6 章解读）。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 420" role="img" aria-label="ZGC 年轻代选区示意：新分配页存活率高，原地老化留作 Survivor；较老年轻页和极稀疏页选入疏散集，搬走存活对象或整页释放；大对象页原地老化或晋升老年代。老年代选垃圾比例高的页">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">年轻代：按 Region 密度决定「搬」还是「原地老化」</text>
+
+            <!-- card 1 -->
+            <rect x="30" y="40" width="196" height="132" rx="12" class="svg-panel"/>
+            <text x="44" y="64" font-size="11.8" font-weight="800" class="svg-ink">新分配页（Eden）</text>
+            <rect x="44" y="78" width="168" height="14" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="44" y="78" width="143" height="14" rx="4" fill="#2563eb" fill-opacity=".65"/>
+            <text x="44" y="112" font-size="10" class="svg-muted">蓝 = 存活 85%　灰 = 垃圾</text>
+            <rect x="44" y="124" width="168" height="26" rx="7" fill="#0d9488" fill-opacity=".14"/>
+            <text x="128" y="141" text-anchor="middle" font-size="10.2" class="svg-teal">原地老化 → 留作 Survivor</text>
+            <text x="44" y="164" font-size="10" class="svg-ink2">太满，搬它不划算</text>
+
+            <!-- card 2 -->
+            <rect x="240" y="40" width="196" height="132" rx="12" class="svg-panel"/>
+            <text x="254" y="64" font-size="11.8" font-weight="800" class="svg-ink">较老年轻页</text>
+            <rect x="254" y="78" width="168" height="14" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="254" y="78" width="42" height="14" rx="4" fill="#2563eb" fill-opacity=".65"/>
+            <text x="254" y="112" font-size="10" class="svg-muted">蓝 = 存活 25%　灰 = 垃圾</text>
+            <rect x="254" y="124" width="168" height="26" rx="7" fill="#7c3aed" fill-opacity=".14"/>
+            <text x="338" y="141" text-anchor="middle" font-size="10.2" class="svg-violet">选入疏散集 → 搬走活对象</text>
+            <text x="254" y="164" font-size="10" class="svg-ink2">垃圾多，回收收益高</text>
+
+            <!-- card 3 -->
+            <rect x="450" y="40" width="196" height="132" rx="12" class="svg-panel"/>
+            <text x="464" y="64" font-size="11.8" font-weight="800" class="svg-ink">极稀疏页</text>
+            <rect x="464" y="78" width="168" height="14" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="464" y="78" width="12" height="14" rx="4" fill="#2563eb" fill-opacity=".65"/>
+            <text x="464" y="112" font-size="10" class="svg-muted">蓝 = 存活约 6%　灰 = 垃圾</text>
+            <rect x="464" y="124" width="168" height="26" rx="7" fill="#7c3aed" fill-opacity=".14"/>
+            <text x="548" y="141" text-anchor="middle" font-size="10.2" class="svg-violet">选入疏散集 → 整页释放</text>
+            <text x="464" y="164" font-size="10" class="svg-ink2">几乎全是垃圾</text>
+
+            <!-- card 4 -->
+            <rect x="660" y="40" width="210" height="132" rx="12" class="svg-panel"/>
+            <text x="674" y="64" font-size="11.8" font-weight="800" class="svg-ink">大对象页（Large）</text>
+            <rect x="674" y="76" width="182" height="30" rx="5" fill="#7c3aed" fill-opacity=".22" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="765" y="96" text-anchor="middle" font-size="10.4" class="svg-ink2">一个对象独占一页</text>
+            <rect x="674" y="116" width="182" height="26" rx="7" fill="#d97706" fill-opacity=".15"/>
+            <text x="765" y="133" text-anchor="middle" font-size="10.2" class="svg-amber">原地老化 → 晋升 Old</text>
+            <text x="674" y="162" font-size="10" class="svg-ink2">避免昂贵的整页搬移</text>
+
+            <text x="30" y="200" font-size="12.5" font-weight="800" class="svg-ink">老年代：挑垃圾比例高的页（稀疏页）</text>
+            <rect x="30" y="212" width="405" height="92" rx="12" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="46" y="238" font-size="11.6" font-weight="700" class="svg-ink">稀疏的老年代页（垃圾占比高）</text>
+            <text x="46" y="262" font-size="10.8" class="svg-ink2">→ 选入老年代疏散集：搬走少量存活对象</text>
+            <text x="46" y="284" font-size="10.8" class="svg-ink2">→ 整页释放；日志 Concurrent Select Relocation Set</text>
+            <rect x="465" y="212" width="405" height="92" rx="12" class="svg-panel"/>
+            <text x="481" y="238" font-size="11.6" font-weight="700" class="svg-ink">密集的老年代页（存活占比高）</text>
+            <text x="481" y="262" font-size="10.8" class="svg-ink2">→ 本轮不搬，留在原处继续观察</text>
+            <text x="481" y="284" font-size="10.8" class="svg-ink2">→ 等垃圾比例上来再进疏散集</text>
+
+            <rect x="30" y="322" width="840" height="82" rx="12" class="svg-panel"/>
+            <text x="46" y="348" font-size="11.4" class="svg-ink2">依据 JEP 439「Dense heap regions」：年轻代分析页密度，未选中的页对象原地不动，整页保留为 Survivor 或晋升为 Old，</text>
+            <text x="46" y="370" font-size="11.4" class="svg-ink2">既减少本轮疏散工作，又给幸存对象「再死一次」的机会；原地老化也让大对象可以放心地先分配在年轻代。</text>
+            <text x="46" y="392" font-size="10.8" class="svg-muted">密度条为示意，非真实比例；真实存活率由标记阶段的 live map 统计得出。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-1</span>
+          <span>选区：年轻代按密度「稀疏者搬、密集者原地老化」，老年代按垃圾比例挑页；大对象页靠原地老化晋升。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 5.3 ============ -->
+      <h2 id="s5-3"><span class="h-num">5.3</span><span class="h-text">转发表（Forwarding Table）：旧地址怎么找到新家</span></h2>
+
+      <p>搬迁一旦发生，对象就有了两个地址：旧地址（可能还被很多引用指着）和新地址（对象实际所在）。传统 GC 的做法是<strong>把旧对象的对象头覆盖写成转发指针</strong>；ZGC 不这么做。它在页侧维护一张<strong>转发表（Forwarding Table）</strong>，记录这张被疏散页里「旧地址（偏移）→ 新地址」的映射（源码里是 <code>ZForwarding</code> 与 <code>ZForwardingEntry</code>，按页分区组织）。全局还有一张以页为索引的 forwarding table，负责回答「这个旧地址属于哪张转发表」——读屏障只需用旧地址做一次页级查找，就能在对应表里拿到新地址。</p>
+
+      <p>这个选择看起来只是「换个地方记」，实际上带来三个关键收益：</p>
+      <ol>
+        <li><strong>对象头保持干净</strong>：旧对象不需要被改写成转发指针（JEP 450 明确说：当前 HotSpot 里只有 ZGC 使用独立转发表记录转发，其他 GC 都是覆盖旧对象头）。</li>
+        <li><strong>旧页可以立刻复用</strong>：因为转发信息不在旧页里，一页的存活对象全部复制出去后，整页立刻归还页池，可以马上作为新的分配页或下一轮疏散的目标页——不必等所有旧引用被修正完。JEP 439 专门用「Relocations without additional heap memory」一节讲了这一点。</li>
+        <li><strong>修补是懒的</strong>：堆里指向旧地址的引用不需要在重定位时统一改写；谁读到谁触发自愈，没被读到的留到下一轮处理。</li>
+      </ol>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="转发表示意：旧页 P 中对象 A、B、C 分别位于 0x1000、0x1040、0x1100，被复制到目标页 T 的 0x9000、0x9040、0x9100；页 P 的转发表记录 0x1000 到 0x9000、0x1040 到 0x9040、0x1100 到 0x9100；旧页搬空后可立即归还页池复用">
+            <rect x="30" y="48" width="250" height="212" rx="12" fill="#2563eb" fill-opacity=".07" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="44" y="72" font-size="12" font-weight="800" class="svg-ink">旧页 P（被疏散）</text>
+            <rect x="50" y="86" width="210" height="32" rx="7" fill="#2563eb" fill-opacity=".18" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="62" y="107" font-size="11.2" class="svg-ink2">A　@0x1000</text>
+            <rect x="50" y="126" width="210" height="32" rx="7" fill="#2563eb" fill-opacity=".18" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="62" y="147" font-size="11.2" class="svg-ink2">B　@0x1040</text>
+            <rect x="50" y="166" width="210" height="32" rx="7" fill="#2563eb" fill-opacity=".18" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="62" y="187" font-size="11.2" class="svg-ink2">C　@0x1100</text>
+            <rect x="50" y="206" width="96" height="30" rx="7" fill="#94a3b8" fill-opacity=".2" stroke="#94a3b8" stroke-opacity=".45" stroke-dasharray="4 3"/>
+            <text x="98" y="226" text-anchor="middle" font-size="10" class="svg-muted">垃圾（不搬）</text>
+            <rect x="154" y="206" width="106" height="30" rx="7" fill="#94a3b8" fill-opacity=".2" stroke="#94a3b8" stroke-opacity=".45" stroke-dasharray="4 3"/>
+            <text x="207" y="226" text-anchor="middle" font-size="10" class="svg-muted">垃圾（不搬）</text>
+
+            <rect x="320" y="48" width="260" height="212" rx="12" class="svg-panel"/>
+            <text x="334" y="72" font-size="12" font-weight="800" class="svg-ink">页 P 的转发表</text>
+            <text x="334" y="89" font-size="10" class="svg-muted">Forwarding Table（页侧元数据）</text>
+            <rect x="334" y="100" width="232" height="30" rx="7" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="346" y="120" font-size="11.2" class="svg-ink2">0x1000　→　0x9000</text>
+            <rect x="334" y="136" width="232" height="30" rx="7" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="346" y="156" font-size="11.2" class="svg-ink2">0x1040　→　0x9040</text>
+            <rect x="334" y="172" width="232" height="30" rx="7" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="346" y="192" font-size="11.2" class="svg-ink2">0x1100　→　0x9100</text>
+            <text x="334" y="226" font-size="10.4" class="svg-ink2">按旧页偏移索引；分区组织、</text>
+            <text x="334" y="244" font-size="10.4" class="svg-ink2">并发插入，不写进旧对象头</text>
+
+            <rect x="610" y="48" width="260" height="212" rx="12" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="624" y="72" font-size="12" font-weight="800" class="svg-ink">目标页 T（新家）</text>
+            <rect x="630" y="86" width="220" height="32" rx="7" fill="#0d9488" fill-opacity=".18" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="642" y="107" font-size="11.2" class="svg-ink2">A′　@0x9000</text>
+            <rect x="630" y="126" width="220" height="32" rx="7" fill="#0d9488" fill-opacity=".18" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="642" y="147" font-size="11.2" class="svg-ink2">B′　@0x9040</text>
+            <rect x="630" y="166" width="220" height="32" rx="7" fill="#0d9488" fill-opacity=".18" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="642" y="187" font-size="11.2" class="svg-ink2">C′　@0x9100</text>
+            <text x="624" y="232" font-size="10.4" class="svg-ink2">紧凑排列，后续分配从这里继续</text>
+
+            <line x1="282" y1="154" x2="314" y2="154" class="svg-line" stroke-width="2"/><polygon points="319,154 310,149 310,159" class="svg-muted"/>
+            <line x1="582" y1="154" x2="604" y2="154" class="svg-line" stroke-width="2"/><polygon points="609,154 600,149 600,159" class="svg-muted"/>
+
+            <rect x="30" y="276" width="840" height="132" rx="12" class="svg-panel"/>
+            <text x="46" y="300" font-size="11.6" font-weight="800" class="svg-ink">旧页 P 搬空后立刻可复用：不用等旧引用修完</text>
+            <rect x="46" y="312" width="150" height="34" rx="8" fill="#2563eb" fill-opacity=".12" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="121" y="334" text-anchor="middle" font-size="10.6" class="svg-ink2">存活对象搬空</text>
+            <polygon points="214,329 204,324 204,334" class="svg-muted"/><line x1="196" y1="329" x2="204" y2="329" class="svg-line" stroke-width="2"/>
+            <rect x="222" y="312" width="150" height="34" rx="8" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="297" y="334" text-anchor="middle" font-size="10.6" class="svg-ink2">整页归还页池</text>
+            <polygon points="390,329 380,324 380,334" class="svg-muted"/><line x1="372" y1="329" x2="380" y2="329" class="svg-line" stroke-width="2"/>
+            <rect x="398" y="312" width="212" height="34" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="504" y="334" text-anchor="middle" font-size="10.6" class="svg-ink2">立刻成为分配页 / 下轮疏散目标页</text>
+            <text x="634" y="334" font-size="10.4" class="svg-muted">（转发表暂时保留，直到旧引用修完）</text>
+            <line x1="46" y1="360" x2="852" y2="360" class="svg-grid" stroke-width="1" stroke-dasharray="3 3"/>
+            <text x="46" y="380" font-size="10.8" class="svg-ink2">• JEP 450：当前 HotSpot 中只有 ZGC 用独立转发表记录转发；其他 GC 把旧对象头覆盖为转发指针。</text>
+            <text x="46" y="398" font-size="10.8" class="svg-ink2">• JEP 439「Relocations without additional heap memory」：按页两阶段（先标记、再重定位），搬空一页即可复用为迁入页或分配页。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-2</span>
+          <span>转发表把「旧地址 → 新地址」记在页侧：旧对象头不动、旧页搬空即可复用、旧引用修正是懒的。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 5.4 ============ -->
+      <h2 id="s5-4"><span class="h-num">5.4</span><span class="h-text">重定位三步：并发复制、按需自愈、下一轮 remap</span></h2>
+
+      <h3>第一步：并发疏散（Concurrent Relocate）</h3>
+      <ul>
+        <li>GC 线程按疏散集，把选中页里的存活对象逐个复制到目标页。复制本身是字节级拷贝（源码 <code>ZUtils::object_copy_disjoint</code>）：对象字段里的旧颜色引用不会在复制时统一改写，仍由读屏障按需自愈；只有搬进<strong>老年代</strong>的对象（晋升或老年代内搬移）会额外处理一遍记忆集记账。旧页搬空后整页归还，无需清理。</li>
+        <li>每复制一个对象，就把它在转发表里的「旧地址 → 新地址」登记好；如果多个线程同时想搬同一个对象，只有第一个成功，后来者在转发表里查到已有新地址，撤销自己多余的分配即可（源码 <code>ZRelocate::relocate_object</code>：先 find，再 insert，失败则复用已插入的 to_addr）。</li>
+        <li>一页的存活对象全部搬完，整页立即释放回页池（图 5-2）。</li>
+        <li><strong>非原地（not-in-place）优先</strong>：ZGC 优先把对象搬进空页；如果实在没有空页，会退回<strong>原地重定位（in-place relocation）</strong>——把对象迁入同一疏散集内的稀疏页，需要先整理目标页，代价更高（dev.java 指出这部分工作串行、会影响性能；增大堆余量可以避免它）。JDK 16 起支持原地重定位。</li>
+      </ul>
+
+      <h3>第二步：按需自愈（Self-healing，读屏障慢路径）</h3>
+      <p>在 <code>Pause Relocate Start</code> 里，全局 good 颜色被切到 Remapped 状态，于是全堆旧颜色引用都变成「坏颜色」——其中指向本轮疏散集的要查转发表改道，其余只需重新着色。之后任何线程（应用线程或 GC 线程）通过 Load 屏障读到坏颜色时，慢路径按下面顺序处理：</p>
+      <ol>
+        <li>去掉元数据位，得到旧地址；</li>
+        <li>判断这个旧地址所在页在不在本轮疏散集（有没有转发表）：在 → 查转发表得到新地址；不在 → 地址本身有效，只需重新着色（remap）；</li>
+        <li>用新地址 + 本轮 load-good 颜色重新着色；</li>
+        <li>用 <strong>CAS</strong> 把字段从旧彩色指针改写为新彩色指针（<strong>自愈</strong>）。CAS 失败也没关系：要么别的线程已经修好了，要么字段被并发改写了，重新判断即可；</li>
+        <li>返回无色新地址给应用使用。此后同一字段的读取直接命中快路径。</li>
+      </ol>
+      <p>每个字段只付一次慢路径代价，由「第一个读到它的线程」承担。</p>
+
+      <h3>第三步：批量 remap（下一轮标记顺带完成）</h3>
+      <p>总有一些引用（冷字段、静态变量、老对象里的字段……）在整个重定位阶段都没被任何线程读到。ZGC 不要求它们在当下被修完：它们保持旧颜色，等到<strong>下一轮标记</strong>（遍历 / 根 remap 阶段）顺带修正（老年代回收日志里能看到 <code>Concurrent Remap Roots</code>）。当本轮相关阶段都结束、旧引用全部被 remap 之后，转发表即可释放。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 420" role="img" aria-label="重定位时间线：Pause Relocate Start 翻转颜色并安装转发表，耗时几十微秒；GC 线程并发复制对象并登记转发表，旧页搬空后立即释放复用；应用线程读到旧引用时经读屏障慢路径查转发表、CAS 自愈字段；未读旧引用在下一轮标记时顺带 remap">
+            <line x1="122" y1="30" x2="122" y2="352" class="svg-stroke-red" stroke-width="1.4" stroke-dasharray="4 4"/>
+            <text x="128" y="24" font-size="10.6" font-weight="700" class="svg-red">Pause Relocate Start：翻转 Remapped 色、安装转发表（STW ≈ 几十 µs）</text>
+
+            <text x="20" y="82" font-size="11.5" font-weight="800" class="svg-teal">GC 线程</text>
+            <rect x="132" y="52" width="252" height="66" rx="10" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="146" y="75" font-size="11.4" font-weight="700" class="svg-ink">Concurrent Select Relocation Set</text>
+            <text x="146" y="96" font-size="10.2" class="svg-ink2">选出疏散页 P 与目标页 T（在重定位开始前）</text>
+            <line x1="386" y1="85" x2="410" y2="85" class="svg-line" stroke-width="2"/><polygon points="415,85 406,80 406,90" class="svg-muted"/>
+            <rect x="420" y="52" width="440" height="66" rx="10" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="434" y="75" font-size="11.4" font-weight="700" class="svg-ink">Concurrent Relocate（并发复制）</text>
+            <text x="434" y="95" font-size="10.2" class="svg-ink2">把 P 中存活对象 A / B / C 复制到 T，登记转发表；P 搬空 → 立即释放复用</text>
+
+            <text x="20" y="192" font-size="11.5" font-weight="800" class="svg-blue">应用线程</text>
+            <rect x="132" y="162" width="268" height="66" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="146" y="185" font-size="11.4" font-weight="700" class="svg-ink">继续运行：读写字段 f</text>
+            <text x="146" y="205" font-size="10.2" class="svg-ink2">f 里还是指向 0x1000 的旧颜色指针（bad）</text>
+            <line x1="402" y1="195" x2="426" y2="195" class="svg-line" stroke-width="2"/><polygon points="431,195 422,190 422,200" class="svg-muted"/>
+            <rect x="436" y="162" width="424" height="66" rx="10" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="450" y="185" font-size="11.4" font-weight="700" class="svg-ink">Load 屏障慢路径（撞上坏颜色才发生）</text>
+            <text x="450" y="204" font-size="10.2" class="svg-ink2">去色 → 查转发表 → 0x9000 → 新色 → CAS 写回 f（自愈）</text>
+            <text x="450" y="219" font-size="10.2" class="svg-ink2">之后读 f 直接命中快路径；代价由第一个读到它的线程承担</text>
+
+            <text x="20" y="302" font-size="11.5" font-weight="800" class="svg-violet">旧引用 / 页</text>
+            <rect x="132" y="272" width="350" height="66" rx="10" class="svg-panel"/>
+            <text x="146" y="295" font-size="11.2" font-weight="700" class="svg-ink">没人读到的旧引用：本轮不用修</text>
+            <text x="146" y="315" font-size="10.2" class="svg-ink2">下一轮标记 / 根 remap 时顺带完成（日志：Concurrent Remap Roots）</text>
+            <line x1="484" y1="305" x2="508" y2="305" class="svg-line" stroke-width="2"/><polygon points="513,305 504,300 504,310" class="svg-muted"/>
+            <rect x="518" y="272" width="342" height="66" rx="10" class="svg-panel"/>
+            <text x="532" y="295" font-size="11.2" font-weight="700" class="svg-ink">转发表何时释放？</text>
+            <text x="532" y="315" font-size="10.2" class="svg-ink2">本轮阶段结束且旧引用都 remap 后统一释放（Forwarding Usage 可观测）</text>
+
+            <text x="30" y="376" font-size="11.2" class="svg-ink2">重定位 = 并发复制 + 按需自愈 + 下一轮顺带 remap：没有任何一步需要停下整个应用去遍历堆里所有引用。</text>
+            <text x="30" y="398" font-size="11.2" class="svg-muted">对象复制、CAS 自愈都是并发进行的；STW 只发生在「翻转颜色、安装转发表」这类固定量级的同步动作上。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-3</span>
+          <span>一次重定位的三条泳道：GC 线程并发复制、应用线程按需自愈、没人碰的旧引用留到下一轮 remap。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 5.5 ============ -->
+      <h2 id="s5-5"><span class="h-num">5.5</span><span class="h-text">跟着一次访问走一遍：读屏障慢路径的完整决策</span></h2>
+
+      <p>把前面的机关装到同一个场景里。假设旧页 P 里的对象 A 原来位于 <code>0x1000</code>，本轮被复制到新页 T 的 <code>0x9000</code>；字段 <code>holder.a</code> 里存的还是那条带旧颜色的指针（指向 0x1000）。现在应用线程执行 <code>A x = holder.a;</code>：</p>
+
+      <ol>
+        <li>取出彩色指针 <code>p</code>（值是 <code>0x1000 + 旧颜色</code>）；</li>
+        <li>Load 屏障快路径检查颜色：不是本轮 load-good → 进慢路径；</li>
+        <li>慢路径去掉元数据位，得到旧地址 0x1000；</li>
+        <li>查 0x1000 所在页 P 的转发表：存在 → 查到新地址 0x9000（若对象并未被搬走，只是颜色旧了，则跳过查表，只需重新着色）；</li>
+        <li>用新地址 0x9000 + 新颜色组成新彩色指针；用 CAS 把 <code>holder.a</code> 从旧彩色指针改为新指针（自愈）。CAS 失败说明别人已经修好、或字段被并发改写——重新读取并判断即可；</li>
+        <li>返回无色指针 0x9000 给应用线程，正常访问 A 的新家；以后读 <code>holder.a</code> 直接走快路径。</li>
+      </ol>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 560" role="img" aria-label="读屏障慢路径流程图：读字段得到彩色指针，颜色是本轮 load-good 则快路径去色返回；否则进入 C++ 慢路径：去色得到旧地址，若所在页在疏散集则查转发表得到新地址，否则仅重新着色；重新着色后用 CAS 把字段改为新彩色指针，CAS 失败则重读判断；最后返回无色新地址">
+            <rect x="250" y="14" width="430" height="40" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="465" y="39" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">① 应用线程读字段：p = obj.field（彩色指针 zpointer）</text>
+            <line x1="465" y1="54" x2="465" y2="72" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="465,77 460,68 470,68" class="svg-muted"/>
+
+            <rect x="250" y="78" width="430" height="42" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="465" y="96" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">② 颜色 == 本轮 load-good ？（null 单独判）</text>
+            <text x="465" y="112" text-anchor="middle" font-size="10" class="svg-muted">快路径只需要一次颜色比对</text>
+
+            <line x1="680" y1="99" x2="696" y2="99" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="701,99 692,94 692,104" class="svg-muted"/>
+            <text x="688" y="91" text-anchor="middle" font-size="10" class="svg-teal">是</text>
+            <rect x="704" y="72" width="172" height="54" rx="10" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="790" y="92" text-anchor="middle" font-size="11" font-weight="700" class="svg-teal">快路径（≈2–3 条指令）</text>
+            <text x="790" y="109" text-anchor="middle" font-size="10" class="svg-ink2">移位去色 → 返回 zaddress</text>
+
+            <line x1="465" y1="120" x2="465" y2="142" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="465,147 460,138 470,138" class="svg-muted"/>
+            <text x="476" y="137" font-size="10.2" class="svg-red">否（bad 颜色）</text>
+
+            <rect x="250" y="148" width="430" height="38" rx="10" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="465" y="172" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">③ 慢路径（C++ 调用）：去掉元数据位，得到旧地址</text>
+            <line x1="465" y1="186" x2="465" y2="202" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="465,207 460,198 470,198" class="svg-muted"/>
+
+            <rect x="250" y="208" width="430" height="44" rx="10" class="svg-panel"/>
+            <text x="465" y="228" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">④ 该旧地址所在页在本轮疏散集里（有转发表）？</text>
+            <text x="465" y="244" text-anchor="middle" font-size="10" class="svg-muted">有 → 对象已被搬走；没有 → 地址仍有效，只是颜色旧</text>
+
+            <line x1="250" y1="230" x2="232" y2="230" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="227,230 236,225 236,235" class="svg-muted"/>
+            <text x="240" y="222" text-anchor="middle" font-size="10" class="svg-muted">否</text>
+            <rect x="20" y="208" width="204" height="44" rx="10" fill="#d97706" fill-opacity=".12" stroke="#d97706" stroke-opacity=".45"/>
+            <text x="122" y="226" text-anchor="middle" font-size="10.6" font-weight="700" class="svg-ink">地址仍有效</text>
+            <text x="122" y="243" text-anchor="middle" font-size="10" class="svg-ink2">只重新着色（remap）</text>
+
+            <line x1="465" y1="252" x2="465" y2="270" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="465,275 460,266 470,266" class="svg-muted"/>
+            <text x="476" y="266" font-size="10.2" class="svg-muted">是</text>
+            <rect x="250" y="276" width="430" height="38" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="465" y="300" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">⑤ 查页 P 的转发表：旧地址 → 新地址（如 0x1000 → 0x9000）</text>
+
+            <polyline points="122,252 122,346 244,346" fill="none" class="svg-stroke-muted" stroke-width="1.6"/>
+            <polygon points="249,346 240,341 240,351" class="svg-muted"/>
+            <line x1="465" y1="314" x2="465" y2="326" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="465,331 460,322 470,322" class="svg-muted"/>
+
+            <rect x="250" y="332" width="430" height="38" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="465" y="356" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">⑥ 用新地址 + 本轮 load-good 色重新着色</text>
+            <line x1="465" y1="370" x2="465" y2="384" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="465,389 460,380 470,380" class="svg-muted"/>
+
+            <rect x="250" y="394" width="430" height="38" rx="10" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="465" y="418" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">⑦ CAS：把字段从旧彩色指针改成新彩色指针（自愈）</text>
+            <line x1="680" y1="413" x2="696" y2="413" class="svg-stroke-muted" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <rect x="702" y="388" width="174" height="50" rx="10" class="svg-panel"/>
+            <text x="789" y="407" text-anchor="middle" font-size="10.6" font-weight="700" class="svg-ink">CAS 失败？</text>
+            <text x="789" y="423" text-anchor="middle" font-size="9.8" class="svg-ink2">别人已修好或字段被改写 → 重读判断</text>
+            <line x1="465" y1="432" x2="465" y2="446" class="svg-stroke-muted" stroke-width="1.6"/><polygon points="465,451 460,442 470,442" class="svg-muted"/>
+
+            <rect x="250" y="456" width="430" height="40" rx="10" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="465" y="481" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">⑧ 返回无色新地址；以后读这个字段直接命中快路径</text>
+
+            <rect x="30" y="506" width="840" height="44" rx="10" class="svg-panel"/>
+            <text x="46" y="524" font-size="10.6" class="svg-ink2">慢路径由「撞上坏颜色」的那个业务线程执行：不是 STW，不出现在 Pause 日志里，但会计入该线程的访问延迟。</text>
+            <text x="46" y="541" font-size="10.6" class="svg-ink2">快路径 ≈ 一次比较 + 一次移位；只有慢路径才查转发表、做 CAS。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-4</span>
+          <span>读屏障慢路径的完整决策：去色 → 判是否已搬走 → 查转发表 → 重着色 → CAS 自愈 → 返回无色地址。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 5.6 ============ -->
+      <h2 id="s5-6"><span class="h-num">5.6</span><span class="h-text">Pause Relocate Start 到底做了什么？为什么还是几十微秒</span></h2>
+
+      <p>重定位开始的那个 STW 暂停只做「换状态、装指针」，不复制任何对象：</p>
+      <ul>
+        <li><strong>翻转 good 颜色</strong>：把年轻代 / 老年代的 remap 位翻到本轮值（<span class="svg-muted">RRRR</span> 的四种组合之一），使全堆旧颜色引用瞬间变成 bad——其中指向本轮疏散集的要查转发表改道，其余只需重新着色；同时给屏障代码打补丁（barrier patching）；</li>
+        <li><strong>安装转发表</strong>：把选中页的转发信息挂到全局 forwarding 表，让屏障按地址能查到页的转发表；</li>
+        <li>随后放行所有线程——真正的复制在 <code>Concurrent Relocate</code> 由 GC 线程并发完成。</li>
+      </ul>
+      <p>另外，记忆集位图的原子交换发生在<strong>年轻代回收开始时</strong>（即 Pause Mark Start，JEP 439），不在 Relocate Start 这个暂停里。</p>
+      <p>所以暂停的耗时与「要搬多少对象」无关，只与线程同步、改几个全局值有关：几十微秒。</p>
+
+      <div class="callout note">
+        <span class="c-label">和前一章对照：两次翻色</span>
+        <p>整个周期里，读屏障视角的 good 颜色翻转两次：<code>Pause Mark Start</code> 翻到本轮标记色（让所有指针重新接受检查与标记）；<code>Pause Relocate Start</code> 翻到本轮 Remapped 色（让指向疏散集的引用进入「需查转发表 / 重着色」状态）。这正是日志里三个 Pause 中的两个。</p>
+      </div>
+
+      <!-- ============ 5.7 ============ -->
+      <h2 id="s5-7"><span class="h-num">5.7</span><span class="h-text">搬家的代价与边界</span></h2>
+
+      <ul>
+        <li><strong>两份拷贝的窗口</strong>：对象被复制到新页、直到旧页能释放之前，旧页与新页同时占着物理内存；并发搬移时还需要空页作为目标页。这也是公开资料常给出「ZGC 需要比 G1 多留约 10–25% 堆余量」这一经验区间的重要来源（第 9 章展开）。堆太紧时，ZGC 会退到原地重定位（in-place），代价更高。</li>
+        <li><strong>CPU 与内存带宽</strong>：并发复制、查表、CAS、读屏障慢路径都要占用 CPU 和内存带宽；因此高分配率、CPU 已饱和的负载，ZGC 可能因为追不上而出现 allocation stall（第 6、9 章）。</li>
+        <li><strong>为什么还值得</strong>：换来的收益是「停顿不随存活对象数量增长」。再大的堆、再多的存活对象，STW 依然只看固定量级的同步工作，搬移被分页、并发地消化掉了。</li>
+        <li><strong>大对象与原地老化</strong>：大对象页昂贵，分代 ZGC 允许它们先落在年轻代，靠原地老化或晋升处理，避免每轮都搬。</li>
+      </ul>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>看到 Concurrent Relocate 耗时很长（几十到几百 ms）</strong>：先明白它是并发阶段，不是停顿；它反映的是存活对象搬移量、分配率与 GC 线程 CPU 竞争。</li>
+          <li><strong>看到 Concurrent Remap Roots / 下一轮标记变重</strong>：说明上一轮有些旧引用没被应用线程访问，靠下一轮标记顺带修复。</li>
+          <li><strong>看到「为什么不多留点堆、少搬点」</strong>：ZGC 已经用「原地老化 + 大对象页」尽量少搬；实在没有空页就会退到原地重定位，所以堆余量直接影响疏散效率（第 9 章）。</li>
+        </ul>
+      </div>
+
+      <!-- ============ 5.8 ============ -->
+      <h2 id="s5-8"><span class="h-num">5.8</span><span class="h-text">小结</span></h2>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>ZGC 的压缩 = 按页疏散：</strong>标记后按页密度 / 垃圾比例选出 Relocation Set；稀疏页搬走存活对象、整页回收；密集页与部分年轻代页原地老化（age in place）或晋升；大对象页靠原地老化避免昂贵搬移。</li>
+          <li><strong>转发表（Forwarding Table）在页侧：</strong>「旧地址 → 新地址」记在页元数据里而不是旧对象头里（JEP 450 指出 ZGC 是唯一这么做的 HotSpot GC）；旧页搬空即可立即释放复用（JEP 439「Relocations without additional heap memory」）。</li>
+          <li><strong>重定位三步：</strong>并发复制（GC 线程复制对象、登记转发表）→ 按需自愈（读屏障慢路径查表、重着色、CAS 写回字段）→ 下一轮 remap（没人读到的旧引用顺带修复，之后释放转发表）。</li>
+          <li><strong>读屏障慢路径完整步骤：</strong>去色得旧地址 → 是否在疏散集（查转发表）→ 新地址 / 原地址重新着色 → CAS 自愈（失败重读）→ 返回无色新地址。快路径仅比较 + 移位。</li>
+          <li><strong>Pause Relocate Start 只有几十微秒：</strong>它只翻转 Remapped 颜色、安装转发表；复制发生在并发阶段（记忆集位图的交换在年轻代回收开始的 Mark Start）。</li>
+        </ol>
+      </section>
+
+      <h2 id="s5-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么 ZGC 不把转发指针写进旧对象头？这样做带来了什么好处，又付出了什么代价？</summary>
+          <div class="answer">
+            <p>好处有三：① 旧对象头不用被破坏，对象头保持干净，天然兼容紧凑对象头；② 因为转发信息不在旧页里，一页的存活对象搬完后旧页可以立刻整体释放、复用为分配页或疏散目标页，不必等所有旧引用被修完；③ 旧引用修正是懒的，不访问就不付代价。代价是：需要额外的页侧转发表内存（日志里的 Forwarding Usage）并在读屏障慢路径多一次查表 / 哈希定位；不像「读旧对象头」那么直接。</p>
+          </div>
+        </details>
+        <details>
+          <summary>应用线程读到指向已搬走对象的旧引用时，完整步骤是什么？哪一步可能失败、失败了怎么办？</summary>
+          <div class="answer">
+            <p>步骤：取出彩色指针 → 颜色不是 load-good 进慢路径 → 去色得旧地址 → 若该页有转发表则查表得新地址（否则仅重新着色）→ 用新地址 + 新颜色组成新指针 → CAS 写回原字段（自愈）→ 返回无色新地址。可能失败的是 CAS：说明另一个线程已经先修好了该字段，或者该字段已被并发改写；失败没有危害，重新读取字段并再次判断即可（新值要么已经正确，要么会再次进入慢路径修正）。</p>
+          </div>
+        </details>
+        <details>
+          <summary>为什么 Pause Relocate Start 可以只有几十微秒，而 Concurrent Relocate 可能持续几十毫秒？</summary>
+          <div class="answer">
+            <p>因为暂停阶段只做与工作量无关的固定动作：把全局 good 颜色切到 Remapped 值、给屏障代码打补丁、安装转发表，都是 O(1) 级的状态切换；真正耗时的对象复制、转发表登记、旧页清理都在 <code>Concurrent Relocate</code> 并发阶段由 GC 线程完成，应用线程照常运行。所以停顿与要搬的对象数量无关，而并发阶段耗时与存活对象数量、内存带宽、CPU 竞争相关。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch04.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 4 章　并发标记：让应用线程和 GC 一起找垃圾</span>
+      </a>
+      <a class="nav-card next" href="ch06.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 6 章　一次完整的 ZGC 周期：时间线与触发时机</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 2 篇 · 第 5 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

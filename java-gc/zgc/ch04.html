@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 4 章 并发标记：让应用线程和 GC 一起找垃圾 · ZGC 知识梳理</title>
+<meta name="description" content="第 4 章：三色标记与漏标风险、SATB，分代 ZGC 的读 / 写 / 标记屏障分工，并发标记的完整流程与「为什么不会漏标」的证明直觉，以及屏障快慢路径伪代码。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html" class="active" aria-current="page">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html" class="active" aria-current="page"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 2 篇 · 原理</div>
+      <h1>第 4 章　并发标记：让应用线程和 GC 一起“找垃圾”</h1>
+      <p class="lead">
+        标记的任务是找出所有还活着的对象。暂停整个世界慢慢找当然简单，但 ZGC 要让应用线程一边改对象图、GC 一边找。
+        这一章回答两个核心问题：并发标记为什么<strong>不会漏掉活对象</strong>？分代 ZGC 为什么把标记从读屏障挪到了写屏障？
+        读懂它，你就能判断「ZGC 的屏障到底在哪儿花钱」，也能看懂后面 GC 日志里的 Mark Start / End 到底在干什么。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：进阶</span>
+        <span class="chip">约 24 分钟</span>
+        <span class="chip">前置：第 3 章</span>
+        <span class="chip chip-teal">配图 4 张</span>
+        <span class="chip chip-violet">基准：JDK 21+ 分代 ZGC</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 4.1 ============ -->
+      <h2 id="s4-1"><span class="h-num">4.1</span><span class="h-text">三色标记复习：并发标记为什么容易出错</span></h2>
+
+      <p>先花一分钟复习经典的三色标记法：</p>
+      <ul>
+        <li><strong>白</strong>：还没被标记到（本轮标记开始时可能是垃圾，也可能是活对象）；</li>
+        <li><strong>灰</strong>：已被标记（发现了它活着），但它的字段还没扫描完；</li>
+        <li><strong>黑</strong>：自己已被标记，并且它的所有引用字段都已经扫描完（它指向的对象都已被标记）。</li>
+      </ul>
+      <p>如果世界静止，标记线程从根出发把所有灰对象扫完，结束时剩下的白色对象就都是垃圾。但应用线程（下文按惯例叫 <em>mutator</em>）同时还在改引用。并发交错下，只有两种方式能让一个「在标记开始时还可达」的白色对象 C 最终逃过标记：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 360" role="img" aria-label="三色标记的两种漏标危险：一是黑色对象新增指向白色对象的边，黑对象不再被扫描；二是灰色对象删除了指向白色对象的边，扫描灰对象时已经找不到该白对象。两种解法分别是 SATB 与增量更新">
+            <rect x="30" y="30" width="405" height="232" rx="12" class="svg-panel"/>
+            <text x="46" y="56" font-size="12.5" font-weight="800" class="svg-ink">危险 1：黑对象新增指向白对象的边</text>
+            <circle cx="110" cy="150" r="28" fill="#334155"/>
+            <text x="110" y="156" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">黑 A</text>
+            <circle cx="310" cy="150" r="28" fill="#ffffff" stroke="#94a3b8" stroke-width="1.6"/>
+            <text x="310" y="156" text-anchor="middle" font-size="12" font-weight="700" class="svg-ink2">白 C</text>
+            <path d="M142,150 C190,112 240,112 278,146" fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4"/>
+            <polygon points="284,150 274,147 279,140" fill="#dc2626"/>
+            <text x="210" y="102" text-anchor="middle" font-size="10.5" class="svg-red">mutator 新建 A → C 引用</text>
+            <text x="46" y="214" font-size="11.2" class="svg-ink2">• A 已是黑色，标记线程不会再扫描它</text>
+            <text x="46" y="236" font-size="11.2" class="svg-ink2">• → C 永远不会被标记 = 漏标</text>
+
+            <rect x="465" y="30" width="405" height="232" rx="12" class="svg-panel"/>
+            <text x="481" y="56" font-size="12.5" font-weight="800" class="svg-ink">危险 2：灰对象删掉指向白对象的边</text>
+            <circle cx="545" cy="150" r="28" fill="#94a3b8"/>
+            <text x="545" y="156" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">灰 B</text>
+            <circle cx="745" cy="150" r="28" fill="#ffffff" stroke="#94a3b8" stroke-width="1.6"/>
+            <text x="745" y="156" text-anchor="middle" font-size="12" font-weight="700" class="svg-ink2">白 C</text>
+            <path d="M577,150 C625,116 675,116 713,146" fill="none" stroke="#dc2626" stroke-width="2" stroke-dasharray="6 4"/>
+            <text x="645" y="102" text-anchor="middle" font-size="10.5" class="svg-red">mutator 删除 B → C 引用</text>
+            <text x="745" y="150" text-anchor="middle" font-size="30" class="svg-red">×</text>
+            <text x="481" y="214" font-size="11.2" class="svg-ink2">• 标记线程之后才扫描 B，但边已不存在</text>
+            <text x="481" y="236" font-size="11.2" class="svg-ink2">• → C 同样逃过标记 = 漏标</text>
+
+            <rect x="30" y="278" width="840" height="60" rx="10" class="svg-panel"/>
+            <text x="46" y="302" font-size="11.2" class="svg-ink2">两类交错都会让「开始时刻还可达」的对象漏标，所以并发标记必须让 mutator 的新增 / 删除「留下线索」：</text>
+            <text x="46" y="324" font-size="11.2" class="svg-ink2">SATB（分代 ZGC、G1）：删边前报告旧值，保证快照时刻可达对象都算活 ｜ 增量更新（如 CMS）：加边时记录新值</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-1</span>
+          <span>并发标记的两种危险交错与两类经典解法。ZGC 单代用「读屏障标记」规避；分代 ZGC 改用 SATB（写屏障报告旧值）。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout note">
+        <span class="c-label">历史对照：单代 ZGC 的标记方式</span>
+        <p>经典单代 ZGC（JDK 11–23）<strong>没有写屏障</strong>：它在读屏障慢路径里同时干两件事——「重映射过期地址」和「标记被读到的对象」，标记色用 Marked0 / Marked1 轮换。代价是读屏障快路径要判断的状态更复杂、慢路径职责更重。JDK 21 的分代 ZGC（JEP 439）把标记职责整体挪到了新增的<strong>写屏障</strong>上，改用 SATB 算法，读屏障被大幅简化。本章以当前的<strong>分代 ZGC</strong>为主线，历史差异会单独标注。</p>
+      </div>
+
+      <!-- ============ 4.2 ============ -->
+      <h2 id="s4-2"><span class="h-num">4.2</span><span class="h-text">三类屏障的分工：读、标记、写各管一段</span></h2>
+
+      <p>第 3 章说「指针自带颜色位」。那些位不是装饰，它们直接对应三类屏障各自的检查范围。JDK 27 源码 <code>zAddress.hpp</code> 里，屏障检查的元数据掩码是层层叠加的：</p>
+
+      <div class="codeblock"><code>// 简化示意：三类屏障各自关心的元数据位（依据 zAddress.hpp 的 mask 定义）
+Load 屏障 ：只检查 RRRR（重映射位）
+Mark 屏障 ：检查 RRRR + 标记位（MM / mm / FF）
+Store 屏障：检查 RRRR + 标记位（MM / mm / FF）+ rr（记忆集位）</code></div>
+
+      <p>对应到职责上：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="分代 ZGC 三类屏障的分工：Load 屏障只看 RRRR 重映射位，负责去色与修复已搬移对象；Mark 屏障看重映射位加标记位，负责标记与入栈；Store 屏障看全部位，负责给新值加色、SATB 报告旧值、维护记忆集">
+            <!-- metadata bar -->
+            <rect x="30" y="34" width="160" height="40" rx="6" fill="#7c3aed" fill-opacity=".20" stroke="#7c3aed" stroke-opacity=".6"/>
+            <text x="110" y="60" text-anchor="middle" font-size="12" font-weight="800" class="svg-violet">RRRR</text>
+            <rect x="190" y="34" width="80" height="40" rx="6" fill="#d97706" fill-opacity=".22" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="230" y="60" text-anchor="middle" font-size="12" font-weight="800" class="svg-amber">MM</text>
+            <rect x="270" y="34" width="80" height="40" rx="6" fill="#0d9488" fill-opacity=".22" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="310" y="60" text-anchor="middle" font-size="12" font-weight="800" class="svg-teal">mm</text>
+            <rect x="350" y="34" width="80" height="40" rx="6" fill="#94a3b8" fill-opacity=".25" stroke="#94a3b8" stroke-opacity=".6"/>
+            <text x="390" y="60" text-anchor="middle" font-size="12" font-weight="800" class="svg-ink2">FF</text>
+            <rect x="430" y="34" width="80" height="40" rx="6" fill="#2563eb" fill-opacity=".20" stroke="#2563eb" stroke-opacity=".6"/>
+            <text x="470" y="60" text-anchor="middle" font-size="12" font-weight="800" class="svg-blue">rr</text>
+            <rect x="510" y="34" width="100" height="40" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45" stroke-dasharray="4 3"/>
+            <text x="560" y="60" text-anchor="middle" font-size="12" font-weight="700" class="svg-muted">0000</text>
+            <text x="630" y="59" font-size="11" class="svg-muted">低 16 位元数据（高位为地址）</text>
+
+            <!-- brackets/layers -->
+            <rect x="30" y="88" width="160" height="14" rx="4" fill="#2563eb" fill-opacity=".55"/>
+            <text x="204" y="100" font-size="10.8" class="svg-blue">Load：只看 RRRR（重映射位）</text>
+            <rect x="30" y="108" width="400" height="14" rx="4" fill="#0d9488" fill-opacity=".55"/>
+            <text x="444" y="120" font-size="10.8" class="svg-teal">Mark：RRRR + 标记位（MM / mm / FF）</text>
+            <rect x="30" y="128" width="480" height="14" rx="4" fill="#7c3aed" fill-opacity=".55"/>
+            <text x="524" y="140" font-size="10.8" class="svg-violet">Store：RRRR + 标记位 + rr（记忆集位），并给新值着色</text>
+
+            <!-- cards -->
+            <rect x="30" y="160" width="270" height="210" rx="12" fill="#2563eb" fill-opacity=".07" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="46" y="186" font-size="12.5" font-weight="800" class="svg-blue">Load Barrier · 读屏障</text>
+            <text x="46" y="208" font-size="10.8" class="svg-muted">何时：应用线程从堆字段读取引用</text>
+            <text x="46" y="234" font-size="11.2" class="svg-ink2">做 ① 彩色 → 无色（去元数据位）</text>
+            <text x="46" y="256" font-size="11.2" class="svg-ink2">做 ② 颜色过期（对象已搬走）</text>
+            <text x="46" y="276" font-size="11.2" class="svg-ink2">　　 → 查转发表修正 + CAS 自愈</text>
+            <text x="46" y="304" font-size="11.2" class="svg-red">不做：标记</text>
+            <text x="46" y="334" font-size="10.5" class="svg-muted">快路径：一次颜色检查 + 去色</text>
+
+            <rect x="315" y="160" width="270" height="210" rx="12" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="331" y="186" font-size="12.5" font-weight="800" class="svg-teal">Mark Barrier · 标记屏障</text>
+            <text x="331" y="208" font-size="10.8" class="svg-muted">何时：GC 标记线程遍历对象字段</text>
+            <text x="331" y="234" font-size="11.2" class="svg-ink2">做 检查标记位；未标记 →</text>
+            <text x="331" y="256" font-size="11.2" class="svg-ink2">　 页 live map 置位 + 压入标记栈</text>
+            <text x="331" y="278" font-size="11.2" class="svg-ink2">　 继续遍历它的引用</text>
+            <text x="331" y="304" font-size="11.2" class="svg-muted">由 GC 线程执行，不是 STW</text>
+            <text x="331" y="334" font-size="10.5" class="svg-muted">与 Load 共享 RRRR，多了标记位</text>
+
+            <rect x="600" y="160" width="270" height="210" rx="12" fill="#7c3aed" fill-opacity=".07" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="616" y="186" font-size="12.5" font-weight="800" class="svg-violet">Store Barrier · 写屏障</text>
+            <text x="616" y="208" font-size="10.8" class="svg-muted">何时：应用线程写引用字段（obj.f = v）</text>
+            <text x="616" y="234" font-size="11.2" class="svg-ink2">做 ① 给新值加 store-good 色</text>
+            <text x="616" y="256" font-size="11.2" class="svg-ink2">做 ② SATB：首次覆盖字段时报告旧值</text>
+            <text x="616" y="278" font-size="11.2" class="svg-ink2">做 ③ 写老年代字段 → 地址记入记忆集</text>
+            <text x="616" y="300" font-size="11.2" class="svg-ink2">　 （rr 位保证每字段每轮只记一次）</text>
+            <text x="616" y="334" font-size="10.5" class="svg-muted">标记的主要入口；有中路径缓冲</text>
+
+            <rect x="30" y="380" width="840" height="40" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="46" y="405" font-size="11.3" class="svg-ink2">为什么这么分工？读操作约为写操作的 4 倍（Oracle dev.java 口径：约 80 / 20）—— 把「标记」从读屏障挪到写屏障，读快路径只剩去色与修复。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-2</span>
+          <span>三类屏障的检查范围层层叠加：Load 只看重映射位；Mark 加上标记位；Store 再加记忆集位，并承担标记（SATB）与跨代记账。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>屏障</th><th>谁执行 / 何时</th><th>检查的颜色位</th><th>核心职责</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Load（读屏障）</td>
+              <td>应用线程：从堆字段 / 数组元素读取引用时</td>
+              <td><code>RRRR</code> 重映射位</td>
+              <td>去色（彩色 → 无色）；颜色过期则查转发表修正并 CAS 写回（自愈）。<strong>不标记</strong>。</td>
+            </tr>
+            <tr>
+              <td>Mark（标记屏障）</td>
+              <td>GC 标记线程：遍历对象字段时</td>
+              <td><code>RRRR</code> + 标记位（<code>MM</code>/<code>mm</code>/<code>FF</code>）</td>
+              <td>发现未标记对象 → 页 live map 置位、染当前标记色、压入标记栈继续遍历。</td>
+            </tr>
+            <tr>
+              <td>Store（写屏障）</td>
+              <td>应用线程：向字段写入引用时</td>
+              <td><code>RRRR</code> + 标记位 + <code>rr</code> 记忆集位</td>
+              <td>给新值着色；SATB：字段被覆盖前把旧值报告给 GC；写入老年代字段 → 字段地址记入记忆集（每字段每轮一次）。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>读到这里可能会被两个词卡住，先用一句话对齐：<strong>load-good</strong> 指「指针颜色与当前全局 load 期望一致」，读屏障比对通过、去色后即可直接返回；<strong>store-good</strong> 是写屏障给新值染上的颜色组合（当前奇偶的 remapped 位、标记位、记忆集位都满足期望），表示这个字段已按本周期初始化，后续覆盖写可以先走快路径。所以「给新值加色」不是装饰，它决定了下一次写同一个字段要不要进慢路径。</p>
+
+      <div class="callout key">
+        <span class="c-label">记住这条因果链</span>
+        <p>读比写频繁得多（读操作约为写操作的 4 倍）→ 读快路径必须极简 → 把「标记」这种带副作用的活从读屏障拿走，交给写屏障（SATB + 记忆集）和 GC 标记线程 → 读屏障只保留「去色 + 修复过期地址」。代价是写屏障变复杂，所以「写多、分配多」的负载在 ZGC 下吞吐损耗更明显（第 8、9 章）。</p>
+      </div>
+
+      <!-- ============ 4.3 ============ -->
+      <h2 id="s4-3"><span class="h-num">4.3</span><span class="h-text">一次并发标记的完整流程</span></h2>
+
+      <p>以<strong>年轻代标记</strong>为例（老年代标记的阶段名字略有不同，第 6 章会给出对照表）。整个标记由两个极短的 STW 暂停夹着一段并发工作：</p>
+
+      <h3>① Pause Mark Start（STW，几十微秒）</h3>
+      <ul>
+        <li>把全局 good 颜色切到本轮的<strong>年轻代标记色</strong>（偶 / 奇轮换，见第 3 章；只翻年轻代对应的位，老年代的颜色状态独立保留），并给屏障代码打补丁（barrier patching）；</li>
+        <li>设置阶段标志，让所有屏障与 GC 线程知道「标记开始了」；</li>
+        <li><strong>不扫描线程栈</strong>：自 JDK 16（JEP 376）起，线程栈处理被移到并发阶段（stack watermark 机制），暂停里不再做与线程数成正比的工作；</li>
+        <li>如果是 Major 回收的年轻代阶段，日志里这个暂停叫 <code>Pause Mark Start (Major)</code>。</li>
+      </ul>
+
+      <h3>② Concurrent Mark（并发，与应用线程同时运行）</h3>
+      <p><strong>GC 标记线程</strong>做的事：</p>
+      <ol>
+        <li><strong>并发扫根</strong>：静态字段、JNI 句柄、monitor、线程栈（借助 stack watermark 增量处理）等；年轻代收集还会把<strong>记忆集里的老→青字段</strong>当作额外的根（第 7 章详述）。</li>
+        <li><strong>沿标记栈遍历对象图</strong>：取出一个对象 → 在所在页 live map 置位（对象级去重、统计存活字节）→ 遍历它的每个引用字段，经过 <em>Mark 屏障</em>：颜色表明未标记，就把引用染成本轮标记色并压入标记栈。</li>
+        <li>并发标记会分片（stripe）组织标记栈并做工作窃取（某个 GC 线程自己的标记栈空了，就去全局或其他线程的栈「偷」待扫描对象），让多个 GC 线程并行推进。</li>
+      </ol>
+
+      <div class="callout note">
+        <span class="c-label">展开一下：stack watermark 是什么</span>
+        <p>JDK 16（JEP 376）之前，ZGC 在暂停里扫描各线程的栈，线程越多、栈越深，暂停越长。现在暂停只做一件事：翻转全局的栈「失效标记」，宣告所有线程栈都需要按新快照重新检查。线程从安全点醒来后，只处理自己马上要用到的最上面几帧，并留下一条水位线（watermark）——水位线以下的帧已经按快照处理过；之后线程返回、弹栈越过水位线时再逐帧补处理，没处理完的交给 GC 线程并发收尾。于是「与线程数成正比」的栈扫描也被挪出了 STW。</p>
+      </div>
+
+      <p><strong>应用线程</strong>同时照常运行，两道屏障在边界上兜底：</p>
+      <ul>
+        <li><strong>读引用</strong>：走 Load 屏障。颜色好就只去色；颜色过期（对象被搬走或被翻色作废）就进慢路径修复。<strong>不参与标记</strong>，所以读操作开销小。</li>
+        <li><strong>写引用</strong>：走 Store 屏障。除了给新值染上 store-good 色，还要看被覆盖掉的旧值颜色：</li>
+        <li>如果旧值在本轮标记里<strong>还没被标记过</strong>（颜色不对），说明「标记线程可能还没走到这里」——这个旧值指向的对象在快照开始时可能是可达的，于是写屏障把（字段地址，旧值）放进线程本地的<strong>写屏障缓冲</strong>；缓冲满时才进慢路径（C++），把旧值交给 GC，由标记线程从它继续遍历。<strong>这就是 SATB 的「删边留线索」。</strong></li>
+        <li>如果要写的是一个<strong>老年代对象里的字段</strong>，慢路径就把这个字段地址记入<strong>记忆集</strong>：它按「字段所在页是否属于老年代」过滤，不判断写入的值是否指向年轻代（GC 扫描记忆集时再检查字段的当前值）；指针上的 <code>rr</code> 位保证同一个字段在一个周期内只记一次（act-once）。</li>
+      </ul>
+      <p><strong>新分配的对象</strong>：都落在「正在分配」的页（allocating 页）里，这类页被视为<strong>隐式存活</strong>，不需要逐条标记，等本轮结束再按年龄处理。</p>
+
+      <h3>③ Pause Mark End（STW，几十微秒）</h3>
+      <ul>
+        <li>终结标记：与 mutator 做一次握手，把剩余标记工作收尾（如果还没收完，日志里会出现 <code>Concurrent Mark Continue</code> 后再回到这个暂停）；</li>
+        <li>此时每个页的存活对象、存活字节已经确定，后续并发阶段据此选择疏散页（第 5 章）；</li>
+        <li>日志随后会看到 <code>Concurrent Mark Free</code>、<code>Concurrent Reset/Select Relocation Set</code> 等并发阶段（第 6 章逐条对照）。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="年轻代并发标记的时间线：Pause Mark Start 几十微秒翻转标记色，Concurrent Mark 期间 GC 线程并发扫根并遍历标记栈，应用线程读走 Load 屏障只去色修复、写走 Store 屏障做 SATB 与记忆集，Pause Mark End 几十微秒收尾">
+            <rect x="30" y="50" width="8" height="70" rx="4" fill="#ef4444"/>
+            <text x="24" y="24" font-size="12" font-weight="800" class="svg-ink">Pause Mark Start</text>
+            <text x="24" y="40" font-size="10.2" class="svg-red">STW ≈ 几十 µs｜翻转年轻代标记色，不扫栈</text>
+
+            <rect x="46" y="54" width="560" height="62" rx="10" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="60" y="76" font-size="12.5" font-weight="700" class="svg-ink">Concurrent Mark（并发标记）</text>
+            <text x="60" y="96" font-size="10.6" class="svg-ink2">GC 线程：并发扫根 → 沿标记栈遍历 → live map 置位 + 染标记色 + 压栈</text>
+            <text x="60" y="111" font-size="10.6" class="svg-ink2">应用线程：读 → Load 只去色 / 修复；写 → Store 加色 / SATB 报告旧值 / 记记忆集</text>
+
+            <rect x="614" y="50" width="8" height="70" rx="4" fill="#ef4444"/>
+            <text x="606" y="24" font-size="12" font-weight="800" class="svg-ink">Pause Mark End</text>
+            <text x="606" y="40" font-size="10.2" class="svg-red">STW ≈ 几十 µs｜收尾标记</text>
+
+            <rect x="632" y="54" width="238" height="62" rx="10" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="646" y="76" font-size="12" font-weight="700" class="svg-ink">并发准备重定位</text>
+            <text x="646" y="96" font-size="10.4" class="svg-ink2">Mark Free → 重置 / 选择疏散集</text>
+            <text x="646" y="111" font-size="10.4" class="svg-ink2">（未收完时先 Concurrent Mark Continue）</text>
+
+            <rect x="30" y="146" width="405" height="172" rx="12" class="svg-panel"/>
+            <text x="46" y="172" font-size="12.5" font-weight="800" class="svg-ink">屏障在标记期的分工</text>
+            <text x="46" y="198" font-size="11.2" class="svg-ink2">• 读屏障（Load）：只做去色 + 修复已搬移引用</text>
+            <text x="46" y="222" font-size="11.2" class="svg-ink2">• 写屏障（Store）三件事：</text>
+            <text x="46" y="244" font-size="11.2" class="svg-ink2">　 – 给新值着 store-good 色</text>
+            <text x="46" y="266" font-size="11.2" class="svg-ink2">　 – 旧值本轮未标记 → 进缓冲，交 GC 追标</text>
+            <text x="46" y="288" font-size="11.2" class="svg-ink2">　 – 写老年代字段：字段地址记入记忆集</text>
+
+            <rect x="465" y="146" width="405" height="172" rx="12" class="svg-panel"/>
+            <text x="481" y="172" font-size="12.5" font-weight="800" class="svg-ink">为什么不会漏标：SATB 快照不变量</text>
+            <text x="481" y="198" font-size="11.2" class="svg-ink2">• 标记开始时：所有可达对象构成一张快照</text>
+            <text x="481" y="222" font-size="11.2" class="svg-ink2">• 快照里每个对象，本轮结束时一定被标记</text>
+            <text x="481" y="246" font-size="11.2" class="svg-ink2">• 被覆盖的旧引用由写屏障报告，绝不丢</text>
+            <text x="481" y="270" font-size="11.2" class="svg-ink2">• 允许「浮动垃圾」：本轮新死对象可留到下一轮</text>
+            <text x="481" y="296" font-size="10.6" class="svg-muted">（严格推导见 4.4）</text>
+
+            <rect x="30" y="332" width="840" height="76" rx="12" class="svg-panel"/>
+            <text x="46" y="356" font-size="11.4" class="svg-ink2">两个容易忽略的事实：</text>
+            <text x="46" y="378" font-size="11.4" class="svg-ink2">① JEP 376 起线程栈处理并发化（stack watermark），STW 里不再扫线程栈；</text>
+            <text x="46" y="398" font-size="11.4" class="svg-ink2">② 标记期间新分配的对象落在 allocating 页，视为隐式存活，不必逐条标记。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-3</span>
+          <span>年轻代标记：STW 只翻转颜色与收尾；「标记遍历」与「SATB 补漏」都在并发阶段由 GC 线程、标记线程与写屏障协作完成。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 4.4 ============ -->
+      <h2 id="s4-4"><span class="h-num">4.4</span><span class="h-text">为什么不会漏标：SATB 的直觉证明</span></h2>
+
+      <p>SATB（Snapshot-At-The-Beginning）的承诺是一句话：<strong>在标记开始那一刻可达的所有对象，本轮结束时一定已被标记</strong>。下面用反证法给出直觉证明（足够用来做判断，严格的实现细节可再读 JEP 439 与源码）：</p>
+
+      <ol>
+        <li>假设存在一个对象 X：它在标记开始时刻从根可达，但本轮结束时仍是白色（未被标记）。</li>
+        <li>取标记开始时刻的一条路径「根 → … → X」，沿路径找<strong>第一个</strong>从「已标记对象」指向「未标记对象」的断点边（根在开始时就会被处理，所以一定存在上游已标记、下游未标记的位置）。</li>
+        <li>如果这条断点边在标记期间<strong>没被覆盖过</strong>，那么上游对象被标记线程遍历时，一定会顺着它到达下游并继续标记，X 最终会被标记——矛盾。所以这条边必然在标记期间被覆盖（删除 / 改写）了。</li>
+        <li>而任何一次覆盖写都要经过<strong>写屏障</strong>：当被覆盖的旧值本轮尚未标记（颜色不对）时，写屏障会把旧值交给 GC，GC 从旧值继续遍历，X 同样会被标记——仍然矛盾。</li>
+      </ol>
+      <p>所以不存在这样的 X。证毕。</p>
+
+      <p>你可能还会追问：SATB 只对「删边」兜底，那标记期间<strong>新写入</strong>的边指向的老对象会不会漏掉？不会。应用线程能拿到的引用只有三种来源：① 根（栈、静态字段等）——快照根会被保留；② 某个对象字段——若该对象在快照时可达，它的字段最终都会被标记线程遍历，目标随之被标记；③ 标记开始后新分配的对象——落在 allocating 页，隐式存活。因此只需为「删边」做 SATB 记录，加边无需额外记账，这也是 SATB 写屏障能保持 act-once 的原因。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 370" role="img" aria-label="SATB 演示：快照时刻根到 A 到 C 可达；应用线程覆盖 A.field 时写屏障发现旧值 C 本轮未标记，把旧值写入 SATB 缓冲，GC 标记线程从 C 继续遍历，最终 C 被标记为存活">
+            <rect x="30" y="40" width="250" height="200" rx="12" class="svg-panel"/>
+            <text x="46" y="64" font-size="12" font-weight="800" class="svg-ink">① 标记开始：快照时刻</text>
+            <circle cx="80" cy="142" r="22" fill="#334155"/>
+            <text x="80" y="147" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">根</text>
+            <circle cx="160" cy="100" r="22" fill="#94a3b8"/>
+            <text x="160" y="105" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">A</text>
+            <circle cx="160" cy="190" r="22" fill="#ffffff" stroke="#94a3b8" stroke-width="1.6"/>
+            <text x="160" y="195" text-anchor="middle" font-size="11" font-weight="700" class="svg-ink2">C</text>
+            <line x1="97" y1="131" x2="142" y2="109" class="svg-stroke-muted" stroke-width="1.8"/>
+            <line x1="160" y1="122" x2="160" y2="168" class="svg-stroke-muted" stroke-width="1.8"/>
+            <text x="182" y="166" font-size="10" class="svg-red">A.field</text>
+            <text x="46" y="232" font-size="10.4" class="svg-ink2">此时 C 可达：本轮快照必须保留它</text>
+
+            <rect x="325" y="40" width="250" height="200" rx="12" fill="#7c3aed" fill-opacity=".07" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="341" y="64" font-size="12" font-weight="800" class="svg-violet">② mutator 执行 A.field = null</text>
+            <rect x="341" y="82" width="218" height="46" rx="8" fill="#ffffff" fill-opacity=".55" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="353" y="101" font-size="10.4" class="svg-ink2">Store 屏障快路径发现：</text>
+            <text x="353" y="118" font-size="10.4" class="svg-ink2">被覆盖的旧值 C「本轮未标记」</text>
+            <text x="341" y="150" font-size="10.4" class="svg-ink2">→ 写入线程本地 SATB / 写屏障缓冲</text>
+            <text x="341" y="172" font-size="10.4" class="svg-ink2">→ 缓冲满 / 慢路径：交给 GC</text>
+            <text x="341" y="194" font-size="10.4" class="svg-ink2">→ 标记线程从旧值 C 继续遍历</text>
+            <text x="341" y="222" font-size="10.2" class="svg-muted">mutator 不会被阻塞</text>
+
+            <rect x="620" y="40" width="250" height="200" rx="12" class="svg-panel"/>
+            <text x="636" y="64" font-size="12" font-weight="800" class="svg-ink">③ 本轮标记结束</text>
+            <circle cx="745" cy="130" r="28" fill="#334155"/>
+            <text x="745" y="136" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">C ✓</text>
+            <text x="636" y="188" font-size="10.6" class="svg-ink2">C 被标记为存活并保留</text>
+            <text x="636" y="210" font-size="10.6" class="svg-ink2">哪怕它在快照之后已真正死亡</text>
+            <text x="636" y="230" font-size="10.6" class="svg-amber">→ 这部分就是「浮动垃圾」</text>
+
+            <line x1="284" y1="140" x2="320" y2="140" class="svg-line" stroke-width="2"/><polygon points="325,140 316,135 316,145" class="svg-muted"/>
+            <line x1="579" y1="140" x2="615" y2="140" class="svg-line" stroke-width="2"/><polygon points="620,140 611,135 611,145" class="svg-muted"/>
+
+            <rect x="30" y="258" width="840" height="92" rx="12" class="svg-panel"/>
+            <text x="46" y="284" font-size="11.4" class="svg-ink2">反证直觉：若快照可达的 X 最终没被标记，沿着「根 → X」找第一个「已标记 → 未标记」的断点；</text>
+            <text x="46" y="306" font-size="11.4" class="svg-ink2">这条边只能是被覆盖掉的（否则上游被遍历时必然顺着它到达 X）；而任何首次覆盖都要经过写屏障报告旧值 —— 矛盾。</text>
+            <text x="46" y="332" font-size="11.2" class="svg-teal">代价：SATB 偏保守 —— 只保证「不漏标活对象」，不保证「本轮回收所有垃圾」（浮动垃圾留到下一轮，是安全的）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-4</span>
+          <span>SATB 三幕：快照可达的 C 因一次覆盖写被写屏障「救下」。宁可多留一轮浮动垃圾，也绝不把活对象当垃圾回收。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout warn">
+        <span class="c-label">于是就有两条「不会漏标」的前提</span>
+        <ul>
+          <li>所有对堆内引用字段的<strong>覆盖写</strong>都会执行写屏障检查（由 JIT / 解释器在写入处注入；屏障补丁只更新其中的立即数，不改变检查语义）；</li>
+          <li>标记开始时所有根（含并发扫描的线程栈）都要按「快照」语义被纳入标记：线程栈靠 stack watermark 增量处理；记忆集里记录的老年代字段在年轻代回收时当作额外根来扫描（第 7 章）。</li>
+        </ul>
+        <p>如果有人问「为什么 ZGC 不干脆回收得更精确？」，答案是：并发条件下，「精确」要么需要更重的屏障，要么需要停顿；SATB 用一轮浮动垃圾换掉了停顿与复杂度，这笔交易很划算。</p>
+      </div>
+
+      <!-- ============ 4.5 ============ -->
+      <h2 id="s4-5"><span class="h-num">4.5</span><span class="h-text">屏障快路径与慢路径长什么样</span></h2>
+
+      <p>下面用高度简化的伪代码建立直觉（不是源码，真实实现还包含 satb 缓冲、融合检查、屏障补丁等优化）。先看读屏障：</p>
+      <div class="codeblock"><code>// 应用线程读取 obj.field（示意）
+zpointer p = obj.field;               // 取到的是彩色指针
+if (p == 0) return null;
+if (p 的颜色 == 本轮 load-good) {      // 快路径：一次比较
+    return uncolor(p);                // 移位去掉元数据位 → 可直接解引用的无色地址
+}
+return load_slow_path(&amp;obj.field, p);  // 慢路径（C++）：修复地址 / 重着色 + CAS 写回字段</code></div>
+
+      <p>再看写屏障（分代 ZGC 新增，也是标记的主入口）：</p>
+      <div class="codeblock"><code>// 应用线程执行 obj.field = newRef（示意）
+zpointer old = obj.field;             // 将被覆盖的旧彩色指针
+if (old 的 rr 位与标记位都表明「本年轻代周期已处理过」) {
+    obj.field = color_store_good(newRef);   // 快路径：给新值上色后直接写
+} else {
+    // 中路径：把 (字段地址, 旧值) 放入线程本地的写屏障缓冲，然后继续运行
+    store_barrier_buffer.push(&amp;obj.field, old);
+    obj.field = color_store_good(newRef);
+    // 缓冲满时才进 C++ 慢路径：记记忆集 / 把旧值交给 GC 做 SATB 标记
+}</code></div>
+
+      <p>真实实现里，记忆集与 SATB 两类检查被融合成一次快路径判断（JEP 439 称之为 fused store barrier checks）：任一属性不满足才进中路径 / 慢路径；中路径把「字段地址 + 旧值」压进线程本地缓冲，等缓冲满了才真正调用 C++ 慢路径——这就是前面说「写屏障虽比读屏障复杂，但有一条便宜的缓冲带」的含义。</p>
+
+      <ul>
+        <li><strong>快路径</strong>：内联在 JIT 编译出的业务代码里，通常 2–3 条指令（比较 + 分支 + 移位 / 着色）。</li>
+        <li><strong>中路径</strong>（写屏障特有）：JEP 439 引入的写屏障缓冲（store barrier buffer），把一次慢路径的 C++ 调用成本摊到多个写入上，只有缓冲满才真正调慢路径。</li>
+        <li><strong>慢路径</strong>：C++ 函数。读屏障慢路径负责「去色 + 查转发表修正 + CAS 自愈」（第 5 章）；写屏障慢路径负责「记忆集记账 / SATB 报告 / 标记」。慢路径由<strong>触发它的那个业务线程</strong>执行，不是 STW，也<strong>不计入 Pause 日志</strong>——但会拉高那一次访问（那个请求）的延迟。这是理解 ZGC 尾延迟的关键。</li>
+      </ul>
+
+      <div class="callout key">
+        <span class="c-label">判断力：什么情况下慢路径会变多？</span>
+        <ul>
+          <li>每轮标记 / 重定位刚开始时，全堆旧颜色引用都「过期」→ 第一次被读到的引用会走慢路径，之后自愈为快路径；</li>
+          <li>写入<strong>老年代对象</strong>的字段频繁（尤其是本轮第一次写某字段）→ 写屏障中 / 慢路径与记忆集记录变多；注意过滤只看字段是否位于老年代，不看写入的值指向哪一代；</li>
+          <li>对同一字段反复覆盖（每轮标记里只有第一次覆盖会报告旧值，act-once）→ 慢路径次数有上界：每字段每轮一次。</li>
+        </ul>
+      </div>
+
+      <!-- ============ 4.6 ============ -->
+      <h2 id="s4-6"><span class="h-num">4.6</span><span class="h-text">标记的记账：标记栈、live map 与并发度</span></h2>
+
+      <ul>
+        <li><strong>标记栈（mark stack）</strong>：GC 线程发现存活对象但还没扫描其字段时，把它压栈；多个 GC 线程通过分片（stripe）和工作窃取并行消费。线程本地也有标记栈 / 缓冲，满了再发布供 GC 线程窃取。</li>
+        <li><strong>live map</strong>：每个 Region 一张位图，标记对象时置位，同时累加存活对象数与存活字节。它既是去重依据，也是下一步「选哪些页来疏散」（第 5 章）与「年轻代哪些页原地老化」（第 7 章）的数据来源。</li>
+        <li><strong>并发度</strong>：并发标记线程数与应用共享 CPU。若应用把 CPU 吃满，标记追不上分配速率，最终会演变成 <strong>allocation stall</strong>（第 6、9 章）。这也是分代 ZGC 存在的意义之一：只扫年轻代，大幅减少每轮标记工作量。</li>
+      </ul>
+
+      <!-- ============ 4.7 ============ -->
+      <h2 id="s4-7"><span class="h-num">4.7</span><span class="h-text">小结与判断力</span></h2>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>「并发标记不会漏标」靠什么？</strong>不是靠运气，而是靠 SATB + 写屏障的「删边前报告旧值」+ 标记开始时的快照 + 所有引用字段覆盖写都会经过写屏障检查。</li>
+          <li><strong>ZGC 的读屏障为什么看起来那么轻？</strong>因为标记工作被挪到了写屏障（读操作约为写操作的 4 倍）；读屏障只去色、修地址。写多、分配多的负载会更明显感觉到写屏障与标记的成本。</li>
+          <li><strong>「标记结束」不等于「垃圾立刻消失」：</strong>并发标记允许浮动垃圾，也允许没被读到的旧颜色引用继续存在；后者靠下一轮标记顺带 remap，前者下一轮再收（第 5、6 章）。</li>
+        </ul>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>漏标的两条路径：</strong>黑对象新增指向白对象的边；灰对象删掉指向白对象的边。ZGC 分代采用 SATB：写屏障在覆盖前报告旧值，把快照时刻可达的对象全视为存活。</li>
+          <li><strong>三类屏障分工：</strong>Load 只查 <code>RRRR</code>，负责去色与修复过期地址；Mark 查重映射 + 标记位，负责把未标记对象置 live map 并压栈；Store 查重映射 + 标记位 + <code>rr</code>，负责给新值着色、SATB 报告旧值、维护记忆集。</li>
+          <li><strong>读 / 写职责重构（JEP 439）：</strong>读操作约为写操作的 4 倍（约 80 / 20），所以标记从读屏障移到写屏障与 GC 标记线程；写屏障借助指针颜色位实现 act-once（每字段每轮只慢一次）。</li>
+          <li><strong>一次标记：</strong>Pause Mark Start（翻色，几十 µs，不扫栈）→ Concurrent Mark（并发扫根、沿标记栈遍历；应用线程读写靠 Load / Store 屏障协作）→ Pause Mark End（收尾，几十 µs）。</li>
+          <li><strong>两个分清：</strong>对象级存活记在页 live map；引用级「是否已处理」记在指针颜色。快路径只有几条指令，慢路径由业务线程承担，不计入 STW 停顿。</li>
+        </ol>
+      </section>
+
+      <h2 id="s4-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>分代 ZGC 的读屏障不再标记对象，标记期间应用线程读到一个还没被标记的对象，为什么不会漏标？</summary>
+          <div class="answer">
+            <p>因为标记靠的不是「读到的对象顺便标一下」，而是「标记开始时的快照」。只要它在快照时刻可达，就存在一条从根出发的路径：要么路径上的边没被改写，标记线程沿路径最终会到达它；要么某条边在标记期间被覆盖写，而覆盖写必经写屏障——写屏障发现旧值本轮未标记，会把它报告给 GC，GC 再从旧值继续遍历到达它。所以读不读它都不影响它被标记。</p>
+          </div>
+        </details>
+        <details>
+          <summary>SATB 会保留「快照之后才死亡」的对象（浮动垃圾），为什么设计上接受这个「不精确」？</summary>
+          <div class="answer">
+            <p>并发标记期间，如果要求「本轮把所有已死对象都立即认出」，就必须在删除引用时同步确认目标是否已标记、以及处理各种并发竞态，屏障与同步会复杂得多、代价高得多。SATB 选择保守一侧：凡是快照时可能活着的都先当活（最多多留一轮，下一轮自然回收）；反过来「把活对象误判为死」才是致命错误。用一轮浮动垃圾换简单、正确与低停顿，是划算的交易。</p>
+          </div>
+        </details>
+        <details>
+          <summary>标记期间新分配的对象为什么不需要被逐条标记？它如果在快照之后才被创建，怎么能算「活」？</summary>
+          <div class="answer">
+            <p>新对象分配在「正在分配」的页（allocating 页）里，这类页在本轮回收里不参与疏散（被视为隐式存活），不会因为没被标记而被回收；它们会在后续轮次按年龄与回收策略正常参与。对 SATB 的证明来说，也不可能存在「快照时刻可达、只在快照后才创建」的对象——新对象在快照时刻尚未出生，自然不在快照的证明义务里。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch03.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 3 章　地基：堆布局、Region 与染色指针</span>
+      </a>
+      <a class="nav-card next" href="ch05.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 5 章　并发重定位：边跑边搬家</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 2 篇 · 第 4 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

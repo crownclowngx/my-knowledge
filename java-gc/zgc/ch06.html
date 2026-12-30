@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 6 章 一次完整的 ZGC 周期：时间线、触发与日志 · ZGC 知识梳理</title>
+<meta name="description" content="第 6 章：分代 ZGC 的 Minor 与 Major 周期、阶段顺序与三暂停三并发、GC 触发原因（Allocation Rate / Stall / Proactive / Metadata 阈值等）、真实 GC 日志逐行解读与 JFR 事件、延迟来源全景。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html" class="active" aria-current="page">第 6 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html" class="active" aria-current="page"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 2 篇 · 原理</div>
+      <h1>第 6 章　一次完整的 ZGC 周期：时间线、触发与日志</h1>
+      <p class="lead">
+        前三章拆开了地基、标记、重定位。这一章把它们拼回真实运行时的样子：一次 Minor / Major 周期里各阶段按什么顺序发生、
+        哪些是 STW 哪些是并发、GC 什么时候被触发，以及怎样逐行读懂真实的 GC 日志与 JFR 事件。
+        读完这一章，你看到任意一段 ZGC 日志都应该能还原出「当时发生了什么」。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：进阶 → 实战</span>
+        <span class="chip">约 26 分钟</span>
+        <span class="chip">前置：第 4、5 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">含真实 GC 日志解读</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 6.1 ============ -->
+      <h2 id="s6-1"><span class="h-num">6.1</span><span class="h-text">两类周期：Minor 与 Major</span></h2>
+
+      <p>分代 ZGC 有两种回收周期，日志里一眼就能分辨：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">Minor（年轻代回收）</span>
+          <h4>只收集年轻代，频繁发生</h4>
+          <p>日志首行类似 <code>GC(99) Minor Collection (Allocation Rate) 3566M(15%)-&gt;3350M(14%) 0.203s</code>，阶段行前缀是 <code>y:</code>（如 <code>GC(10) y: Pause Mark Start 0.014ms</code>）。<strong>不做</strong>非强引用处理与类卸载（JEP 439 的非目标之一就是不在年轻代做引用处理）。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Major（年轻代 + 老年代）</span>
+          <h4>先跑年轻代阶段 Y，再跑老年代阶段 O</h4>
+          <p>日志首行类似 <code>GC(0) Major Collection (Metadata GC Threshold)</code>。Major = <strong>Y 段</strong>（前缀 <code>Y:</code>：收集年轻代，并把指向老年代的根交给老年代标记）+ <strong>O 段</strong>（前缀 <code>O:</code>：只收集老年代，处理非强引用、remap 根等）。显式 GC / 堆转储等还会在 Y 段前先做一次 preclean（把年轻代存活对象全部晋升）。</p>
+        </div>
+      </div>
+
+      <ul>
+        <li><strong>为什么 Major 的 Y 段日志叫 <code>Pause Mark Start (Major)</code>？</strong>因为它不是一次普通的年轻代回收，而是为随后的老年代标记服务：除了回收年轻代，还要把年轻代里指向老年代的引用当作老年代标记的根（young→old 引用不做记忆集，靠这次「顺带收集」来发现）。</li>
+        <li><strong>并发执行：</strong>ZGC 有独立的年轻代 / 老年代驱动线程（源码里的 <code>ZDriverMinor</code> 与 <code>ZDriverMajor</code>），Minor 与 Major 可以并发发生；Oracle dev.java 对 JDK 27 的说明也确认「Major 与 Minor 可以并发进行」。</li>
+        <li><strong>没有 STW Full GC：</strong>Major 的老年代阶段依然是并发标记 + 并发重定位，只是多做了非强引用处理与类卸载，不存在「停下来把整堆压缩一遍」的步骤。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 450" role="img" aria-label="Minor 与 Major 周期阶段示意：Minor 只含 y 前缀阶段；Major 由 Y 段年轻代阶段和 O 段老年代阶段顺序组成，O 段包含非强引用处理、重映射根等。红框为 STW 暂停，青紫色块为并发阶段">
+            <text x="20" y="76" font-size="11.5" font-weight="800" class="svg-teal">Minor</text>
+            <text x="20" y="92" font-size="9.8" class="svg-muted">y 前缀</text>
+
+            <!-- Minor row -->
+            <rect x="92" y="50" width="134" height="46" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="159" y="78" text-anchor="middle" font-size="10" class="svg-ink">■ Pause Mark Start</text>
+            <rect x="232" y="50" width="104" height="46" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="284" y="78" text-anchor="middle" font-size="10" class="svg-ink">Concurrent Mark</text>
+            <rect x="342" y="50" width="108" height="46" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="396" y="78" text-anchor="middle" font-size="10" class="svg-ink">■ Pause Mark End</text>
+            <rect x="456" y="50" width="134" height="46" rx="8" fill="#7c3aed" fill-opacity=".11" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="523" y="78" text-anchor="middle" font-size="9.6" class="svg-ink">Reset / Select Rel Set</text>
+            <rect x="596" y="50" width="148" height="46" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="670" y="78" text-anchor="middle" font-size="10" class="svg-ink">■ Pause Relocate Start</text>
+            <rect x="750" y="50" width="116" height="46" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="808" y="78" text-anchor="middle" font-size="10" class="svg-ink">Concurrent Relocate</text>
+            <text x="92" y="116" font-size="10.2" class="svg-muted">例：GC(10) y: Pause Mark Start 0.014ms ｜ 只回收年轻代，频繁发生</text>
+
+            <!-- Major Y row -->
+            <text x="20" y="190" font-size="11.5" font-weight="800" class="svg-blue">Major · Y</text>
+            <text x="20" y="206" font-size="9.8" class="svg-muted">年轻代阶段</text>
+            <rect x="92" y="164" width="132" height="44" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="158" y="191" text-anchor="middle" font-size="9.4" class="svg-ink">■ Pause Mark Start (Major)</text>
+            <rect x="230" y="164" width="74" height="44" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="267" y="191" text-anchor="middle" font-size="9.4" class="svg-ink">Concurrent Mark</text>
+            <rect x="310" y="164" width="88" height="44" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="354" y="191" text-anchor="middle" font-size="9.4" class="svg-ink">■ Pause Mark End</text>
+            <rect x="404" y="164" width="102" height="44" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="455" y="191" text-anchor="middle" font-size="9.4" class="svg-ink">Mark Free / Continue</text>
+            <rect x="512" y="164" width="108" height="44" rx="8" fill="#7c3aed" fill-opacity=".11" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="566" y="191" text-anchor="middle" font-size="9.4" class="svg-ink">Select Relocation Set</text>
+            <rect x="626" y="164" width="116" height="44" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="684" y="191" text-anchor="middle" font-size="9.4" class="svg-ink">■ Pause Relocate Start</text>
+            <rect x="748" y="164" width="98" height="44" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="797" y="191" text-anchor="middle" font-size="9.4" class="svg-ink">Concurrent Relocate</text>
+            <text x="92" y="228" font-size="10.2" class="svg-muted">例：GC(0) Y: Pause Mark Start (Major) 0.014ms ｜ 收集年轻代 + 把指向老年代的根交给老年代标记</text>
+
+            <!-- Major O row -->
+            <text x="20" y="302" font-size="11.5" font-weight="800" class="svg-amber">Major · O</text>
+            <text x="20" y="318" font-size="9.8" class="svg-muted">老年代阶段</text>
+            <rect x="92" y="276" width="78" height="42" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="131" y="302" text-anchor="middle" font-size="9.2" class="svg-ink">Concurrent Mark</text>
+            <rect x="176" y="276" width="90" height="42" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="221" y="302" text-anchor="middle" font-size="9.2" class="svg-ink">■ Pause Mark End</text>
+            <rect x="272" y="276" width="98" height="42" rx="8" fill="#7c3aed" fill-opacity=".11" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="321" y="302" text-anchor="middle" font-size="9.2" class="svg-ink">Process Non-Strong</text>
+            <rect x="376" y="276" width="110" height="42" rx="8" fill="#7c3aed" fill-opacity=".11" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="431" y="302" text-anchor="middle" font-size="9.2" class="svg-ink">Select Relocation Set</text>
+            <rect x="492" y="276" width="112" height="42" rx="8" fill="#7c3aed" fill-opacity=".11" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="548" y="302" text-anchor="middle" font-size="9.2" class="svg-ink">Concurrent Remap Roots</text>
+            <rect x="610" y="276" width="112" height="42" rx="8" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="666" y="302" text-anchor="middle" font-size="9.2" class="svg-ink">■ Pause Relocate Start</text>
+            <rect x="728" y="276" width="100" height="42" rx="8" fill="#0d9488" fill-opacity=".13" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="778" y="302" text-anchor="middle" font-size="9.2" class="svg-ink">Concurrent Relocate</text>
+            <text x="92" y="338" font-size="10.2" class="svg-muted">例：GC(0) O: Concurrent Mark 0.481ms ｜ 只收集老年代；非强引用处理、类卸载只在这里做</text>
+
+            <rect x="30" y="356" width="840" height="58" rx="12" class="svg-panel"/>
+            <text x="46" y="380" font-size="10.8" class="svg-ink2">Major 由「Y 段 → O 段」顺序组成；显式 GC / 堆转储等还会在 Y 段前做一次 preclean（把年轻代存活对象全部晋升）。</text>
+            <text x="46" y="402" font-size="10.8" class="svg-ink2">Minor 与 Major 各有独立驱动线程（ZDriverMinor / ZDriverMajor），可以并发发生；红框 = STW 暂停，青 / 紫框 = 并发阶段。</text>
+            <text x="30" y="436" font-size="10.2" class="svg-muted">（阶段名取自 JDK 27 源码 zGeneration.cpp 中的 ZStatPhase 定义；日志样例取自 JDK 21.0.1 分代 ZGC 实测日志）</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-1</span>
+          <span>Minor 与 Major 的阶段顺序：Major = 年轻代 Y 段 + 老年代 O 段；只有红色暂停是 STW，其余全部并发。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.2 ============ -->
+      <h2 id="s6-2"><span class="h-num">6.2</span><span class="h-text">单个代回收的阶段顺序：三暂停、三并发</span></h2>
+
+      <p>把图 6-1 里的阶段色块按「一个代的一次回收」整理，就是官方口径的<strong>三个 STW 暂停 + 三段并发工作</strong>（Oracle dev.java 对 JDK 27 ZGC 的归纳）：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 330" role="img" aria-label="单周期时间条：Pause Mark Start、Concurrent Mark、Pause Mark End、Concurrent Prepare、Pause Relocate Start、Concurrent Relocate；两次翻色发生在 Pause Mark Start 和 Pause Relocate Start；底部列出年轻代与老年代的日志阶段顺序">
+            <rect x="30" y="46" width="12" height="58" rx="3" fill="#ef4444"/>
+            <text x="26" y="18" font-size="11.4" font-weight="800" class="svg-ink">Pause Mark Start</text>
+            <text x="26" y="34" font-size="9.8" class="svg-red">STW ≈ 几十 µs｜翻到本轮标记色</text>
+
+            <rect x="50" y="46" width="278" height="58" rx="9" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="189" y="70" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">Concurrent Mark</text>
+            <text x="189" y="88" text-anchor="middle" font-size="9.8" class="svg-ink2">标记存活对象（线程栈 / 根并发处理）</text>
+
+            <rect x="336" y="46" width="12" height="58" rx="3" fill="#ef4444"/>
+            <text x="324" y="18" font-size="11.4" font-weight="800" class="svg-ink">Pause Mark End</text>
+            <text x="324" y="34" font-size="9.8" class="svg-red">STW ≈ 几十 µs｜收尾</text>
+
+            <rect x="356" y="46" width="196" height="58" rx="9" fill="#7c3aed" fill-opacity=".11" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="454" y="67" text-anchor="middle" font-size="11" font-weight="700" class="svg-ink">Concurrent Prepare</text>
+            <text x="454" y="83" text-anchor="middle" font-size="9.2" class="svg-ink2">Mark Free / Reset &amp; Select Reloc Set</text>
+            <text x="454" y="97" text-anchor="middle" font-size="9.2" class="svg-ink2">tenuring / Prepare Relocate</text>
+
+            <rect x="560" y="46" width="12" height="58" rx="3" fill="#ef4444"/>
+            <text x="540" y="18" font-size="11.4" font-weight="800" class="svg-ink">Pause Relocate Start</text>
+            <text x="540" y="34" font-size="9.8" class="svg-red">STW ≈ 几十 µs｜翻到 Remapped 色</text>
+
+            <rect x="580" y="46" width="214" height="58" rx="9" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="687" y="70" text-anchor="middle" font-size="11.4" font-weight="700" class="svg-ink">Concurrent Relocate</text>
+            <text x="687" y="88" text-anchor="middle" font-size="9.8" class="svg-ink2">复制存活对象 + 读屏障按需自愈</text>
+
+            <text x="806" y="68" font-size="10.2" class="svg-ink2">懒 remap</text>
+            <text x="806" y="84" font-size="10.2" class="svg-ink2">→ 下一轮标记时</text>
+            <text x="806" y="100" font-size="10.2" class="svg-ink2">顺带完成</text>
+
+            <text x="30" y="138" font-size="10.6" class="svg-ink2">good 色切换：</text>
+            <text x="120" y="138" font-size="10.6" class="svg-teal">在 Pause Mark Start 切到标记色 → 在 Pause Relocate Start 切到 Remapped 色</text>
+
+            <rect x="30" y="156" width="840" height="124" rx="12" class="svg-panel"/>
+            <text x="46" y="180" font-size="11.2" font-weight="800" class="svg-ink">日志里的阶段顺序（源码 zGeneration.cpp；省略 Mark Continue 等收尾）</text>
+            <text x="46" y="200" font-size="10" class="svg-ink2">年轻代 Y：Pause Mark Start → Concurrent Mark → Pause Mark End → Concurrent Mark Free → Concurrent Reset Relocation Set</text>
+            <text x="46" y="216" font-size="10" class="svg-ink2">　　　　 → Concurrent Select Relocation Set → Pause Relocate Start → Concurrent Relocate</text>
+            <text x="46" y="236" font-size="10" class="svg-ink2">老年代 O：Concurrent Mark → Pause Mark End → Concurrent Mark Free → Concurrent Process Non-Strong References →</text>
+            <text x="46" y="252" font-size="10" class="svg-ink2">　　　　 → Concurrent Reset Relocation Set → Pause Verify（部分版本，极短）→ Concurrent Select Relocation Set →</text>
+            <text x="46" y="268" font-size="10" class="svg-ink2">　　　　 → Concurrent Remap Roots → Pause Relocate Start → Concurrent Relocate</text>
+
+            <text x="30" y="306" font-size="10.2" class="svg-muted">红条 = STW 暂停；青 / 紫色块 = 并发阶段（应用线程继续运行）。暂停里只做翻色、交换位图、安装转发表等常数级动作。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-2</span>
+          <span>一个代的一次回收：3 个 STW（红）+ 3 段并发（青 / 紫）。两次翻色分别发生在 Mark Start 与 Relocate Start。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>阶段（年轻代）</th><th>类型</th><th>做什么</th><th>对应日志行示例</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Pause Mark Start</td><td>STW</td><td>翻转年轻代标记色（并原子交换记忆集位图）；Major 时还负责把根传给老年代标记</td><td><code>Y: Pause Mark Start (Major) 0.014ms</code> / <code>y: Pause Mark Start 0.014ms</code></td></tr>
+            <tr><td>Concurrent Mark</td><td>并发</td><td>并发扫根、遍历标记栈、live map 置位；写屏障做 SATB 与记忆集</td><td><code>Y: Concurrent Mark 29.516ms</code></td></tr>
+            <tr><td>Pause Mark End</td><td>STW</td><td>终止标记（未收完时先 <code>Concurrent Mark Continue</code>）</td><td><code>Y: Pause Mark End 0.011ms</code></td></tr>
+            <tr><td>Concurrent Mark Free</td><td>并发</td><td>释放标记阶段的数据结构</td><td><code>Y: Concurrent Mark Free 0.001ms</code></td></tr>
+            <tr><td>Concurrent Reset / Select Relocation Set</td><td>并发</td><td>重置并选择疏散页；计算晋升阈值（tenuring threshold）</td><td><code>Y: Concurrent Select Relocation Set 8.661ms</code></td></tr>
+            <tr><td>Pause Relocate Start</td><td>STW</td><td>翻转 Remapped 色、安装转发表</td><td><code>Y: Pause Relocate Start 0.007ms</code></td></tr>
+            <tr><td>Concurrent Relocate</td><td>并发</td><td>复制存活对象、登记转发表、释放空页；读屏障按需自愈</td><td><code>Y: Concurrent Relocate 11.592ms</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>老年代的阶段顺序（<code>ZGenerationOld::collect</code>）：Concurrent Mark → Pause Mark End（必要时 Concurrent Mark Continue）→ Concurrent Mark Free → <strong>Concurrent Process Non-Strong References</strong>（非强引用处理）→ Concurrent Reset Relocation Set → Pause Verify（部分版本有的极短校验暂停）→ Concurrent Select Relocation Set → <strong>Concurrent Remap Roots</strong> → Pause Relocate Start → Concurrent Relocate。多出来的「非强引用处理 / 类卸载 / 根 remap」都只在老年代阶段里做。</p>
+
+      <!-- ============ 6.3 ============ -->
+      <h2 id="s6-3"><span class="h-num">6.3</span><span class="h-text">GC 什么时候开始：触发原因一览</span></h2>
+
+      <p>ZGC 默认「自调优」：大多数时候你只需要设 <code>-Xmx</code>（以及按需 <code>-Xms</code>），它自己决定何时回收。但理解触发原因，对读日志和排查 allocation stall 很关键。从源码（<code>zDriver.cpp</code> 的 <code>GCCause</code> 分支）与真实日志可以归纳成两类：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>触发原因（日志原文）</th><th>含义</th><th>触发谁</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>Allocation Rate</code></td><td>按当前分配速率预测「堆快要用尽」，提前回收（最常见）</td><td>Minor / Major</td></tr>
+            <tr><td><code>Allocation Stall</code></td><td>分配线程已经等不到内存（最需要避免的情况）</td><td>Minor / Major</td></tr>
+            <tr><td><code>High Usage</code></td><td>堆占用率过高，追加一次年轻代回收</td><td>Minor</td></tr>
+            <tr><td><code>Proactive</code></td><td>按堆增长趋势主动提前回收（<code>-XX:+ZProactive</code>，默认开）</td><td>Minor / Major</td></tr>
+            <tr><td><code>Timer</code></td><td>定时触发（<code>-XX:ZCollectionInterval=N</code>，默认 0 即关闭）</td><td>Minor / Major</td></tr>
+            <tr><td><code>Metadata GC Threshold</code> / <code>CodeCache GC Threshold</code></td><td>元空间或代码缓存达到阈值</td><td>Major</td></tr>
+            <tr><td><code>System.gc()</code></td><td>应用显式请求（同步，可能先 preclean 年轻代）</td><td>Major（同步）</td></tr>
+            <tr><td><code>Heap Dump</code> / <code>Heap Inspection</code> / <code>JVMTI</code> 等</td><td>堆转储、诊断命令、JVMCI/JVMTI 强制 GC 等</td><td>Major（同步）</td></tr>
+            <tr><td><code>Warmup</code> / <code>WB</code> 等</td><td>预热 / 白盒测试钩子等特殊来源（生产少见）</td><td>Minor / Major</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>为什么分两类？因为年轻代回收便宜、可以频繁做；老年代回收要处理非强引用、类卸载，代价高得多。ZGC 的自适应策略（<code>ZDirector</code> 与驱动线程的规则）会在「跑一次老年代回收是否划算」与「是否快撑不住」之间做判断：平时靠 Minor 维持，老年代攒够了垃圾或出现分配压力才升级为 Major。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 420" role="img" aria-label="ZGC 触发原因示意：分配路径上的 Allocation Rate、High Usage、Proactive、Timer、Allocation Stall 主要触发年轻代 Minor；元空间或代码缓存阈值、System.gc()、堆转储、JVMTI 以及老年代侧的分配速率与 stall 触发 Major（先 Y 段再 O 段）">
+            <rect x="30" y="48" width="250" height="310" rx="12" class="svg-panel"/>
+            <text x="46" y="74" font-size="12" font-weight="800" class="svg-ink">分配路径（最常见）</text>
+            <text x="46" y="106" font-size="10.6" class="svg-ink2">① 应用线程申请分配内存</text>
+            <text x="46" y="136" font-size="10.6" class="svg-ink2">② 预测：按当前分配速率</text>
+            <text x="46" y="156" font-size="10.6" class="svg-ink2">　 堆即将耗尽</text>
+            <text x="46" y="178" font-size="10.4" class="svg-blue">→ Allocation Rate</text>
+            <text x="46" y="210" font-size="10.6" class="svg-ink2">③ 占用率高 / 增长趋势 / 定时</text>
+            <text x="46" y="232" font-size="10.4" class="svg-teal">→ High Usage · Proactive · Timer</text>
+            <text x="46" y="266" font-size="10.6" class="svg-ink2">④ 分配线程已经等不到内存</text>
+            <text x="46" y="288" font-size="10.4" class="svg-red">→ Allocation Stall</text>
+            <text x="46" y="322" font-size="9.8" class="svg-muted">前 3 类属于「提前回收」，目标是</text>
+            <text x="46" y="338" font-size="9.8" class="svg-muted">尽量不让 ④ 发生</text>
+
+            <rect x="300" y="48" width="250" height="310" rx="12" class="svg-panel"/>
+            <text x="316" y="74" font-size="12" font-weight="800" class="svg-ink">其他来源</text>
+            <text x="316" y="106" font-size="10.6" class="svg-ink2">• 元空间 / 代码缓存达到阈值</text>
+            <text x="316" y="126" font-size="10.2" class="svg-muted">→ Metadata / CodeCache GC Threshold</text>
+            <text x="316" y="160" font-size="10.6" class="svg-ink2">• System.gc()（显式请求）</text>
+            <text x="316" y="180" font-size="10.2" class="svg-muted">→ 同步 Major，通常先 preclean 年轻代</text>
+            <text x="316" y="214" font-size="10.6" class="svg-ink2">• 堆转储 / heap inspection / 诊断</text>
+            <text x="316" y="234" font-size="10.2" class="svg-muted">→ 同步 Major</text>
+            <text x="316" y="268" font-size="10.6" class="svg-ink2">• JVMTI 强制 GC 等</text>
+            <text x="316" y="288" font-size="10.2" class="svg-muted">→ Major</text>
+
+            <rect x="580" y="48" width="290" height="136" rx="12" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="596" y="74" font-size="12" font-weight="800" class="svg-teal">Minor（只回收年轻代）</text>
+            <text x="596" y="100" font-size="10.4" class="svg-ink2">触发：Allocation Rate、Allocation Stall、</text>
+            <text x="596" y="120" font-size="10.4" class="svg-ink2">High Usage、Proactive、Timer、Warmup 等</text>
+            <text x="596" y="148" font-size="10.2" class="svg-ink2">日志：GC(n) Minor Collection (原因)</text>
+            <text x="596" y="166" font-size="10.2" class="svg-muted">阶段前缀 y:</text>
+
+            <rect x="580" y="200" width="290" height="158" rx="12" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".45"/>
+            <text x="596" y="226" font-size="12" font-weight="800" class="svg-amber">Major（先 Y 段，再 O 段）</text>
+            <text x="596" y="252" font-size="10.4" class="svg-ink2">触发：Allocation Rate / Stall、Proactive、Timer、</text>
+            <text x="596" y="272" font-size="10.4" class="svg-ink2">Metadata / CodeCache 阈值、System.gc()、</text>
+            <text x="596" y="292" font-size="10.4" class="svg-ink2">堆转储 / 诊断、JVMTI、Warmup 等</text>
+            <text x="596" y="318" font-size="10.2" class="svg-ink2">显式 GC 会先 preclean 年轻代；阶段前缀 Y: / O:</text>
+            <text x="596" y="340" font-size="10.2" class="svg-muted">源码：ZDriverMinor / ZDriverMajor 的 GCCause 分支</text>
+
+            <path d="M280,120 C320,120 320,120 574,116" fill="none" class="svg-stroke-muted" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <polygon points="579,116 570,111 570,121" class="svg-muted"/>
+            <path d="M280,290 C400,290 430,250 574,250" fill="none" class="svg-stroke-muted" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <polygon points="579,250 570,245 570,255" class="svg-muted"/>
+            <path d="M550,130 C565,130 565,130 574,130" fill="none" class="svg-stroke-muted" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <path d="M550,260 C565,260 565,260 574,260" fill="none" class="svg-stroke-muted" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <polygon points="579,260 570,255 570,265" class="svg-muted"/>
+
+            <text x="30" y="392" font-size="10.6" class="svg-muted">注：Minor 与 Major 的触发原因集合不同；日志原文如「Minor Collection (Allocation Rate)」「Major Collection (Metadata GC Threshold)」。</text>
+            <text x="30" y="412" font-size="10.6" class="svg-muted">显式 GC 走同步路径（等待本次回收完成）；其余多为异步请求，由对应的 driver 线程排队执行。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-3</span>
+          <span>GC 触发全景：分配路径上的速率预测、占用率、主动与停滞是主角；元空间 / 显式请求等走 Major。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.4 ============ -->
+      <h2 id="s6-4"><span class="h-num">6.4</span><span class="h-text">逐行读懂真实 GC 日志</span></h2>
+
+      <p>下面三段日志来自真实运行的 <strong>JDK 21.0.1 分代 ZGC</strong>（<code>-Xlog:gc*</code> 输出）。先看一行日志由哪些片段组成：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 330" role="img" aria-label="一行 ZGC 日志的解剖：时间戳 2.278s、级别 info、标签 gc,phases、GC 编号 GC(0)、代前缀 Y:、阶段名 Pause Mark Start (Major)、耗时 0.014ms，分别用引线标注含义">
+            <rect x="30" y="120" width="92" height="46" rx="7" fill="#94a3b8" fill-opacity=".26"/>
+            <text x="76" y="148" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink2">[2.278s]</text>
+            <rect x="126" y="120" width="72" height="46" rx="7" fill="#94a3b8" fill-opacity=".16"/>
+            <text x="162" y="148" text-anchor="middle" font-size="11.5" class="svg-ink2">[info]</text>
+            <rect x="202" y="120" width="132" height="46" rx="7" fill="#94a3b8" fill-opacity=".22"/>
+            <text x="268" y="148" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink2">[gc,phases]</text>
+            <rect x="338" y="120" width="78" height="46" rx="7" fill="#2563eb" fill-opacity=".16"/>
+            <text x="377" y="148" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-blue">GC(0)</text>
+            <rect x="420" y="120" width="46" height="46" rx="7" fill="#7c3aed" fill-opacity=".18"/>
+            <text x="443" y="148" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-violet">Y:</text>
+            <rect x="470" y="120" width="262" height="46" rx="7" fill="#0d9488" fill-opacity=".16"/>
+            <text x="601" y="148" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-teal">Pause Mark Start (Major)</text>
+            <rect x="736" y="120" width="104" height="46" rx="7" fill="#d97706" fill-opacity=".18"/>
+            <text x="788" y="148" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-amber">0.014ms</text>
+
+            <line x1="76" y1="120" x2="76" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="76" y="32" text-anchor="middle" font-size="10.4" class="svg-ink2">时间戳：JVM 启动后秒数</text>
+            <line x1="268" y1="120" x2="268" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="268" y="32" text-anchor="middle" font-size="10.4" class="svg-ink2">标签集：由 -Xlog 过滤</text>
+            <line x1="601" y1="120" x2="601" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="601" y="32" text-anchor="middle" font-size="10.4" class="svg-ink2">阶段名（Pause 开头才是 STW）</text>
+
+            <line x1="162" y1="166" x2="162" y2="228" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="162" y="246" text-anchor="middle" font-size="10.4" class="svg-ink2">级别：info</text>
+            <line x1="377" y1="166" x2="377" y2="228" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="377" y="246" text-anchor="middle" font-size="10.4" class="svg-ink2">GC 编号：第 0 次 GC</text>
+            <polyline points="443,166 443,270 470,270" fill="none" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="478" y="274" font-size="10.4" class="svg-ink2">代前缀：Y: = Major 的年轻代阶段；O: = 老年代阶段；y: = Minor 周期</text>
+            <line x1="788" y1="166" x2="788" y2="228" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="788" y="246" text-anchor="middle" font-size="10.4" class="svg-ink2">耗时：14 µs</text>
+
+            <rect x="30" y="288" width="840" height="34" rx="9" class="svg-panel"/>
+            <text x="46" y="310" font-size="10.6" class="svg-ink2">记法：只看 Pause 行算停顿；Concurrent 行是并发阶段耗时。上例 <tspan font-weight="700">Pause Mark Start (Major)</tspan> 仅 0.014 ms，而紧随其后的 Concurrent Mark 29.516 ms 不是停顿。</text>
+            <rect x="30" y="16" width="840" height="1" fill="none"/>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-4</span>
+          <span>一行日志的解剖：时间戳 / 级别 / 标签 / GC 编号 / 代前缀 / 阶段名 / 耗时。只有 <code>Pause ...</code> 才是 STW。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>A. 启动日志：先确认「装的是什么配置」</h3>
+      <div class="codeblock"><code>[0.018s][info][gc,init] Initializing The Z Garbage Collector
+[0.018s][info][gc,init] Version: 21.0.1+12-jvmci-23.1-b19 (release)
+[0.018s][info][gc,init] NUMA Support: Disabled
+[0.018s][info][gc,init] CPUs: 16 total, 16 available
+[0.018s][info][gc,init] Memory: 64034M
+[0.018s][info][gc,init] Address Space Size: 393216M
+[0.018s][info][gc,init] Min Capacity: 8M
+[0.018s][info][gc,init] Initial Capacity: 1002M
+[0.018s][info][gc,init] Max Capacity: 24576M
+[0.018s][info][gc,init] Soft Max Capacity: 4096M
+[0.018s][info][gc,init] Medium Page Size: 32M
+[0.018s][info][gc,init] Pre-touch: Disabled
+[0.018s][info][gc,init] Uncommit: Enabled
+[0.019s][info][gc,init] Uncommit Delay: 16s
+[0.019s][info][gc,init] GC Workers for Old Generation: 4 (dynamic)
+[0.019s][info][gc,init] GC Workers for Young Generation: 4 (dynamic)</code></div>
+      <ul>
+        <li><code>Address Space Size: 393216M</code>（384 GB）是 ZGC 预留的地址空间，不是占用内存——它按虚拟内存与物理内存约 16:1 预留，用来保证堆能放下、旧页能复用。</li>
+        <li><code>Min / Initial / Max / Soft Max Capacity</code>：最小 / 初始 / 最大堆与软上限（本样例通过 <code>-XX:SoftMaxHeapSize</code> 与 <code>-Xms</code> 等参数配置）；<code>Uncommit Delay</code> 是未使用内存归还操作系统前的等待时间。</li>
+        <li><code>GC Workers for Young / Old Generation</code>：年轻代与老年代各有独立的 GC 工作线程池（动态调整）；<code>Medium Page Size: 32M</code> 与第 3 章的中页规则对应。</li>
+      </ul>
+
+      <h3>B. 一次 Major Collection：先 Y 段，后 O 段（真实节选）</h3>
+      <div class="codeblock"><code>[2.277s][info][gc          ] GC(0) Major Collection (Metadata GC Threshold)
+[2.277s][info][gc,task     ] GC(0) Using 1 Workers for Young Generation
+[2.278s][info][gc,phases   ] GC(0) Y: Pause Mark Start (Major) 0.014ms
+[2.307s][info][gc,phases   ] GC(0) Y: Concurrent Mark 29.516ms
+[2.307s][info][gc,phases   ] GC(0) Y: Pause Mark End 0.011ms
+[2.307s][info][gc,phases   ] GC(0) Y: Concurrent Mark Free 0.001ms
+[2.307s][info][gc,phases   ] GC(0) Y: Concurrent Reset Relocation Set 0.000ms
+[2.314s][info][gc,reloc    ] GC(0) Y: Using tenuring threshold: 1 (Computed)
+[2.316s][info][gc,phases   ] GC(0) Y: Concurrent Select Relocation Set 8.661ms
+[2.316s][info][gc,phases   ] GC(0) Y: Pause Relocate Start 0.007ms
+[2.328s][info][gc,phases   ] GC(0) Y: Concurrent Relocate 11.592ms
+...
+[2.328s][info][gc,reloc    ] GC(0) Y:                        Candidates     Selected     In-Place         Size        Empty    Relocated
+[2.328s][info][gc,reloc    ] GC(0) Y: Small Pages:                  138           94            0         276M          60M           9M
+[2.328s][info][gc,reloc    ] GC(0) Y: Medium Pages:                   1            0            0          32M           0M           0M
+[2.328s][info][gc,reloc    ] GC(0) Y: Large Pages:                    0            0            0           0M           0M           0M
+[2.328s][info][gc,reloc    ] GC(0) Y: Forwarding Usage: 3M
+[2.328s][info][gc,reloc    ] GC(0) Y: Age Table:
+[2.328s][info][gc,reloc    ] GC(0) Y:                    Live             Garbage             Small              Medium             Large
+[2.328s][info][gc,reloc    ] GC(0) Y: Eden              31M (0%)          276M (1%)         138 / 94             1 / 0              0 / 0
+[2.328s][info][gc,phases   ] GC(0) O: Old Generation
+[2.329s][info][gc,phases   ] GC(0) O: Concurrent Mark 0.481ms
+[2.329s][info][gc,phases   ] GC(0) O: Pause Mark End 0.011ms
+[2.329s][info][gc,phases   ] GC(0) O: Concurrent Mark Free 0.015ms
+[2.336s][info][gc,phases   ] GC(0) O: Concurrent Process Non-Strong 6.982ms
+[2.336s][info][gc,phases   ] GC(0) O: Concurrent Reset Relocation Set 0.000ms
+[2.337s][info][gc,phases   ] GC(0) O: Concurrent Select Relocation Set 1.625ms
+[2.350s][info][gc,phases   ] GC(0) O: Concurrent Remap Roots 12.458ms
+[2.350s][info][gc,phases   ] GC(0) O: Pause Relocate Start 0.009ms
+[2.350s][info][gc,phases   ] GC(0) O: Concurrent Relocate 0.165ms</code></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>日志字段 / 行</th><th>怎么读</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>Major Collection (Metadata GC Threshold)</code></td><td>第 0 次 GC 是 Major，触发原因是元空间阈值。后面 <code>Using 1 Workers for Young Generation</code> 表示这轮年轻代阶段只用了 1 个 GC 工作线程。</td></tr>
+            <tr><td><code>Y: Pause Mark Start (Major) 0.014ms</code></td><td>Major 的年轻代阶段开始：这是一次 STW，仅 14 µs。<code>(Major)</code> 表示它还要负责把根传给老年代标记。</td></tr>
+            <tr><td><code>Y: Concurrent Mark 29.516ms</code></td><td>并发标记，29.5 ms 是并发耗时，<strong>不是停顿</strong>。</td></tr>
+            <tr><td><code>Pause Mark End</code> / <code>Pause Relocate Start</code></td><td>本轮的另外两个 STW：0.011 ms、0.007 ms，都是几十 µs 量级。</td></tr>
+            <tr><td><code>Using tenuring threshold: 1 (Computed)</code></td><td>系统自动算出的晋升阈值：对象存活到第几岁后晋升老年代（这里为 1）。</td></tr>
+            <tr><td><code>Concurrent Select Relocation Set 8.661ms</code></td><td>选择疏散页与计算阈值，属于并发准备阶段。</td></tr>
+            <tr><td><code>Y: Concurrent Relocate 11.592ms</code></td><td>并发复制存活对象并登记转发表，不是停顿。</td></tr>
+            <tr><td><code>Small Pages: Candidates 138 / Selected 94 / In-Place 0 / Size 276M / Empty 60M / Relocated 9M</code></td><td>Region 的搬迁统计：138 个小页候选、选中 94 个、其中 0 个原地重定位、页总大小 276 MB、搬空释放 60 MB、本次实际搬迁存活对象仅 9 MB。</td></tr>
+            <tr><td><code>Forwarding Usage: 3M</code></td><td>转发表（页侧元数据）占用的内存，3 MB。</td></tr>
+            <tr><td><code>Age Table: Eden … Live 31M / Garbage 276M</code></td><td>按年龄统计的存活与垃圾字节、各尺寸页的候选 / 选中页数。Eden 行对应年龄为 0 的页（本轮新分配、还没经历过年轻代回收的对象）：只活了 31 MB，垃圾 276 MB——典型的「朝生夕灭」。</td></tr>
+            <tr><td><code>O: Concurrent Process Non-Strong 6.982ms</code></td><td>只有老年代阶段才做非强引用（软 / 弱 / 虚引用、cleaner 等）处理。</td></tr>
+            <tr><td><code>O: Concurrent Remap Roots 12.458ms</code></td><td>老年代阶段顺带把仍带旧颜色的根引用 remap 掉（第 5 章的「下一轮顺带 remap」）。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>C. 日志里其他常见汇总行</h3>
+      <ul>
+        <li><code>Allocation Stalls: 0  0  0  0</code>：在 Mark Start / Mark End / Relocate Start / Relocate End 四个时间点统计到的分配停滞次数。持续非零说明 GC 追不上分配（第 9 章排查）。</li>
+        <li><code>Load: 1.94 (12%) / 2.09 (13%) / 2.42 (15%)</code>：系统负载均值。</li>
+        <li><code>MMU: 2ms/99.3%, 5ms/99.7%, 10ms/99.8%, …</code>：<strong>MMU（Minimum Mutator Utilization，最小应用线程利用率）</strong>——在 2 ms、5 ms、10 ms… 这些时间窗口内，应用线程真正可运行的时间占比（越接近 100% 越好）。MMU 下降通常意味着 GC 暂停 / 同步影响了应用吞吐。</li>
+        <li><code>Mark Stack Usage: 32M</code> / <code>NMethods</code> / <code>Metaspace</code>：标记栈、已注册本机方法、元空间用量。</li>
+        <li><code>Young Generation Statistics</code> 表：在 Mark Start / Mark End / Relocate Start / Relocate End 四个时刻分别记录 Used / Live / Garbage / Allocated。比如样例里 Allocated 从 2M 涨到 8M——标记期间新分配的对象也算进 Used，但不参与本轮疏散。</li>
+      </ul>
+
+      <h3>D. 一次 Minor Collection（真实节选）</h3>
+      <div class="codeblock"><code>[61.675s][info][gc        ] GC(10) Minor Collection (Allocation Rate)
+[61.675s][info][gc,task  ] GC(10) Using 4 Workers for Young Generation
+[61.675s][info][gc,phases] GC(10) y: Young Generation
+[61.675s][info][gc,phases] GC(10) y: Pause Mark Start 0.014ms
+[61.693s][info][gc,phases] GC(10) y: Concurrent Mark 17.413ms
+...
+GC(99) Minor Collection (Allocation Rate) 3566M(15%)->3350M(14%) 0.203s</code></div>
+      <ul>
+        <li>Minor 周期用<strong>小写 <code>y:</code></strong> 前缀；Major 里的年轻代用大写 <code>Y:</code>、老年代用 <code>O:</code>——这是区分两类周期最快的线索。</li>
+        <li>汇总行末尾的 <code>3566M(15%)-&gt;3350M(14%) 0.203s</code>：回收前后堆占用从 3566 MB（占最大堆 15%）降到 3350 MB（14%），整个 Minor 周期历时 0.203 秒（其中大部分是并发阶段，不是停顿）。</li>
+      </ul>
+
+      <div class="callout key">
+        <span class="c-label">推荐日志参数</span>
+        <div class="codeblock" style="margin:.6em 0 .2em;"><code>-Xlog:gc*:file=gc.log:time,uptime,level,tags
+# 想细看阶段耗时（含各子阶段）：
+-Xlog:gc*,gc+phases=debug:file=gc.log:time,level,tags</code></div>
+        <p style="margin-top:.6em;">第一行按统一日志格式输出全部 gc 标签日志；需要逐阶段拆分时把 <code>gc+phases</code> 调到 debug 级别。</p>
+      </div>
+
+      <!-- ============ 6.5 ============ -->
+      <h2 id="s6-5"><span class="h-num">6.5</span><span class="h-text">JFR 与延迟来源全景：STW 之外还有三只手</span></h2>
+
+      <p>官方口径的「停顿 &lt;1ms」只统计 STW。但在生产上吃掉 p999 的，往往还有不在 Pause 行里的东西。用 JFR 观测 ZGC 时，下面几个事件最有用（事件名取自 OpenJDK <code>metadata.xml</code>，前缀默认 <code>jdk.</code>）：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>JFR 事件</th><th>记录什么</th><th>怎么用</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>GCPhasePause</code></td><td>各 STW 暂停阶段</td><td>看 Pause 的分布与最大值；正常应远低于 1ms</td></tr>
+            <tr><td><code>ZAllocationStall</code></td><td>分配线程等待内存的时间（含页类型、大小）</td><td><strong>最该盯的指标</strong>：非零即说明 GC 追不上分配 / CPU 不足</td></tr>
+            <tr><td><code>ZYoungGarbageCollection</code></td><td>年轻代回收事件，含 <code>tenuringThreshold</code></td><td>对照日志 <code>Using tenuring threshold</code></td></tr>
+            <tr><td><code>ZOldGarbageCollection</code></td><td>老年代回收事件</td><td>看 Major / Old 回收的频次</td></tr>
+            <tr><td><code>ZPageAllocation</code></td><td>页分配事件</td><td>看堆压力与分配页来源</td></tr>
+            <tr><td><code>ZRelocationSet</code> / <code>ZRelocationSetGroup</code></td><td>疏散集与分组信息</td><td>看每轮选了多少页、选中类型</td></tr>
+            <tr><td><code>ZUncommit</code></td><td>内存归还操作系统事件</td><td>排查周期性「内存下降」带来的延迟</td></tr>
+            <tr><td><code>ZThreadPhase</code> / <code>ZStatisticsCounter</code> / <code>ZStatisticsSampler</code></td><td>GC 线程阶段、ZGC 统计计数器与采样</td><td>深度分析并发阶段与内部统计</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>开启示例：<code>-XX:StartFlightRecording=filename=zgc.jfr,settings=profile</code>，然后用 JDK Mission Control 或 <code>jfr print</code> 查看。<code>profile</code> 配置开销通常低于 2%，<code>default</code> 低于 1%。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 400" role="img" aria-label="ZGC 延迟来源全景：一次请求时间线上可能有微秒级 STW 暂停、屏障慢路径、allocation stall 大块阻塞与其他 safepoint；底部四张卡片分别给出观察证据">
+            <text x="30" y="30" font-size="12" font-weight="800" class="svg-ink">一次请求的耗时（业务线程视角）：GC 造成的延迟不只有 STW</text>
+            <rect x="30" y="44" width="840" height="36" rx="8" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".35"/>
+            <rect x="120" y="44" width="4" height="36" fill="#ef4444"/>
+            <rect x="300" y="44" width="4" height="36" fill="#ef4444"/>
+            <rect x="410" y="44" width="8" height="36" fill="#f59e0b"/>
+            <rect x="540" y="44" width="4" height="36" fill="#ef4444"/>
+            <rect x="640" y="44" width="7" height="36" fill="#7c3aed"/>
+            <rect x="720" y="44" width="76" height="36" fill="#ef4444" fill-opacity=".85"/>
+            <text x="758" y="67" text-anchor="middle" font-size="10" font-weight="700" fill="#ffffff">stall</text>
+
+            <rect x="54" y="96" width="12" height="12" rx="3" fill="#ef4444"/>
+            <text x="72" y="107" font-size="10.4" class="svg-ink2">STW 暂停（µs 级）</text>
+            <rect x="254" y="96" width="12" height="12" rx="3" fill="#f59e0b"/>
+            <text x="272" y="107" font-size="10.4" class="svg-ink2">Load 屏障慢路径（单次 µs 级）</text>
+            <rect x="514" y="96" width="12" height="12" rx="3" fill="#7c3aed"/>
+            <text x="532" y="107" font-size="10.4" class="svg-ink2">其他 safepoint（去优化 / JVMTI / JFR）</text>
+            <rect x="716" y="96" width="12" height="12" rx="3" fill="#ef4444" fill-opacity=".8"/>
+            <text x="734" y="107" font-size="10.4" class="svg-ink2">Allocation Stall（ms 级+）</text>
+
+            <rect x="30" y="130" width="200" height="176" rx="12" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="44" y="156" font-size="11.6" font-weight="800" class="svg-red">① STW 暂停</text>
+            <text x="44" y="182" font-size="10.2" class="svg-ink2">Pause Mark Start / Mark End /</text>
+            <text x="44" y="198" font-size="10.2" class="svg-ink2">Pause Relocate Start</text>
+            <text x="44" y="224" font-size="10.2" class="svg-ink2">量级：几十 µs，与堆大小无关</text>
+            <text x="44" y="250" font-size="10.2" class="svg-ink2">看：日志 Pause 行 /</text>
+            <text x="44" y="266" font-size="10.2" class="svg-ink2">JFR jdk.GCPhasePause</text>
+            <text x="44" y="292" font-size="9.8" class="svg-muted">（部分版本老年代另有极短的 Pause Verify）</text>
+
+            <rect x="245" y="130" width="200" height="176" rx="12" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="259" y="156" font-size="11.6" font-weight="800" class="svg-amber">② 屏障慢路径</text>
+            <text x="259" y="182" font-size="10.2" class="svg-ink2">撞上坏颜色的业务线程自己执行：</text>
+            <text x="259" y="198" font-size="10.2" class="svg-ink2">去色 / 查转发表 / CAS 自愈</text>
+            <text x="259" y="224" font-size="10.2" class="svg-ink2">不在 pause 统计里；拉高单次访问</text>
+            <text x="259" y="240" font-size="10.2" class="svg-ink2">与 p999 尾延迟</text>
+            <text x="259" y="266" font-size="10.2" class="svg-ink2">看：JFR 方法采样 / ZThreadPhase</text>
+            <text x="259" y="292" font-size="9.8" class="svg-muted">（写屏障缓冲满也会进慢路径）</text>
+
+            <rect x="460" y="130" width="200" height="176" rx="12" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="474" y="156" font-size="11.6" font-weight="800" class="svg-red">③ Allocation Stall</text>
+            <text x="474" y="182" font-size="10.2" class="svg-ink2">分配线程等不到内存而阻塞</text>
+            <text x="474" y="204" font-size="10.2" class="svg-ink2">成因：CPU 不足 / 分配速率过高 /</text>
+            <text x="474" y="220" font-size="10.2" class="svg-ink2">堆太小 / GC 线程被饿</text>
+            <text x="474" y="246" font-size="10.2" class="svg-ink2">看：日志 Allocation Stalls 行 /</text>
+            <text x="474" y="262" font-size="10.2" class="svg-ink2">JFR jdk.ZAllocationStall</text>
+            <text x="474" y="292" font-size="9.8" class="svg-muted">（非零就要查，见第 9 章）</text>
+
+            <rect x="675" y="130" width="195" height="176" rx="12" fill="#7c3aed" fill-opacity=".07" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="689" y="156" font-size="11.6" font-weight="800" class="svg-violet">④ 其他 safepoint</text>
+            <text x="689" y="182" font-size="10.2" class="svg-ink2">JIT 去优化、JVMTI、JFR、</text>
+            <text x="689" y="198" font-size="10.2" class="svg-ink2">锁撤销等也会停世界</text>
+            <text x="689" y="224" font-size="10.2" class="svg-ink2">与 GC 无关，但同样拉高尾延迟</text>
+            <text x="689" y="250" font-size="10.2" class="svg-ink2">看：JFR SafepointBegin 以及</text>
+            <text x="689" y="266" font-size="10.2" class="svg-ink2">GCPhasePause 之外的暂停</text>
+
+            <rect x="30" y="330" width="840" height="52" rx="10" class="svg-panel"/>
+            <text x="46" y="352" font-size="10.8" class="svg-ink2">排障顺序：先分清延迟来自哪一类 —— 只盯 STW 时长，会漏掉屏障慢路径与 allocation stall 这两只「隐形的手」。</text>
+            <text x="46" y="371" font-size="10.8" class="svg-ink2">ZGC 把「停顿」压到几十 µs，但不等于「尾延迟 = 0」：慢路径、stall、safepoint 同步、内存带宽与 CPU 竞争都在别处记账。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-5</span>
+          <span>延迟来源全景：STW 只是第一类；屏障慢路径、Allocation Stall 与其他 safepoint 同样会拉高 p999。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.6 ============ -->
+      <h2 id="s6-6"><span class="h-num">6.6</span><span class="h-text">一张表把全周期串起来</span></h2>
+
+      <p>把第 3–5 章的「颜色」与第 6 章的「阶段」对齐，可以得到下面这张总表（以年轻代的一次回收为例；老年代同理，只是多了非强引用处理与根 remap）：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>时刻</th><th>发生什么（状态翻转）</th><th>读屏障（Load）视角</th><th>写屏障（Store）视角</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>周期开始前</td>
+              <td>上一轮 Remapped 色仍是 load-good</td>
+              <td>旧引用全部快路径</td>
+              <td>旧颜色仍有效（属于上一轮周期，尚未开始新周期记账）</td>
+            </tr>
+            <tr>
+              <td><strong>Pause Mark Start</strong>（STW）</td>
+              <td>翻到本轮<b>标记色</b>；置标记阶段标志；原子交换记忆集位图</td>
+              <td>所有引用变「坏」→ 首次被读到就走慢路径修复 + 重着色（不标记）</td>
+              <td>开始过滤：旧值本轮未标记 → 进缓冲做 SATB；写入老年代字段 → 地址记入记忆集</td>
+            </tr>
+            <tr>
+              <td>Concurrent Mark</td>
+              <td>GC 线程并发标记；应用线程照常读写</td>
+              <td>慢路径只修复颜色（不查转发表，除非对象地址也过期）</td>
+              <td>SATB 与记忆集的主要工作窗口</td>
+            </tr>
+            <tr>
+              <td><strong>Pause Mark End</strong>（STW）</td>
+              <td>收尾标记；统计各页存活量</td>
+              <td>—</td>
+              <td>—</td>
+            </tr>
+            <tr>
+              <td>Concurrent Prepare</td>
+              <td>Mark Free；选择疏散集；计算 tenuring threshold</td>
+              <td>—</td>
+              <td>—</td>
+            </tr>
+            <tr>
+              <td><strong>Pause Relocate Start</strong>（STW）</td>
+              <td>翻到本轮 <b>Remapped 色</b>；安装转发表</td>
+              <td>全堆旧引用变坏：指向疏散集的查转发表修正 + CAS 自愈，其余只需重着色</td>
+              <td>写入照常进行；新值染 store-good 色</td>
+            </tr>
+            <tr>
+              <td>Concurrent Relocate</td>
+              <td>GC 线程复制存活对象、登记转发表、释放空页</td>
+              <td>应用线程撞到旧地址时自愈；没被读到的留到下一轮</td>
+              <td>正常写入；新值染 store-good 色</td>
+            </tr>
+            <tr>
+              <td>下一轮标记</td>
+              <td>顺带 remap 剩余旧引用；随后释放上一轮转发信息</td>
+              <td>剩余旧颜色引用被标记遍历顺带修复</td>
+              <td>新一轮 SATB / 记忆集开始</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">记住「两次翻色」</span>
+        <p><code>Pause Mark Start</code> 翻到标记色，<code>Pause Relocate Start</code> 翻到 Remapped 色。每次翻色都让全堆旧颜色同时过期，修复交给读屏障按需自愈；两处都是 O(1) 级操作，所以日志里这两个 Pause 只有几到几十微秒。理解这一点，你就能自己解释为什么「暂停与堆大小无关」。</p>
+      </div>
+
+      <!-- ============ 6.7 ============ -->
+      <h2 id="s6-7"><span class="h-num">6.7</span><span class="h-text">小结</span></h2>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>两类周期：</strong>Minor（<code>y:</code> 前缀，只收年轻代，频繁）与 Major（<code>Y:</code> 年轻代阶段 + <code>O:</code> 老年代阶段，含非强引用处理与根 remap）；Major 的 <code>Pause Mark Start (Major)</code> 表示年轻代收集要为老年代标记传递根；Minor 与 Major 可由独立 driver 并发执行。</li>
+          <li><strong>三暂停三并发：</strong>Pause Mark Start（翻标记色）→ Concurrent Mark → Pause Mark End → Concurrent Prepare（Mark Free / 选区 / tenuring）→ Pause Relocate Start（翻 Remapped 色、装转发表）→ Concurrent Relocate；懒 remap 在下一轮顺带完成。</li>
+          <li><strong>触发原因：</strong>Allocation Rate（最常见）、High Usage、Proactive、Timer、Allocation Stall 触发 Minor / Major；Metadata / CodeCache 阈值与 System.gc()、堆转储、JVMTI 等触发 Major（显式 GC 同步并先 preclean）。</li>
+          <li><strong>读日志：</strong>只有 <code>Pause ...</code> 行是 STW（几十 µs 量级）；<code>Concurrent ...</code> 是并发耗时不是停顿；<code>Allocation Stalls</code> 行、<code>MMU</code>、<code>Relocation</code> 表、<code>Age Table</code>、<code>Forwarding Usage</code> 是最有用的几个数字。</li>
+          <li><strong>JFR：</strong><code>GCPhasePause</code> 看 STW；<code>ZAllocationStall</code> 看分配停滞；<code>ZYoungGarbageCollection</code> / <code>ZOldGarbageCollection</code> 看两类回收；尾延迟尖刺还可能是屏障慢路径或其他 safepoint 造成的。</li>
+        </ol>
+      </section>
+
+      <h2 id="s6-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么 Major Collection 的年轻代阶段日志显示 Pause Mark Start (Major)？它和 Minor 的 Pause Mark Start 有何不同？</summary>
+          <div class="answer">
+            <p>因为这次年轻代收集属于一次 Major 回收：除了回收年轻代本身，还要把年轻代中指向老年代的引用作为老年代标记的根传递过去（young→old 引用不做记忆集，靠这次顺带收集来发现），并在暂停里完成与老年代标记相关的状态切换。普通 Minor 的 <code>Pause Mark Start</code> 只服务年轻代回收，不涉及老年代。日志前缀 <code>Y:</code>（大写）即表示 Major 里的年轻代阶段。</p>
+          </div>
+        </details>
+        <details>
+          <summary>日志里 Concurrent Relocate 1080ms，能说明发生了 1 秒的停顿吗？为什么？</summary>
+          <div class="answer">
+            <p>不能。以 <code>Concurrent</code> 开头的阶段都是与业务线程并发执行的，这 1080 ms 里应用线程照常运行（可能会与并发 GC 线程争抢 CPU 和内存带宽，表现为吞吐或尾延迟变化，但不是 STW）。要衡量停顿，只看 <code>Pause ...</code> 行（如 <code>Pause Mark Start</code>、<code>Pause Mark End</code>、<code>Pause Relocate Start</code>，以及老年代的 <code>Pause Verify</code>）；要评估整体影响，还要看 Allocation Stalls、MMU、CPU 使用率以及 JFR 的 GCPhasePause / ZAllocationStall。</p>
+          </div>
+        </details>
+        <details>
+          <summary>线上接口 p999 延迟有尖刺，但 GC 日志里所有 Pause 行都不超过 100 µs。还可能是 ZGC 的原因吗？</summary>
+          <div class="answer">
+            <p>可能是，也可能不是，要分清四类来源：① 屏障慢路径——业务线程撞上坏颜色（标记 / 重定位刚开始时最集中）时自己在 C++ 里查转发表、做 CAS，这不在 Pause 统计里，但在请求延迟里；② Allocation Stall——看日志 <code>Allocation Stalls</code> 行是否非零或 JFR <code>jdk.ZAllocationStall</code>；③ 非 GC 的 safepoint（JIT 去优化、JVMTI、JFR、锁撤销等）同样会停世界，用 JFR 的 Safepoint 事件对照；④ 与 GC 无关的业务 / IO / 锁竞争。建议开启 JFR（profile 配置）把 GCPhasePause、ZAllocationStall、Safepoint 事件与请求延迟时间线对齐再看。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch05.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 5 章　并发重定位：边跑边搬家的艺术</span>
+      </a>
+      <span class="nav-card next disabled" aria-disabled="true">
+        <span class="dir">下一章 · 待生成 →</span>
+        <span class="t">第 7 章　分代 ZGC（JDK 21+）：一次大升级</span>
+      </span>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 2 篇 · 第 6 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

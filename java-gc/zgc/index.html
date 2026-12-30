@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>导读 · ZGC 知识梳理</title>
+<meta name="description" content="ZGC 知识梳理（图解版）：从 GC 停顿的根源讲起，系统拆解染色指针、读屏障、并发标记与并发重定位、分代 ZGC 与调优实践。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html" class="active" aria-current="page">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<!-- ======================= HERO ======================= -->
+<section class="hero">
+  <div class="hero-grid">
+    <div class="hero-copy">
+      <div class="eyebrow">ZGC 知识梳理 · 图解版</div>
+      <h1>把停顿关进微秒里：<br><span class="grad">ZGC 全景解读</span></h1>
+      <p class="hero-lead">
+        从「为什么 GC 会让世界停下来」讲起，一步步拆开染色指针、读屏障、并发标记与并发重定位，
+        再落到分代 ZGC、选型对比与调优排障。全书 4 篇 10 章，配手绘 SVG 图解，纯本地离线可读。
+      </p>
+      <div class="btn-row">
+        <a class="btn btn-primary" href="ch01.html">开始阅读 · 第 1 章
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </a>
+        <a class="btn btn-ghost" href="#toc">查看全书目录</a>
+      </div>
+      <div class="meta-row">
+        <span class="chip chip-blue">基准：JDK 25 LTS / JDK 27</span>
+        <span class="chip chip-teal">4 篇 · 10 章</span>
+        <span class="chip chip-violet">手绘 SVG 图解</span>
+        <span class="chip chip-amber">已生成：第 1 篇 + 第 2 篇（原理）</span>
+      </div>
+    </div>
+
+    <div class="hero-visual">
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 880 296" role="img" aria-label="G1 与 ZGC 停顿对比示意图：G1 有若干几十到上百毫秒的 STW 停顿，ZGC 只有微秒级停顿，其余时间并发回收">
+            <!-- top badge -->
+            <rect x="14" y="12" width="190" height="30" rx="15" class="svg-panel"/>
+            <text x="109" y="32" text-anchor="middle" font-size="14.5" font-weight="700" class="svg-teal">停顿与堆大小无关</text>
+
+            <!-- G1 row -->
+            <text x="20" y="92" font-size="30" font-weight="800" class="svg-ink">G1</text>
+            <text x="20" y="116" font-size="15" class="svg-muted">停顿 10–200 ms 级</text>
+            <rect x="160" y="60" width="700" height="52" rx="10" class="svg-panel"/>
+            <text x="510" y="93" text-anchor="middle" font-size="17" class="svg-muted">应用线程在运行</text>
+            <rect x="200" y="42" width="20" height="70" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="360" y="32" width="34" height="80" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="560" y="44" width="18" height="68" rx="4" fill="#ef4444" opacity=".92"/>
+            <rect x="700" y="28" width="40" height="84" rx="4" fill="#ef4444" opacity=".92"/>
+            <text x="720" y="21" text-anchor="middle" font-size="15" font-weight="700" class="svg-red">STW</text>
+
+            <!-- ZGC row -->
+            <text x="20" y="198" font-size="30" font-weight="800" class="svg-ink">ZGC</text>
+            <text x="20" y="222" font-size="15" class="svg-muted">停顿 &lt; 1 ms（几十 µs）</text>
+            <rect x="160" y="168" width="700" height="52" rx="10" fill="#0d9488" opacity=".16" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="510" y="201" text-anchor="middle" font-size="17" class="svg-ink">并发标记 · 并发重定位 · 引用处理（与业务线程同时运行）</text>
+            <rect x="222" y="160" width="4" height="60" rx="2" fill="#ef4444"/>
+            <rect x="402" y="160" width="4" height="60" rx="2" fill="#ef4444"/>
+            <rect x="582" y="160" width="4" height="60" rx="2" fill="#ef4444"/>
+            <rect x="762" y="160" width="4" height="60" rx="2" fill="#ef4444"/>
+            <text x="236" y="145" font-size="15" font-weight="700" class="svg-red">STW 仅几十 µs</text>
+            <line x1="230" y1="151" x2="225" y2="159" class="svg-stroke-red" stroke-width="1.4"/>
+
+            <!-- axis -->
+            <line x1="160" y1="244" x2="836" y2="244" class="svg-line" stroke-width="1.5"/>
+            <polygon points="846,244 836,239.5 836,248.5" class="svg-muted"/>
+            <text x="852" y="249" font-size="14" class="svg-muted">时间</text>
+
+            <!-- legend -->
+            <rect x="160" y="267" width="14" height="14" rx="3" fill="#ef4444"/>
+            <text x="182" y="280" font-size="15" class="svg-ink2">STW 暂停：所有应用线程停下</text>
+            <rect x="448" y="267" width="14" height="14" rx="3" fill="#0d9488" opacity=".55"/>
+            <text x="470" y="280" font-size="15" class="svg-ink2">并发阶段：GC 与业务线程同时运行</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 0-1</span>
+          <span>同一段时间线上，G1 与 ZGC 的停顿对比（示意图，非按比例）：ZGC 把重活放进并发阶段，暂停只剩微秒级同步。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= 为什么读 ======================= -->
+<section class="section" id="why">
+  <div class="section-head">
+    <h2 class="section-title"><span class="s-num">WHY</span>这本小册解决三个问题</h2>
+    <p class="section-sub">不堆术语，按「先有痛点 → 再看机制 → 最后落地」的顺序推进。</p>
+  </div>
+  <div class="grid-3">
+    <div class="mini-card">
+      <span class="card-k">01 · 看懂停顿</span>
+      <h4>GC 为什么会暂停世界？</h4>
+      <p>一次停顿的时间到底花在哪？G1 的 200ms 为什么只是软目标？堆从 16GB 涨到 128GB 后，停顿为什么会失控？</p>
+    </div>
+    <div class="mini-card">
+      <span class="card-k">02 · 看懂 ZGC</span>
+      <h4>亚毫秒停顿是怎么做到的？</h4>
+      <p>染色指针、读/写屏障、重定位与自愈——三把钥匙如何配合；分代 ZGC（JDK 21+）又改了什么、为什么能逼近 G1 的吞吐。</p>
+    </div>
+    <div class="mini-card">
+      <span class="card-k">03 · 用对 ZGC</span>
+      <h4>什么时候值得切、怎么调？</h4>
+      <p>和 G1、Shenandoah、Parallel 怎么选？参数怎么配、GC 日志与 JFR 怎么看、allocation stall 出现时怎么办？</p>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= 阅读路线 ======================= -->
+<section class="section" id="routes">
+  <div class="section-head">
+    <h2 class="section-title"><span class="s-num">ROUTES</span>三条阅读路线</h2>
+    <p class="section-sub">按你的时间和目的挑一条，不必从头读到尾。</p>
+  </div>
+  <div class="routes">
+    <div class="route-card">
+      <span class="route-tag a">路线 A · 速览</span>
+      <h4>30 分钟建立全局观</h4>
+      <div class="route-time">约 30 分钟 · 第一次接触 ZGC</div>
+      <p><strong>读：</strong>导读 → 第 1 章 → 第 2 章 → 第 6 章（周期总览与日志，已可读）→ 第 8 章选型对比（待生成）。</p>
+      <p><strong>目标：</strong>能向同事讲清楚 ZGC 是什么、解决什么问题、什么时候值得切换。</p>
+    </div>
+    <div class="route-card">
+      <span class="route-tag b">路线 B · 精读</span>
+      <h4>逐章吃透原理与实践</h4>
+      <div class="route-time">约 3–4 小时 · 系统学习</div>
+      <p><strong>读：</strong>按 1 → 10 章顺序（目前 1–6 章已发布）。第 2 篇（第 3–6 章）是原理核心，建议边读边自己画出读屏障与写屏障的快慢路径。</p>
+      <p><strong>目标：</strong>每章读完对照要点回顾与思考题，确认自己真的理解了因果链。</p>
+    </div>
+    <div class="route-card">
+      <span class="route-tag c">路线 C · 实战</span>
+      <h4>面向选型、调优与排障</h4>
+      <div class="route-time">按需跳读 · 已有线上服务</div>
+      <p><strong>读：</strong>第 8、9 章（待生成）是选型与调优主场；现在可先读第 6 章（真实日志、JFR 事件、延迟来源全景），遇到不懂的名词回查第 3–5 章。</p>
+      <p><strong>目标：</strong>能对照第 9 章的检查清单，给服务做一轮 G1 / ZGC 的 A/B 压测。</p>
+    </div>
+  </div>
+  <div class="callout note">
+    <span class="c-label">当前进度</span>
+    <p>本册已生成：<strong>导读 + 第 1 篇（第 1–2 章）+ 第 2 篇 · 原理（第 3–6 章）</strong>。第 3 篇（第 7–8 章）与第 4 篇（第 9–10 章）已列入下方目录，标注「待生成」的章节暂不可点开，会按同一大纲续写；路线中涉及第 7–10 章的部分请等后续章节生成后再读。</p>
+  </div>
+</section>
+
+<!-- ======================= 原理篇导读 ======================= -->
+<section class="section" id="principles">
+  <div class="section-head">
+    <h2 class="section-title"><span class="s-num">PART 2</span>第 2 篇 · 原理怎么读</h2>
+    <p class="section-sub">第 3–6 章是一条单线：先有指针与堆（3）→ 才能读懂标记（4）→ 再读懂搬家（5）→ 最后拼回完整周期与日志（6）。</p>
+  </div>
+  <div class="grid-2">
+    <div class="mini-card">
+      <span class="card-k">第 3 章 · 地基（配图 5 张）</span>
+      <h4>堆布局、Region 与染色指针</h4>
+      <p>先回答「状态放哪、怎么一眼看出来」：Region 三种尺寸与分代身份；对象头为何保持干净；染色指针的两种形态与单代 / 分代两套位布局；good / bad 翻转为什么是 O(1)。</p>
+      <p><strong>读完应能回答：</strong>为什么翻转一次颜色就能让全堆旧引用同时过期？为什么标记颜色要偶 / 奇轮换？</p>
+    </div>
+    <div class="mini-card">
+      <span class="card-k">第 4 章 · 并发标记（配图 4 张）</span>
+      <h4>让应用线程和 GC 一起找垃圾</h4>
+      <p>三色标记的两种危险交错；分代 ZGC 把标记从读屏障挪到写屏障（SATB + 记忆集）；三类屏障各看哪些位；「为什么不会漏标」的反证；快慢路径伪代码。</p>
+      <p><strong>读完应能回答：</strong>读屏障不标记为什么也不漏标？为什么说「读:写 ≈ 4:1」决定了屏障分工？</p>
+    </div>
+    <div class="mini-card">
+      <span class="card-k">第 5 章 · 并发重定位（配图 4 张）</span>
+      <h4>边跑边搬家的艺术</h4>
+      <p>为什么按页疏散、哪些页「原地老化」；转发表为什么不写进对象头、旧页为何能立即复用；并发复制 → 读屏障按需自愈 → 下一轮 remap；读屏障慢路径完整决策流程图。</p>
+      <p><strong>读完应能回答：</strong>应用线程读到旧地址时的每一步发生什么？Pause Relocate Start 为什么只有几十微秒？</p>
+    </div>
+    <div class="mini-card">
+      <span class="card-k">第 6 章 · 完整周期（配图 5 张）</span>
+      <h4>时间线、触发时机与真实日志</h4>
+      <p>Minor 与 Major（Y 段 + O 段）；三暂停三并发与官方阶段名；触发原因清单；JDK 21 真实 GC 日志逐行解剖；JFR 事件；STW 之外的延迟来源全景。</p>
+      <p><strong>读完应能回答：</strong>Concurrent Relocate 1080ms 算停顿吗？Pause 都很短但 p999 有尖刺，还可能是什么？</p>
+    </div>
+  </div>
+  <div class="callout key">
+    <span class="c-label">读完原理篇，用这 8 个问题自检「判断力」</span>
+    <ol>
+      <li>为什么 Pause Mark Start 只需几十微秒，而标记几百万对象却不用停？</li>
+      <li>为什么分代 ZGC 的读屏障只负责「去色 + 修复」，标记却放在写屏障里？</li>
+      <li>指针里已经有标记位了，为什么还需要页级 live map？</li>
+      <li>为什么每轮标记要靠「偶 / 奇」两套颜色轮换？</li>
+      <li>对象搬走后，应用线程读到旧引用时完整经历哪几步？哪一步可能失败？</li>
+      <li>为什么 ZGC 的转发表让旧页可以立刻复用，而其他 GC 的旧页不行？</li>
+      <li>Minor 与 Major 的 <code>y:</code> / <code>Y:</code> / <code>O:</code> 前缀分别代表什么？哪些日志行才是 STW？</li>
+      <li>ZGC 的 STW 只有几十 µs，生产上还有哪三类延迟来源会拉高 p999？</li>
+    </ol>
+    <p>如果这 8 个问题都能不看笔记讲清楚，你已经具备「原理级判断力」——后面第 7–10 章的分代细节、横向对比与调优参数，都只是这些原理的推论。</p>
+  </div>
+</section>
+
+<!-- ======================= 全书目录 ======================= -->
+<section class="section" id="toc">
+  <div class="section-head">
+    <h2 class="section-title"><span class="s-num">CONTENTS</span>全书目录：4 篇 10 章</h2>
+    <p class="section-sub">从「为什么」到「怎么用」，每一章只解决一类问题。</p>
+  </div>
+  <div class="toc-groups">
+
+    <!-- 第 1 篇 -->
+    <div class="part-block">
+      <div class="part-label"><span class="pn">第 1 篇</span>为什么</div>
+      <a class="chapter-card" href="ch01.html">
+        <span class="cc-num">01</span>
+        <span class="cc-body">
+          <span class="cc-title">为什么需要 ZGC：GC 停顿的根源</span>
+          <span class="cc-desc">从 GC 的三件事讲起，弄明白 STW 停顿的来源、吞吐/延迟/内存三角，以及为什么传统收集器越堆大越慢。</span>
+        </span>
+        <span class="cc-status status-ok">可阅读</span>
+      </a>
+      <a class="chapter-card" href="ch02.html">
+        <span class="cc-num">02</span>
+        <span class="cc-body">
+          <span class="cc-title">ZGC 全景图与演进史：先建立正确的心智模型</span>
+          <span class="cc-desc">一张全景地图：一句话概括 ZGC、回收周期鸟瞰、JDK 11 → 27 演进时间线，以及六个核心名词。</span>
+        </span>
+        <span class="cc-status status-ok">可阅读</span>
+      </a>
+    </div>
+
+    <!-- 第 2 篇 -->
+    <div class="part-block">
+      <div class="part-label"><span class="pn">第 2 篇</span>原理 · 已生成</div>
+      <a class="chapter-card" href="ch03.html">
+        <span class="cc-num">03</span>
+        <span class="cc-body">
+          <span class="cc-title">地基：堆布局、Region 与染色指针</span>
+          <span class="cc-desc">ZGC 的堆：三种大小的 Region、对象头为什么不用来记 GC 状态、单代多映射与分代后的 16 位元数据布局、good / bad 翻转与「移动球门」。</span>
+        </span>
+        <span class="cc-status status-ok">可阅读</span>
+      </a>
+      <a class="chapter-card" href="ch04.html">
+        <span class="cc-num">04</span>
+        <span class="cc-body">
+          <span class="cc-title">并发标记：让应用线程和 GC 一起找垃圾</span>
+          <span class="cc-desc">三色标记与两种漏标危险、SATB、读 / 标记 / 写三类屏障的分工，以及「为什么不会漏标」的直觉证明与屏障快慢路径伪代码。</span>
+        </span>
+        <span class="cc-status status-ok">可阅读</span>
+      </a>
+      <a class="chapter-card" href="ch05.html">
+        <span class="cc-num">05</span>
+        <span class="cc-body">
+          <span class="cc-title">并发重定位：边跑边搬家的艺术</span>
+          <span class="cc-desc">疏散区选择与原地老化、页侧转发表为什么让旧页立即复用、并发复制 / 按需自愈 / 下一轮 remap，以及读屏障慢路径的完整决策流程。</span>
+        </span>
+        <span class="cc-status status-ok">可阅读</span>
+      </a>
+      <a class="chapter-card" href="ch06.html">
+        <span class="cc-num">06</span>
+        <span class="cc-body">
+          <span class="cc-title">一次完整的 ZGC 周期：时间线、触发与日志</span>
+          <span class="cc-desc">Minor 与 Major 周期、三暂停三并发、GC 触发原因、真实 GC 日志逐行解读、JFR 事件与延迟来源全景。</span>
+        </span>
+        <span class="cc-status status-ok">可阅读</span>
+      </a>
+    </div>
+
+    <!-- 第 3 篇 -->
+    <div class="part-block">
+      <div class="part-label"><span class="pn">第 3 篇</span>分代与选型 · 待生成</div>
+      <div class="chapter-card soon">
+        <span class="cc-num">07</span>
+        <span class="cc-body">
+          <span class="cc-title">分代 ZGC（JDK 21+）：一次大升级</span>
+          <span class="cc-desc">单代 ZGC 的天花板、年轻代/老年代布局、写屏障与精确双缓冲记忆集、就地老化，吞吐为什么能大幅提升。</span>
+        </span>
+        <span class="cc-status status-soon">待生成</span>
+      </div>
+      <div class="chapter-card soon">
+        <span class="cc-num">08</span>
+        <span class="cc-body">
+          <span class="cc-title">ZGC、G1、Shenandoah、Parallel 全面对比与选型</span>
+          <span class="cc-desc">停顿、吞吐、CPU、内存与屏障体系的横向对比；实测数据、选型决策树与从 G1 切换的检查清单。</span>
+        </span>
+        <span class="cc-status status-soon">待生成</span>
+      </div>
+    </div>
+
+    <!-- 第 4 篇 -->
+    <div class="part-block">
+      <div class="part-label"><span class="pn">第 4 篇</span>实践 · 待生成</div>
+      <div class="chapter-card soon">
+        <span class="cc-num">09</span>
+        <span class="cc-body">
+          <span class="cc-title">ZGC 的代价、调优与排障</span>
+          <span class="cc-desc">读屏障的 CPU 成本、10–25% 堆余量的来历、Allocation Stall 的成因与排查、参数清单与 JFR 监控。</span>
+        </span>
+        <span class="cc-status status-soon">待生成</span>
+      </div>
+      <div class="chapter-card soon">
+        <span class="cc-num">10</span>
+        <span class="cc-body">
+          <span class="cc-title">动手实验、前沿演进与附录</span>
+          <span class="cc-desc">5 个可复现小实验、JDK 26/27 最新变化，以及术语表、JEP 年表与 FAQ。</span>
+        </span>
+        <span class="cc-status status-soon">待生成</span>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<!-- ======================= 版本与约定 ======================= -->
+<section class="section" id="conventions">
+  <div class="section-head">
+    <h2 class="section-title"><span class="s-num">NOTES</span>版本基准与阅读约定</h2>
+    <p class="section-sub">先对齐口径，避免被旧文章里的过时结论带偏。</p>
+  </div>
+  <div class="conv-grid">
+    <div class="conv-card">
+      <h4>版本基准</h4>
+      <p>除特别说明外，本册默认描述 <strong>JDK 25（LTS）与 JDK 27（最新 GA）中的分代 ZGC</strong>。涉及 JDK 21–24 的差异（例如 <code>-XX:+ZGenerational</code>）会单独标注；「单代 ZGC」指 JDK 21 之前、并于 JDK 24 移除的旧模式，JDK 23 起分代模式已是默认。</p>
+    </div>
+    <div class="conv-card">
+      <h4>指标口径</h4>
+      <p>「停顿 &lt;1ms」指 Stop-The-World 暂停时间，<strong>不包含</strong>读屏障慢路径与 allocation stall 造成的线程等待——它们同样会影响 p999 尾延迟，第 9 章会专门讲。吞吐「比 G1 低约 5–15%」来自公开基准与厂商测试，实际请以你自己的压测为准。</p>
+    </div>
+    <div class="conv-card">
+      <h4>图中颜色约定</h4>
+      <p>本册插图常用以下语义色（个别示意图会单独标注）：</p>
+      <div class="legend">
+        <span><i style="background:#2563eb"></i>存活对象 / 业务线程</span>
+        <span><i style="background:#94a3b8"></i>垃圾 / 空闲空间</span>
+        <span><i style="background:#ef4444"></i>STW 暂停</span>
+        <span><i style="background:#0d9488"></i>并发 GC 工作</span>
+        <span><i style="background:#7c3aed"></i>ZGC 机制 / 重点</span>
+      </div>
+    </div>
+    <div class="conv-card">
+      <h4>怎么用这本小册</h4>
+      <p>纯静态离线页面，无任何外链资源；右上角可切换深浅色。点击任意配图可放大查看；每章末尾有「要点回顾」和可展开的「思考题」。建议先看图、再读文字、最后合上书复述一遍因果链。</p>
+    </div>
+  </div>
+  <div class="callout key">
+    <span class="c-label">阅读心法</span>
+    <p>不要把 ZGC 当成一堆参数和名词来背。始终抓住同一条因果链：<strong>停顿来自哪里 → ZGC 用什么机制消掉它 → 为此付出了什么代价 → 什么场景下这笔交易划算</strong>。每一章都是在给这条链补上一个环节。</p>
+  </div>
+</section>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 本地离线文档 · 基准 JDK 25 LTS / JDK 27</span>
+  <span>更新于 2026-12-30 · 已生成：导读 + 第 1 篇（第 1–2 章）+ 第 2 篇（第 3–6 章）</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

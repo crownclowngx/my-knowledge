@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 3 章 地基：堆布局、Region 与染色指针 · ZGC 知识梳理</title>
+<meta name="description" content="第 3 章：ZGC 的堆布局（Small / Medium / Large Region）、对象头为什么不用来记 GC 状态，以及单代与分代染色指针的位布局、good/bad 颜色翻转与判断力要点。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='36' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EZ%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html" aria-label="ZGC 知识梳理 · 导读">
+      <span class="brand-mark">Z</span>
+      <span class="brand-text">
+        <span class="brand-name">ZGC 知识梳理</span>
+        <span class="brand-sub">图解版 · 从停顿之痛到亚毫秒并发</span>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="../index.html" title="返回「Java 垃圾回收」分类目录">← Java 垃圾回收</a>
+      <a href="index.html">导读</a>
+      <a href="ch01.html">第 1 章</a>
+      <a href="ch02.html">第 2 章</a>
+      <a href="ch03.html" class="active" aria-current="page">第 3 章</a>
+      <a href="ch04.html">第 4 章</a>
+      <a href="ch05.html">第 5 章</a>
+      <a href="ch06.html">第 6 章</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+
+<div class="book">
+  <aside class="sidebar">
+    <nav class="side-block" aria-label="全书目录">
+      <div class="side-title">全书目录</div>
+      <ul class="side-list">
+        <li><a href="index.html"><span class="num">导</span><span>导读与阅读路线</span></a></li>
+        <li><a href="ch01.html"><span class="num">01</span><span>为什么需要 ZGC：停顿的根源</span></a></li>
+        <li><a href="ch02.html"><span class="num">02</span><span>ZGC 全景图与演进史</span></a></li>
+        <li><a href="ch03.html" class="active" aria-current="page"><span class="num">03</span><span>地基：堆与染色指针</span></a></li>
+        <li><a href="ch04.html"><span class="num">04</span><span>并发标记与读屏障</span></a></li>
+        <li><a href="ch05.html"><span class="num">05</span><span>并发重定位与自愈</span></a></li>
+        <li><a href="ch06.html"><span class="num">06</span><span>一次完整的 GC 周期</span></a></li>
+        <li><span class="soon"><span class="num">07</span><span>分代 ZGC 大升级</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">08</span><span>横向对比与选型</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">09</span><span>代价、调优与排障</span><span class="tag-soon">待生成</span></span></li>
+        <li><span class="soon"><span class="num">10</span><span>实验、前沿与附录</span><span class="tag-soon">待生成</span></span></li>
+      </ul>
+    </nav>
+    <nav class="side-block" aria-label="本章目录">
+      <div class="side-title">本章目录</div>
+      <ul class="side-list side-toc" id="side-toc"></ul>
+    </nav>
+  </aside>
+
+  <main class="content">
+    <details class="mobile-toc" id="mobile-toc">
+      <summary>目录</summary>
+      <div class="mobile-toc-body" id="mobile-toc-body"></div>
+    </details>
+
+    <header class="chapter-head">
+      <div class="eyebrow">第 2 篇 · 原理</div>
+      <h1>第 3 章　地基：堆布局、Region 与染色指针</h1>
+      <p class="lead">
+        第 2 章给了地图，从这一章开始拆地基。我们要回答三个最基础的问题：堆被切成了什么样？对象头里为什么不记 GC 状态？
+        以及最关键的——ZGC 如何把「这条引用处理到哪一步了」直接编进指针本身（染色指针）。
+        读不懂染色指针，后面的读屏障、并发标记、并发重定位都只能死记硬背；读懂了它，后面的机制大都能自己推出来。
+      </p>
+      <div class="meta-row">
+        <span class="chip chip-blue">难度：进阶</span>
+        <span class="chip">约 22 分钟</span>
+        <span class="chip">前置：第 2 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">基准：JDK 21+ 分代 ZGC（JDK 27 现状）</span>
+      </div>
+    </header>
+
+    <article class="article">
+
+      <!-- ============ 3.1 ============ -->
+      <h2 id="s3-1"><span class="h-num">3.1</span><span class="h-text">三个难题，一把钥匙</span></h2>
+
+      <p>传统收集器暂停世界时，GC 独占一切：它可以慢慢遍历对象、在对象头里写标记、移动对象后再把整堆引用改一遍。ZGC 要并发，就必须在「应用线程一直在读写对象图」的条件下解决三个问题：</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">难题 1 · 状态</span>
+          <h4>这条引用处理到哪一步了？</h4>
+          <p>本轮标记过没有？它指向的对象是不是已经被搬走了？GC 需要一种每读一次引用就能以极低成本判断「新不新」的办法。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">难题 2 · 存活</span>
+          <h4>对象是死是活记在哪？</h4>
+          <p>对象头是最自然的地方，可它也是业务线程加锁、算哈希的地方；频繁改动和并发读写都容易互相打架。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">难题 3 · 搬家</span>
+          <h4>对象搬走后，旧地址怎么找到新家？</h4>
+          <p>搬迁要改地址，但堆里可能有成亿条旧引用；既不能停下来逐条改，也不能让业务线程读到失效的地址。</p>
+        </div>
+      </div>
+
+      <p>ZGC 给出的地基方案可以浓缩成一句话：<strong>堆按区域管理（Region），GC 状态不放在对象头里，而是放进「指针的颜色 + 页侧结构」</strong>。这一章先讲清楚舞台（Region）和第一把钥匙（染色指针）；「页侧结构」中的 live map 与转发表会在第 4、5 章随标记与重定位展开。</p>
+
+      <!-- ============ 3.2 ============ -->
+      <h2 id="s3-2"><span class="h-num">3.2</span><span class="h-text">堆的舞台：三种尺寸的 Region（ZPage）</span></h2>
+
+      <p>ZGC 不把堆当成一整块连续内存来管理，而是动态切成很多独立的 <strong>Region</strong>（在 HotSpot 源码里叫 ZPage）。Region 有三种尺寸，按对象大小落到不同的页里：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Region 类型</th><th>大小</th><th>放什么对象</th><th>关键规则</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Small（小页）</td>
+              <td>2 MB</td>
+              <td>小对象</td>
+              <td>对象大小 ≤ 256 KB（页大小的 1/8）</td>
+            </tr>
+            <tr>
+              <td>Medium（中页）</td>
+              <td>4 / 8 / 16 / 32 MB，随 <code>-Xmx</code> 变化；堆 &lt; 128 MB 时关闭</td>
+              <td>中等大小对象</td>
+              <td>对象大小 ≤ 中页的 1/8（如 32 MB 中页 → ≤ 4 MB）</td>
+            </tr>
+            <tr>
+              <td>Large（大页）</td>
+              <td>2 MB × n，按 2 MB 粒度紧贴对象大小取整</td>
+              <td>放不进中页的大对象</td>
+              <td><strong>一页只放一个对象</strong>；例如 13 MB 对象独占 14 MB 大页</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="ZGC 三种 Region 尺寸与对象放置规则：Small 2MB 放不超过 256KB 的对象，Medium 随 -Xmx 为 4 到 32MB 且堆小于 128MB 时关闭，Large 按 2MB 取整且一页一对象">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">ZGC 的 Region（ZPage）：三种尺寸，按对象大小分配</text>
+
+            <!-- small -->
+            <rect x="30" y="44" width="330" height="96" rx="12" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="46" y="68" font-size="12.5" font-weight="800" class="svg-ink">Small 页 · 2 MB</text>
+            <text x="46" y="87" font-size="11" class="svg-ink2">对象 ≤ 页的 1/8 → ≤ 256 KB</text>
+            <rect x="46" y="100" width="38" height="24" rx="4" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="90" y="100" width="26" height="24" rx="4" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="122" y="100" width="46" height="24" rx="4" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="174" y="100" width="22" height="24" rx="4" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="202" y="100" width="34" height="24" rx="4" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="242" y="100" width="50" height="24" rx="4" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="298" y="100" width="30" height="24" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+
+            <!-- medium -->
+            <rect x="30" y="152" width="330" height="96" rx="12" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="46" y="176" font-size="12.5" font-weight="800" class="svg-ink">Medium 页 · 4 / 8 / 16 / 32 MB</text>
+            <text x="46" y="195" font-size="11" class="svg-ink2">对象 ≤ 中页的 1/8（32MB 页 → ≤ 4 MB）</text>
+            <rect x="46" y="208" width="86" height="24" rx="4" fill="#0d9488" fill-opacity=".28"/>
+            <rect x="140" y="208" width="60" height="24" rx="4" fill="#0d9488" fill-opacity=".28"/>
+            <rect x="208" y="208" width="110" height="24" rx="4" fill="#0d9488" fill-opacity=".28"/>
+            <rect x="326" y="208" width="22" height="24" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+
+            <!-- large -->
+            <rect x="30" y="260" width="330" height="96" rx="12" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="46" y="284" font-size="12.5" font-weight="800" class="svg-ink">Large 页 · 2 MB × n（一页一对象）</text>
+            <text x="46" y="303" font-size="11" class="svg-ink2">13 MB 对象 → 7 × 2 MB = 14 MB 大页</text>
+            <g>
+              <rect x="46" y="314" width="38" height="26" rx="3" fill="#7c3aed" fill-opacity=".25" stroke="#7c3aed" stroke-opacity=".5"/>
+              <rect x="88" y="314" width="38" height="26" rx="3" fill="#7c3aed" fill-opacity=".25" stroke="#7c3aed" stroke-opacity=".5"/>
+              <rect x="130" y="314" width="38" height="26" rx="3" fill="#7c3aed" fill-opacity=".25" stroke="#7c3aed" stroke-opacity=".5"/>
+              <rect x="172" y="314" width="38" height="26" rx="3" fill="#7c3aed" fill-opacity=".25" stroke="#7c3aed" stroke-opacity=".5"/>
+              <rect x="214" y="314" width="38" height="26" rx="3" fill="#7c3aed" fill-opacity=".25" stroke="#7c3aed" stroke-opacity=".5"/>
+              <rect x="256" y="314" width="38" height="26" rx="3" fill="#7c3aed" fill-opacity=".25" stroke="#7c3aed" stroke-opacity=".5"/>
+              <rect x="298" y="314" width="38" height="26" rx="3" fill="#7c3aed" fill-opacity=".25" stroke="#7c3aed" stroke-opacity=".5"/>
+            </g>
+
+            <!-- right table -->
+            <rect x="380" y="44" width="490" height="312" rx="12" class="svg-panel"/>
+            <text x="398" y="70" font-size="12.5" font-weight="800" class="svg-ink">Medium 页尺寸由最大堆（-Xmx）决定</text>
+            <text x="398" y="100" font-size="10.5" font-weight="700" class="svg-muted">-Xmx</text>
+            <text x="592" y="100" font-size="10.5" font-weight="700" class="svg-muted">中页大小</text>
+            <text x="716" y="100" font-size="10.5" font-weight="700" class="svg-muted">单对象上限（1/8）</text>
+            <line x1="398" y1="110" x2="852" y2="110" class="svg-line" stroke-width="1"/>
+            <text x="398" y="136" font-size="11.3" class="svg-ink2">≥ 1024 MB</text><text x="592" y="136" font-size="11.3" class="svg-ink2">32 MB</text><text x="716" y="136" font-size="11.3" class="svg-ink2">4 MB</text>
+            <text x="398" y="164" font-size="11.3" class="svg-ink2">≥ 512 MB</text><text x="592" y="164" font-size="11.3" class="svg-ink2">16 MB</text><text x="716" y="164" font-size="11.3" class="svg-ink2">2 MB</text>
+            <text x="398" y="192" font-size="11.3" class="svg-ink2">≥ 256 MB</text><text x="592" y="192" font-size="11.3" class="svg-ink2">8 MB</text><text x="716" y="192" font-size="11.3" class="svg-ink2">1 MB</text>
+            <text x="398" y="220" font-size="11.3" class="svg-ink2">≥ 128 MB</text><text x="592" y="220" font-size="11.3" class="svg-ink2">4 MB</text><text x="716" y="220" font-size="11.3" class="svg-ink2">512 KB</text>
+            <text x="398" y="248" font-size="11.3" class="svg-ink2">&lt; 128 MB</text><text x="592" y="248" font-size="11.3" class="svg-ink2">关闭</text><text x="716" y="248" font-size="11.3" class="svg-ink2">仅小页 / 大页</text>
+            <line x1="398" y1="264" x2="852" y2="264" class="svg-grid" stroke-width="1" stroke-dasharray="3 3"/>
+            <text x="398" y="288" font-size="11" class="svg-ink2">1/8 规则：单对象最多占页 12.5%，控制页内对齐浪费。</text>
+            <text x="398" y="310" font-size="11" class="svg-ink2">放不进中页的对象独占一个 Large 页，按 2 MB 紧贴大小取整。</text>
+            <text x="398" y="336" font-size="11" class="svg-muted">（数据来源：Oracle dev.java《Deep Dive into ZGC Architecture》，JDK 27）</text>
+
+            <!-- bottom -->
+            <rect x="30" y="376" width="840" height="42" rx="10" class="svg-panel"/>
+            <text x="46" y="402" font-size="11.5" class="svg-ink2">分代后每个 Region 带 Young / Old 身份：新对象进 Young；大对象页也在 Young，可原地老化（age in place）或晋升 Old。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-1</span>
+          <span>三种 Region 与对象的匹配规则：无论对象多大，总能找到一个「不超过 1/8 浪费」的落脚页。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>为什么要费劲切成不同尺寸的页？核心是四个好处：</p>
+      <ul>
+        <li><strong>分配与回收成本固定</strong>：页内是顺序分配（维护一个分配指针，分配即前移，即 bump-pointer），回收时整页归还，不需要逐对象清理。</li>
+        <li><strong>整页一次性回收</strong>：当一页里的存活对象都被搬走后，整页立刻变回空闲，适合并发回收（第 5 章）。</li>
+        <li><strong>减少碎片</strong>：对象按大小分桶，大对象有专用页，不用在普通页里东拼西凑。</li>
+        <li><strong>让 GC 能「挑肥拣瘦」</strong>：标记后能算出每页的存活/垃圾量，只疏散垃圾多的页（第 5 章）。</li>
+      </ul>
+
+      <div class="callout note">
+        <span class="c-label">分代之后的变化</span>
+        <p>JDK 21 引入分代 ZGC 后，每个 Region 还带一个<strong>年龄身份</strong>：新对象都分配在年轻代（Young）的页里；年轻代回收时，存活对象要么搬去别的年轻代页 / 老年代页，要么<strong>原地老化</strong>——整页不动，直接保留为 Survivor 页或晋升老年代。大对象也不再被迫直接进老年代，而是先放年轻代，靠原地老化晋升（JEP 439）。细节在第 5、7 章。</p>
+      </div>
+
+      <!-- ============ 3.3 ============ -->
+      <h2 id="s3-3"><span class="h-num">3.3</span><span class="h-text">对象头里不记 GC 状态：ZGC 把元数据搬去了哪里</span></h2>
+
+      <p>先回忆普通 HotSpot 对象长什么样：一个<strong>对象头（mark word + klass 指针）</strong>加若干字段。其他 HotSpot GC 在处理「标记」和「搬迁」这两件事时，都要动对象头：标记时在 mark word 或位图里记位；搬迁时，把旧对象的 mark word 覆盖成<strong>转发指针</strong>（指向新地址），等所有引用都修正完才能复用旧空间。</p>
+
+      <p>ZGC 走了另一条路：<strong>对象头保持干净</strong>。它把 GC 需要的三类状态全部放到对象头之外：</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">引用级状态</span>
+          <h4>染色指针（指针里）</h4>
+          <p>每条堆内引用自带颜色位，记录「这条引用本轮有没有被处理、是否已重映射、是否已记入记忆集」。屏障扫一眼颜色就能判断走快路径还是慢路径。下一节详述。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">对象级状态</span>
+          <h4>live map（页侧位图）</h4>
+          <p>一个对象是否已被标记存活，记录在它所在 Region 的 live map 位图里。它既用于去重、也用于统计每页的存活字节。第 4 章展开。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">搬迁状态</span>
+          <h4>forwarding table（页侧转发表）</h4>
+          <p>被疏散页的每个旧地址 → 新地址，记在页侧转发表里，而不写进旧对象头。旧页搬空即可整体复用。第 5 章展开。</p>
+        </div>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 340" role="img" aria-label="对比其他 HotSpot GC 与 ZGC 的元数据存放位置：其他 GC 用对象头的 mark word 记标记与转发指针；ZGC 用染色指针、页级 live map 和 forwarding table，对象头不承担 GC 状态">
+            <!-- left -->
+            <rect x="30" y="36" width="405" height="244" rx="12" class="svg-panel"/>
+            <text x="48" y="62" font-size="12.5" font-weight="800" class="svg-ink">其他 HotSpot GC（G1 / Parallel / Shenandoah…）</text>
+            <rect x="48" y="84" width="170" height="70" rx="8" fill="#d97706" fill-opacity=".14" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="133" y="112" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink">mark word</text>
+            <text x="133" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">标记位 / 锁 / 转发指针</text>
+            <rect x="218" y="84" width="80" height="70" rx="8" fill="#2563eb" fill-opacity=".12" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="258" y="124" text-anchor="middle" font-size="11" class="svg-ink2">klass 指针</text>
+            <rect x="298" y="84" width="119" height="70" rx="8" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".45"/>
+            <text x="357" y="124" text-anchor="middle" font-size="11" class="svg-ink2">字段引用…</text>
+            <text x="48" y="186" font-size="11.5" class="svg-ink2">• 标记：记号写在 mark word / 位图里</text>
+            <text x="48" y="210" font-size="11.5" class="svg-ink2">• 搬迁：旧对象的 mark word 被覆盖为转发指针</text>
+            <text x="48" y="234" font-size="11.5" class="svg-ink2">  （JEP 450 原文如此描述其他 HotSpot GC）</text>
+            <text x="48" y="260" font-size="11" class="svg-muted">→ 旧空间通常要等搬迁 / 引用修完才能整体复用</text>
+
+            <!-- right -->
+            <rect x="465" y="36" width="405" height="244" rx="12" class="svg-panel"/>
+            <text x="483" y="62" font-size="12.5" font-weight="800" class="svg-ink">ZGC（分代 ZGC，JDK 21+）</text>
+            <rect x="483" y="84" width="142" height="70" rx="8" fill="#2563eb" fill-opacity=".12" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="554" y="112" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink">mark word</text>
+            <text x="554" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">哈希 / 锁（GC 不动它）</text>
+            <rect x="625" y="84" width="72" height="70" rx="8" fill="#2563eb" fill-opacity=".12" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="661" y="124" text-anchor="middle" font-size="11" class="svg-ink2">klass</text>
+            <rect x="697" y="84" width="155" height="70" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="774" y="112" text-anchor="middle" font-size="11.5" font-weight="700" class="svg-ink">字段引用</text>
+            <text x="774" y="132" text-anchor="middle" font-size="10.2" class="svg-ink2">染色指针（自带颜色位）</text>
+            <text x="483" y="186" font-size="11.5" class="svg-ink2">• 引用状态 → 染色指针（见 3.4）</text>
+            <text x="483" y="210" font-size="11.5" class="svg-ink2">• 对象存活 → 页级 live map 位图</text>
+            <text x="483" y="234" font-size="11.5" class="svg-ink2">• 搬迁去向 → 页级 forwarding 转发表</text>
+            <text x="483" y="260" font-size="11" class="svg-teal">→ 对象头保持干净，兼容紧凑对象头（JEP 519 / 534）</text>
+
+            <!-- bottom -->
+            <rect x="30" y="292" width="840" height="36" rx="10" class="svg-panel"/>
+            <text x="46" y="315" font-size="11.5" class="svg-ink2">一句话：ZGC 的 GC 状态不在对象头里，而在「指针颜色 + 页侧结构」里；JEP 450 也确认 ZGC 是唯一用独立转发表的 HotSpot GC。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-2</span>
+          <span>同一个对象，两种记账方式：其他 GC 把状态写进对象头；ZGC 把它拆到引用染色与页侧元数据里。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout note">
+        <span class="c-label">顺带认识「紧凑对象头」</span>
+        <p>JEP 519 在 JDK 25 把<strong>紧凑对象头</strong>转正，JDK 27（JEP 534）默认开启：64 位 HotSpot 上普通对象头从 12 字节缩到 8 字节，所有 GC 都受益。对 ZGC 来说这尤其自然——它本来就不靠对象头记标记和转发，因此不需要为紧凑布局做额外妥协（JEP 450 里明确把「ZGC 使用独立转发表」与「堆超过 8TB 时其他 GC 的转发指针编码受限」并列讨论）。</p>
+      </div>
+
+      <!-- ============ 3.4 ============ -->
+      <h2 id="s3-4"><span class="h-num">3.4</span><span class="h-text">染色指针：把 GC 状态塞进 64 位引用</span></h2>
+
+      <p>这是整本书最重要的一节。先记住两种指针形态：</p>
+      <ul>
+        <li><strong>彩色指针</strong>（<code>zpointer</code>）：存在对象字段里，值 = 对象地址 + 若干元数据位（「颜色」）。<strong>不能直接解引用</strong>，必须先去掉元数据位。</li>
+        <li><strong>无色指针</strong>（<code>zaddress</code>）：存在线程栈和 CPU 寄存器里，就是可直接解引用的普通地址。</li>
+      </ul>
+      <p>读屏障负责「彩色 → 无色」，写屏障负责「无色 → 彩色」（JEP 439 把这种分工称为 colorless roots 设计）。为什么要分两种形态？因为把元数据挪到指针低位后，快路径可以用移位一次完成「检查颜色 + 去掉颜色」，而栈上的局部引用不必背颜色这个包袱。</p>
+
+      <h3>历史对照：经典单代 ZGC（JDK 11–23，x86-64）</h3>
+      <p>先看老布局，因为网上绝大多数 ZGC 图解画的是它（单代模式在 JDK 21 起与分代并存，JDK 24 被移除；这套布局只属于单代模式）。64 位指针被切成三段：高 16 位固定 0，中间 4 位是元数据，低 44 位是对象偏移（实际使用 42–44 位，对应 4–16 TB 地址空间，虚拟内存预留是物理内存的 16 倍）：</p>
+      <ul>
+        <li>元数据 4 位里同一时刻只有一位为 1：<code>0001</code> Marked0、<code>0010</code> Marked1、<code>0100</code> Remapped、<code>1000</code> Finalizable。</li>
+        <li>因为 x86 不会忽略指针高位里的这几个位，ZGC 把同一份物理堆内存<strong>多映射（Multi-Mapping）</strong>到三个虚拟地址区间：Marked0 视图（16–32 TB）、Marked1 视图（32–48 TB）、Remapped 视图（64–80 TB）。<strong>切换哪个视图有效，就等于瞬间给全堆所有引用换了一个「颜色解释」</strong>——指针内容一个 bit 都不用改。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="经典单代 ZGC 的 64 位染色指针布局与三视图多映射：63 到 48 位固定为 0，47 到 44 位为元数据 Marked0、Marked1、Remapped、Finalizable，43 到 0 位为对象偏移；Marked0、Marked1、Remapped 三个虚拟视图映射到同一份物理堆内存">
+            <text x="30" y="24" font-size="12.5" font-weight="800" class="svg-ink">经典单代 ZGC（JDK 11–23，x86-64）的 64 位染色指针布局</text>
+
+            <rect x="30" y="40" width="230" height="44" rx="8" fill="#94a3b8" fill-opacity=".16" stroke="#94a3b8" stroke-opacity=".5"/>
+            <text x="145" y="67" text-anchor="middle" font-size="11" class="svg-ink2">63–48　固定 0（16 位）</text>
+            <rect x="260" y="40" width="150" height="44" rx="8" fill="#7c3aed" fill-opacity=".16" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="335" y="67" text-anchor="middle" font-size="11" font-weight="700" class="svg-violet">47–44　元数据（4 位）</text>
+            <rect x="410" y="40" width="460" height="44" rx="8" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="640" y="67" text-anchor="middle" font-size="11" class="svg-blue">43–0　对象偏移（实际 42–44 位 → 4–16 TB 地址空间）</text>
+
+            <rect x="30" y="100" width="152" height="34" rx="8" fill="#2563eb" fill-opacity=".12" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="106" y="122" text-anchor="middle" font-size="11" class="svg-ink2">0001 Marked0</text>
+            <rect x="190" y="100" width="152" height="34" rx="8" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="266" y="122" text-anchor="middle" font-size="11" class="svg-ink2">0010 Marked1</text>
+            <rect x="350" y="100" width="162" height="34" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="431" y="122" text-anchor="middle" font-size="11" class="svg-ink2">0100 Remapped</text>
+            <rect x="520" y="100" width="180" height="34" rx="8" fill="#d97706" fill-opacity=".12" stroke="#d97706" stroke-opacity=".45"/>
+            <text x="610" y="122" text-anchor="middle" font-size="11" class="svg-ink2">1000 Finalizable</text>
+            <text x="716" y="122" font-size="10.5" class="svg-muted">同一时刻只有一位为 1</text>
+
+            <line x1="30" y1="152" x2="870" y2="152" class="svg-grid" stroke-width="1" stroke-dasharray="4 4"/>
+            <text x="30" y="176" font-size="12" font-weight="800" class="svg-ink">多映射（Multi-Mapping）：同一份物理堆，映射到三个虚拟地址区间</text>
+
+            <rect x="30" y="190" width="360" height="46" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="46" y="219" font-size="11.5" class="svg-ink2">Marked0 视图 · 16–32 TB（good = Marked0 时有效）</text>
+            <rect x="30" y="246" width="360" height="46" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="46" y="275" font-size="11.5" class="svg-ink2">Marked1 视图 · 32–48 TB（good = Marked1 时有效）</text>
+            <rect x="30" y="302" width="360" height="46" rx="10" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="46" y="331" font-size="11.5" class="svg-ink2">Remapped 视图 · 64–80 TB（good = Remapped 时有效）</text>
+
+            <rect x="620" y="224" width="250" height="108" rx="12" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="745" y="250" text-anchor="middle" font-size="12" font-weight="700" class="svg-ink">同一份物理堆内存（页）</text>
+            <rect x="640" y="264" width="48" height="22" rx="3" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="694" y="264" width="30" height="22" rx="3" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="730" y="264" width="56" height="22" rx="3" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="792" y="264" width="58" height="22" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="640" y="292" width="70" height="22" rx="3" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="716" y="292" width="44" height="22" rx="3" fill="#2563eb" fill-opacity=".28"/>
+            <rect x="766" y="292" width="84" height="22" rx="3" fill="#2563eb" fill-opacity=".28"/>
+
+            <path d="M392,212 C500,212 520,250 616,258" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <path d="M392,268 C480,268 520,270 616,272" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <path d="M392,324 C500,324 520,300 616,290" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3"/>
+            <text x="505" y="192" font-size="10.5" class="svg-muted">三个视图映射同一份物理内存（切换 good 视图即可改色）</text>
+
+            <rect x="420" y="352" width="450" height="64" rx="10" class="svg-panel"/>
+            <text x="436" y="376" font-size="11" class="svg-ink2">切换 good mask = 把某个视图标为「好颜色」：堆内指针一个 bit 都不用改</text>
+            <text x="436" y="398" font-size="11" class="svg-ink2">代价：ps 看到的堆内存约 3 倍；分代 ZGC 已取消多映射（见 图 3-4）</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-3</span>
+          <span>经典单代 ZGC：高位 4 个元数据位 + 三视图多映射。旧文章里的「3 倍内存」和「视图切换」都来自这里。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>现在：分代 ZGC（JDK 21+，JDK 27 源码）的布局</h3>
+      <p>分代 ZGC 要同时跟踪年轻代与老年代两套状态，4 个元数据位不够用，于是重新设计了指针布局：<strong>低 16 位放元数据（其中 12 位在用、4 位保留），高位放地址；同时彻底取消多映射内存</strong>（JEP 439）。按 JDK 27 源码 <code>zAddress.hpp</code> 的注释，16 位元数据从高位到低位是：</p>
+
+      <div class="codeblock"><code>// 16 位元数据（bit 15 → bit 0），依据 JDK 源码 zAddress.hpp
+// bit 15–12 : RRRR   重映射位（4 位 one-hot，年轻 / 老年代奇偶的四种组合）
+// bit 11–10 : MM     老年代标记位（偶 / 奇两种颜色）
+// bit  9–8  : mm     年轻代标记位（偶 / 奇两种颜色）
+// bit  7–6  : FF     终结器标记位（Finalizable，偶 / 奇两种颜色）
+// bit  5–4  : rr     记忆集位（Remembered，偶 / 奇两种颜色）
+// bit  3–0  : 0000   保留（暂未使用）</code></div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 430" role="img" aria-label="分代 ZGC 64 位彩色指针：高位为堆地址，低 16 位元数据从高到低为 RRRR 重映射位 4 位、MM 老年代标记位 2 位、mm 年轻代标记位 2 位、FF 终结器位 2 位、rr 记忆集位 2 位、保留 4 位">
+            <text x="30" y="24" font-size="12.5" font-weight="800" class="svg-ink">分代 ZGC（JDK 21+，JDK 27 实现）：高位地址 + 低 16 位元数据</text>
+
+            <rect x="30" y="42" width="440" height="50" rx="8" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="250" y="72" text-anchor="middle" font-size="11.5" class="svg-blue">高位：堆基址位 + 对象偏移（x86-64 偏移 42–44 位）</text>
+            <rect x="490" y="42" width="96" height="50" rx="6" fill="#7c3aed" fill-opacity=".20" stroke="#7c3aed" stroke-opacity=".6"/>
+            <text x="538" y="72" text-anchor="middle" font-size="12" font-weight="800" class="svg-violet">RRRR</text>
+            <rect x="586" y="42" width="48" height="50" rx="6" fill="#d97706" fill-opacity=".22" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="610" y="72" text-anchor="middle" font-size="12" font-weight="800" class="svg-amber">MM</text>
+            <rect x="634" y="42" width="48" height="50" rx="6" fill="#0d9488" fill-opacity=".22" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="658" y="72" text-anchor="middle" font-size="12" font-weight="800" class="svg-teal">mm</text>
+            <rect x="682" y="42" width="48" height="50" rx="6" fill="#94a3b8" fill-opacity=".25" stroke="#94a3b8" stroke-opacity=".6"/>
+            <text x="706" y="72" text-anchor="middle" font-size="12" font-weight="800" class="svg-ink2">FF</text>
+            <rect x="730" y="42" width="48" height="50" rx="6" fill="#2563eb" fill-opacity=".20" stroke="#2563eb" stroke-opacity=".6"/>
+            <text x="754" y="72" text-anchor="middle" font-size="12" font-weight="800" class="svg-blue">rr</text>
+            <rect x="778" y="42" width="96" height="50" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45" stroke-dasharray="4 3"/>
+            <text x="826" y="72" text-anchor="middle" font-size="12" font-weight="700" class="svg-muted">0000</text>
+
+            <text x="538" y="110" text-anchor="middle" font-size="10" class="svg-muted">15–12</text>
+            <text x="610" y="110" text-anchor="middle" font-size="10" class="svg-muted">11–10</text>
+            <text x="658" y="110" text-anchor="middle" font-size="10" class="svg-muted">9–8</text>
+            <text x="706" y="110" text-anchor="middle" font-size="10" class="svg-muted">7–6</text>
+            <text x="754" y="110" text-anchor="middle" font-size="10" class="svg-muted">5–4</text>
+            <text x="826" y="110" text-anchor="middle" font-size="10" class="svg-muted">3–0</text>
+            <text x="30" y="112" font-size="10" class="svg-muted">地址位于 bit 16–63；低 16 位元数据中 12 位在用、4 位保留</text>
+
+            <!-- cards -->
+            <rect x="30" y="128" width="410" height="82" rx="10" class="svg-panel"/>
+            <text x="46" y="152" font-size="12" font-weight="800" class="svg-violet">RRRR · 重映射位（4 位，one-hot）</text>
+            <text x="46" y="174" font-size="10.8" class="svg-ink2">表示「(年轻代奇偶, 老年代奇偶)」两代的 remap 状态，四选一：</text>
+            <text x="46" y="194" font-size="10.8" class="svg-ink2">0001=偶/偶　0010=奇/偶　0100=偶/奇　1000=奇/奇（低 bit 属年轻代）</text>
+
+            <rect x="460" y="128" width="410" height="82" rx="10" class="svg-panel"/>
+            <text x="476" y="152" font-size="12" font-weight="800" class="svg-amber">MM / mm · 标记位（各 2 位，偶 / 奇轮换）</text>
+            <text x="476" y="174" font-size="10.8" class="svg-ink2">MM 记录老年代标记，mm 记录年轻代标记；两代独立回收，</text>
+            <text x="476" y="194" font-size="10.8" class="svg-ink2">各自用各自的标记位与奇偶轮换（为什么轮换见 3.5）。</text>
+
+            <rect x="30" y="220" width="410" height="62" rx="10" class="svg-panel"/>
+            <text x="46" y="244" font-size="12" font-weight="800" class="svg-ink2">FF · 终结器位（2 位，偶 / 奇）</text>
+            <text x="46" y="266" font-size="10.8" class="svg-ink2">finalizable 标记专用，与强引用标记分开，避免互相顶替。</text>
+
+            <rect x="460" y="220" width="410" height="62" rx="10" class="svg-panel"/>
+            <text x="476" y="244" font-size="12" font-weight="800" class="svg-blue">rr · 记忆集位（2 位，偶 / 奇）</text>
+            <text x="476" y="266" font-size="10.8" class="svg-ink2">标记「这个字段已被写屏障记入 remembered set」，保证每字段每轮只记一次。</text>
+
+            <rect x="30" y="292" width="410" height="62" rx="10" class="svg-panel"/>
+            <text x="46" y="316" font-size="12" font-weight="800" class="svg-muted">0000 · 保留（4 位）</text>
+            <text x="46" y="338" font-size="10.8" class="svg-ink2">当前未使用；低位排布让 x64 快路径能用一次移位同时完成检查与去色。</text>
+
+            <rect x="460" y="292" width="410" height="62" rx="10" class="svg-panel"/>
+            <text x="476" y="316" font-size="12" font-weight="800" class="svg-teal">地址在高位：两种指针形态</text>
+            <text x="476" y="338" font-size="10.8" class="svg-ink2">堆内 = 彩色指针 zpointer；栈 / 寄存器 = 无色指针 zaddress，屏障负责互转。</text>
+
+            <rect x="30" y="366" width="840" height="40" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="46" y="391" font-size="11.3" class="svg-ink2">与单代布局的关键差别：元数据从高位改到低位（快路径可用一条移位完成检查 + 去色）；取消多映射（RSS 真实、可用元数据位更多）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-4</span>
+          <span>分代 ZGC 的彩色指针：低位 16 位元数据承载两代各自的重映射 / 标记状态、终结器与记忆集位；高位放地址。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>元数据位</th><th>位宽</th><th>含义</th><th>哪些屏障关心</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>RRRR（重映射位）</td><td>4</td><td>年轻代 / 老年代重映射状态的 one-hot 组合（偶偶、奇偶、偶奇、奇奇）</td><td>Load、Mark、Store 都看</td></tr>
+            <tr><td>MM（老年代标记位）</td><td>2</td><td>老年代对象是否已按本轮颜色标记（偶 / 奇轮换）</td><td>Mark、Store</td></tr>
+            <tr><td>mm（年轻代标记位）</td><td>2</td><td>年轻代对象是否已按本轮颜色标记（偶 / 奇轮换）</td><td>Mark、Store</td></tr>
+            <tr><td>FF（终结器位）</td><td>2</td><td>finalizable 标记（偶 / 奇轮换）</td><td>Mark</td></tr>
+            <tr><td>rr（记忆集位）</td><td>2</td><td>字段是否已被写屏障记入 remembered set（偶 / 奇轮换）</td><td>Store</td></tr>
+            <tr><td>保留</td><td>4</td><td>暂未使用（固定 0000）</td><td>—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="svg-muted" style="font-size:13px;margin-top:-.6em;">位定义依据：JDK 源码 <code>src/hotspot/share/gc/z/zAddress.hpp</code>；Oracle dev.java《Deep Dive into ZGC's Architecture》（2026-11 更新，JDK 27）。</p>
+
+      <p><strong>这些位是怎么和地址共处的？</strong>分代 ZGC 把地址信息整体放到高位、元数据塞进低 16 位——相当于把真实地址「左移」给元数据腾出空间。屏障去色时，用一次右移（x64 上可把「是否要处理」的检查与去色合并）就还原出普通地址；线程栈与寄存器里只保存还原后的无色指针（<code>zaddress</code>），所以应用代码拿到的引用永远可以直接解引用。JEP 439 把这种设计称为 colorless roots：栈上的根不背颜色包袱，颜色只在堆里流动。</p>
+
+      <!-- ============ 3.5 ============ -->
+      <h2 id="s3-5"><span class="h-num">3.5</span><span class="h-text">good / bad 与「移动球门」：一次翻转，全堆引用同时过期</span></h2>
+
+      <p>颜色本身没有绝对的好坏，好坏是<strong>相对于当前全局状态</strong>说的。JVM 维护全局的「好颜色」判定（load good mask / store good mask 等）；一条彩色指针的颜色与当前期望一致就是 <strong>good</strong>，屏障走快路径；不一致就是 <strong>bad</strong>，屏障走慢路径去「自愈」。</p>
+
+      <p>最妙的一步在于：GC 在暂停点只需要<strong>翻转全局 good 颜色</strong>（并把新值打进屏障指令的立即数里，即 JEP 439 所说的 barrier patching），就能让堆里<strong>所有</strong>旧颜色引用同时变成 bad——没有遍历、没有改任何一条引用。等哪个线程真的读到它，慢路径再顺手修正并把正确颜色写回字段，这条引用之后就走快路径了。</p>
+
+      <div class="callout note">
+        <span class="c-label">具体到单代 ZGC 的位运算</span>
+        <p>经典单代 ZGC 源码 <code>zGlobals.hpp</code> 的注释把三种状态（Marked0 / Marked1 / Remapped）的 good / bad 掩码写得很直白：Marked0 的 good 是 <code>001</code>、bad 是 <code>110</code>；Marked1 是 <code>010</code> / <code>101</code>；Remapped 是 <code>100</code> / <code>011</code>。屏障快路径要做的不过是「指针与 bad 掩码按位与，结果非零就走慢路径」这类机器级位运算——这就是「染色指针让状态检查几乎免费」的确切含义。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 330" role="img" aria-label="移动球门示意：翻转前三条指针颜色都等于全局 good 颜色 Remapped，全部走快路径；翻转全局 good 为 Marked0 后，同样三条指针内容未变，却全部变成坏颜色，下次被读到才走慢路径自愈">
+            <rect x="30" y="36" width="395" height="214" rx="12" class="svg-panel"/>
+            <text x="46" y="60" font-size="12.5" font-weight="800" class="svg-violet">翻转前：全局 good = Remapped（紫）</text>
+            <rect x="48" y="80" width="280" height="30" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="60" y="100" font-size="11.5" class="svg-ink2">Rm　0x0000_1F3A0</text>
+            <text x="340" y="100" font-size="11" class="svg-teal">✓ 快路径</text>
+            <rect x="48" y="120" width="280" height="30" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="60" y="140" font-size="11.5" class="svg-ink2">Rm　0x0000_44C08</text>
+            <text x="340" y="140" font-size="11" class="svg-teal">✓ 快路径</text>
+            <rect x="48" y="160" width="280" height="30" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="60" y="180" font-size="11.5" class="svg-ink2">Rm　0x0000_8E120</text>
+            <text x="340" y="180" font-size="11" class="svg-teal">✓ 快路径</text>
+            <text x="48" y="216" font-size="10.8" class="svg-muted">读屏障：比对颜色通过 → 去掉元数据位 → 返回无色指针</text>
+            <text x="48" y="236" font-size="10.8" class="svg-muted">三条引用颜色都匹配，全部免检</text>
+
+            <line x1="428" y1="140" x2="468" y2="140" class="svg-line" stroke-width="2"/>
+            <polygon points="474,140 465,135 465,145" class="svg-muted"/>
+            <text x="450" y="126" text-anchor="middle" font-size="10" class="svg-muted">翻转</text>
+
+            <rect x="475" y="36" width="395" height="214" rx="12" class="svg-panel"/>
+            <text x="491" y="60" font-size="12.5" font-weight="800" class="svg-blue">翻转后：全局 good = Marked0（蓝）</text>
+            <rect x="493" y="80" width="280" height="30" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="505" y="100" font-size="11.5" class="svg-ink2">Rm　0x0000_1F3A0</text>
+            <text x="785" y="100" font-size="11" class="svg-red">✗ 坏颜色</text>
+            <rect x="493" y="120" width="280" height="30" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="505" y="140" font-size="11.5" class="svg-ink2">Rm　0x0000_44C08</text>
+            <text x="785" y="140" font-size="11" class="svg-red">✗ 坏颜色</text>
+            <rect x="493" y="160" width="280" height="30" rx="8" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="505" y="180" font-size="11.5" class="svg-ink2">Rm　0x0000_8E120</text>
+            <text x="785" y="180" font-size="11" class="svg-red">✗ 坏颜色</text>
+            <text x="493" y="216" font-size="10.8" class="svg-muted">指针内容一个 bit 都没变！变的只是全局比对基准</text>
+            <text x="493" y="236" font-size="10.8" class="svg-muted">下次被读到才进慢路径 → 换新色并写回（自愈）</text>
+
+            <rect x="30" y="264" width="840" height="50" rx="10" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="46" y="285" font-size="11" class="svg-ink2">Pause Mark Start / Pause Relocate Start 的 O(1) 动作：改全局 good 值 + 给屏障指令打补丁（JEP 439 barrier patching）。</text>
+            <text x="46" y="304" font-size="11" class="svg-ink2">效果：全堆成亿条旧颜色引用同时「过期」，但一条都不用现在改 —— 修复成本摊到真正访问它的那一刻。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-5</span>
+          <span>「移动球门」：翻转全局 good 颜色，三条引用原封不动却全部失配；修复是懒的、按需的。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout key">
+        <span class="c-label">为什么要有「偶 / 奇」两套颜色？</span>
+        <p>假设只有一套标记色：上一轮没被任何线程读到过的引用还带着「已标记」色，下一轮标记一开始，屏障和标记线程会误以为它「本轮已处理」，从而跳过对它的检查——可能漏标。用<strong>偶 / 奇两套</strong>标记位，每轮换用其中一套：旧轮次残留的颜色自动失配，逼着屏障重新检查。单代 ZGC 用 Marked0 / Marked1 轮换，分代 ZGC 则让年轻代、老年代的标记位与重映射位各自奇偶轮换（图 3-4 的 RRRR / MM / mm）。</p>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">常见误区：「指针染色很贵」？</span>
+        <p>快路径只是对指针做<strong>移位 / 掩码与比较 + 条件分支</strong>（JEP 439：在 x64 上一条移位指令可同时完成「是否要处理」的检查与去色）。真正的成本在慢路径（C++ 调用、查转发表、CAS）以及全堆引用不再压缩（JEP 439：ZGC 始终使用 64 位对象指针，没有压缩 oops）。所以小堆上 ZGC 的内存与 CPU 开销比 G1 明显，而读屏障快路径本身并不是主要矛盾。</p>
+      </div>
+
+      <!-- ============ 3.6 ============ -->
+      <h2 id="s3-6"><span class="h-num">3.6</span><span class="h-text">「标记位在指针里」不等于「没有标记位图」</span></h2>
+
+      <p>这是读源码前最容易混淆的一点，先把它钉死：</p>
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">对象级：是否有对象存活</span>
+          <h4>记在页级 live map（标记位图）</h4>
+          <p>GC 标记线程发现一个对象，会在它所在 Region 的 <code>live map</code> 里置位（<code>ZMark::mark_object</code> → <code>page-&gt;mark_object(...)</code>）。这个位图用来<strong>去重</strong>（避免重复压栈）、统计每页存活字节、决定疏散收益。它不在对象头里，而在 Region 的元数据里。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">引用级：这条引用处理过没有</span>
+          <h4>记在指针颜色位（mm / MM 等）</h4>
+          <p>屏障每次读 / 写一条引用时，没空去翻页位图——它只看指针自带的颜色位（<code>RRRR</code>、<code>mm</code>/<code>MM</code>、<code>rr</code>）。颜色匹配就免检；不匹配才进慢路径，去查 live map、转发表或补记账。</p>
+        </div>
+      </div>
+      <p>把两者分开理解，后面很多现象就顺理成章：标记结束后堆里仍会有「旧颜色」的引用（说明这条引用还没被任何屏障或 GC 线程处理过）；下一轮标记前要翻转颜色（让旧标记全部作废）；读屏障快路径只需要看指针，不需要访问任何页表。</p>
+
+      <!-- ============ 3.7 ============ -->
+      <h2 id="s3-7"><span class="h-num">3.7</span><span class="h-text">小结与判断力</span></h2>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>看到「ZGC 停顿几十微秒」时</strong>：想到 Pause 里只改全局变量 / 换颜色 / 装转发表这类 O(1) 动作；要遍历对象、改引用的活都在并发阶段。</li>
+          <li><strong>看到「ZGC 内存占用高」时</strong>：先想到两件事——引用始终是 64 位无压缩，以及并发搬移需要堆余量（第 5、9 章），而不是「指针染色本身很占内存」。</li>
+          <li><strong>看到旧文章画「指针高位 4 位颜色 + 三视图多映射」时</strong>：那是 JDK 11–23 单代 ZGC 的布局（JDK 24 被移除）；JDK 21+ 分代 ZGC 已换成低位 16 位元数据、无多映射的新布局（图 3-3 vs 图 3-4）。</li>
+        </ul>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>Region（ZPage）三种尺寸：</strong>Small 2 MB（对象 ≤ 256 KB）、Medium 4–32 MB（随 -Xmx 变化，堆 &lt; 128 MB 关闭，对象 ≤ 页的 1/8）、Large 按 2 MB 紧贴且一页一对象；分代后每页属于 Young 或 Old。</li>
+          <li><strong>对象头不记 GC 状态：</strong>ZGC 把存活记在页级 live map、把搬迁去向记在页级 forwarding table、把引用状态记在染色指针里；JEP 450 确认 ZGC 是唯一用独立转发表的 HotSpot GC，因此天然兼容紧凑对象头。</li>
+          <li><strong>染色指针：</strong>64 位引用由高位地址 + 低位元数据组成。经典单代用高位 4 位（Marked0/Marked1/Remapped/Finalizable）+ 三视图多映射；分代 ZGC 用低 16 位中的 12 位（<code>RRRR MM mm FF rr</code>）+ 4 位保留，高位放地址，无多映射。</li>
+          <li><strong>good / bad 翻转：</strong>「好颜色」是全局基准；在暂停点翻转一次 + patch 屏障立即数，就能让全堆旧引用同时过期（O(1)），之后由读屏障按需自愈。</li>
+          <li><strong>两套标记色轮换：</strong>偶 / 奇交替，防止上一轮残留的「已标记」颜色冒充本轮；对象级存活看 live map，引用级是否处理看指针颜色。</li>
+        </ol>
+      </section>
+
+      <h2 id="s3-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么标记颜色需要「偶 / 奇」两套轮换？只用一套会出什么问题？</summary>
+          <div class="answer">
+            <p>上一轮结束时，堆里有些引用还带着上一轮的「已标记」颜色（例如从没被任何线程再次读到的引用）。如果下一轮沿用同一套标记色，屏障与标记线程会把这些旧颜色误判为「本轮已经处理过」，跳过对它们指向对象的检查，可能漏标仍然存活的对象。偶 / 奇交替后，旧轮次残留的颜色在新一轮自动失配，强制重新检查；单代的 Marked0 / Marked1、分代的 <code>mm</code>/<code>MM</code> 与重映射位都是这个思路。</p>
+          </div>
+        </details>
+        <details>
+          <summary>Pause Mark Start 只有几十微秒，它「翻转好颜色」为什么不需要遍历堆里所有指针？</summary>
+          <div class="answer">
+            <p>因为颜色检查是「每条指针与全局 good 基准比对」。翻转时只改全局的 good 值（并把新立即数打进屏障代码），堆里指针一个字节都不用动；翻转后所有旧颜色指针在下次被屏障检查时自然失配，从而走慢路径自愈。相当于挪动球门，而不是把每个球都搬一遍。</p>
+          </div>
+        </details>
+        <details>
+          <summary>有同学说「ZGC 把标记位放在引用里，所以没有标记位图」。这句话哪里不对？</summary>
+          <div class="answer">
+            <p>两种「标记」是不同层面的东西：对象是否存活，记录在 Region 的页级 live map 位图里（GC 标记时置位，用于去重与统计存活字节）；引用是否已按本轮颜色处理过，才记录在指针的标记位（<code>mm</code>/<code>MM</code> 等）里，供屏障快速判断要不要进慢路径。所以 ZGC 既有页级位图，也有指针里的标记位，二者配合工作。</p>
+          </div>
+        </details>
+      </div>
+
+    </article>
+
+    <nav class="chapter-nav" aria-label="章节导航">
+      <a class="nav-card prev" href="ch02.html">
+        <span class="dir">← 上一章</span>
+        <span class="t">第 2 章　ZGC 全景图与演进史</span>
+      </a>
+      <a class="nav-card next" href="ch04.html">
+        <span class="dir">下一章 →</span>
+        <span class="t">第 4 章　并发标记：让应用线程和 GC 一起找垃圾</span>
+      </a>
+    </nav>
+  </main>
+</div>
+
+<footer class="site-footer">
+  <span>《ZGC 知识梳理》图解版 · 第 2 篇 · 第 3 章</span>
+  <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
+</footer>
+
+<button class="to-top" id="to-top" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+</button>
+
+<div class="lightbox" id="lightbox" aria-hidden="true">
+  <div class="lightbox-inner"></div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>
