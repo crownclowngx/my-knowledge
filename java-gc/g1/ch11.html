@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 11 章 动手实验、前沿演进与附录 · G1 知识梳理</title>
-<meta name="description" content="第 11 章（编写中）：5 个可复现小实验；JDK 24–27 演进与 JDK 28（EA）标注；术语表、JEP 年表、FAQ 与全书因果链。">
+<meta name="description" content="第 11 章：5 个可复现小实验（启动参数体检、Humongous 与 to-space exhausted 复现、MaxGCPauseMillis 对比、JFR 观测、同负载 G1 vs ZGC A/B）；JDK 24–27 演进与 JDK 28（EA）标注；术语表、JEP 年表、FAQ 与全书因果链。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,1000 @@
     <header class="chapter-head">
       <div class="eyebrow">第 4 篇 · 实践</div>
       <h1>第 11 章　动手实验、前沿演进与附录</h1>
-      <p class="lead">5 个可复现小实验；JDK 24–27 演进与 JDK 28（EA）标注；术语表、JEP 年表、FAQ 与全书因果链。</p>
+      <p class="lead">
+        理解机制最好的方式，是在自己机器上看见它发生。这一章给出 5 个 5–10 分钟即可复现的小实验（全部基于 JDK 25 实测，不需要任何第三方依赖，小堆就能跑完）：
+        从体检默认参数，到亲手复现 Humongous → 疏散失败 → Full GC，再到 <code>MaxGCPauseMillis</code> 对比、JFR 聚合观测与 G1 vs ZGC 同负载对比；
+        最后补齐 JDK 24–28（EA）的演进脉络、术语表、JEP 年表与 FAQ，并用一张因果链把全书串起来。
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 11 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：动手 → 收尾</span>
+        <span class="chip">约 26 分钟</span>
+        <span class="chip">前置：第 2、7、8 章</span>
+        <span class="chip chip-teal">配图 4 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
-      </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <!-- ============ 11.1 ============ -->
+      <h2 id="s11-1"><span class="h-num">11.1</span><span class="h-text">实验环境与约定</span></h2>
+
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong>JDK</strong>：JDK 25（实测版本 Temurin 25.0.5.1+2 LTS；Oracle JDK 25 行为一致）。JDK 27 上的 G1 行为除特别标注外一致；涉及 JDK 27 默认值变化的场景会单独说明。</li>
+        <li><strong>机器</strong>：14 核 / 32GB 的普通开发机。文中所有内存、时间数字都来自这台机器的<strong>单次实测</strong>——你的数字会有波动，重点看<strong>日志模式、变化方向与取舍关系</strong>，而不是小数位。</li>
+        <li><strong>运行方式</strong>：所有 Java 源码都可以单文件运行（<code>java Demo.java</code>，JDK 11+ 支持），无需 <code>javac</code>、无需第三方库；命令以 bash 书写，Windows 下换续行符即可。全部用小堆（64m–1g）与几秒钟的短负载，不会影响机器。</li>
+        <li><strong>约定</strong>：把示例源码放到同一个空目录里执行；<code>-Xlog:gc*</code> 日志写到文件后再 <code>grep</code>，避免刷屏。</li>
       </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 300" role="img" aria-label="第 11 章五个实验路线图：实验 1 启动参数体检对应第 2、10 章；实验 2 复现 Humongous 与疏散失败对应第 3、7 章；实验 3 MaxGCPauseMillis 对比对应第 6、10 章；实验 4 JFR 观测对应第 8 章；实验 5 同负载 G1 vs ZGC A/B 对应第 9 章。">
+            <text x="30" y="26" font-size="12.8" font-weight="800" class="svg-ink">五个实验：每个实验只验证一类机制，5–10 分钟、小堆即可完成</text>
+            <text x="30" y="45" font-size="10.2" class="svg-muted">全部源码可单文件运行（java Demo.java），无需第三方依赖；数字为 JDK 25 本机单次实测</text>
+
+            <!-- Exp 1 -->
+            <rect x="24" y="70" width="164" height="190" rx="12" class="svg-panel"/>
+            <circle cx="106" cy="98" r="16" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".6"/>
+            <text x="106" y="103" text-anchor="middle" font-size="13" font-weight="800" class="svg-blue">1</text>
+            <text x="106" y="132" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">启动参数体检</text>
+            <text x="106" y="154" text-anchor="middle" font-size="9.2" class="svg-ink2">PrintCommandLineFlags</text>
+            <text x="106" y="171" text-anchor="middle" font-size="9.2" class="svg-ink2">PrintFlagsFinal</text>
+            <text x="106" y="188" text-anchor="middle" font-size="9.2" class="svg-ink2">gc+init 启动日志</text>
+            <text x="106" y="205" text-anchor="middle" font-size="9.2" class="svg-ink2">默认收集器与默认值</text>
+            <rect x="52" y="226" width="108" height="22" rx="11" fill="#2563eb" fill-opacity=".12" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="106" y="241" text-anchor="middle" font-size="8.8" class="svg-blue" font-weight="700">第 2、10 章</text>
+
+            <!-- Exp 2 -->
+            <rect x="196" y="70" width="164" height="190" rx="12" class="svg-panel"/>
+            <circle cx="278" cy="98" r="16" fill="#dc2626" fill-opacity=".12" stroke="#dc2626" stroke-opacity=".55"/>
+            <text x="278" y="103" text-anchor="middle" font-size="13" font-weight="800" class="svg-red">2</text>
+            <text x="278" y="132" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">Humongous 与疏散失败</text>
+            <text x="278" y="154" text-anchor="middle" font-size="9.2" class="svg-ink2">700KB 对象 × 60 / 500</text>
+            <text x="278" y="171" text-anchor="middle" font-size="9.2" class="svg-ink2">Humongous regions 计数</text>
+            <text x="278" y="188" text-anchor="middle" font-size="9.2" class="svg-ink2">Evacuation Failure</text>
+            <text x="278" y="205" text-anchor="middle" font-size="9.2" class="svg-ink2">Pause Full 五阶段</text>
+            <rect x="224" y="226" width="108" height="22" rx="11" fill="#dc2626" fill-opacity=".10" stroke="#dc2626" stroke-opacity=".4"/>
+            <text x="278" y="241" text-anchor="middle" font-size="8.8" class="svg-red" font-weight="700">第 3、7 章</text>
+
+            <!-- Exp 3 -->
+            <rect x="368" y="70" width="164" height="190" rx="12" class="svg-panel"/>
+            <circle cx="450" cy="98" r="16" fill="#d97706" fill-opacity=".14" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="450" y="103" text-anchor="middle" font-size="13" font-weight="800" class="svg-amber">3</text>
+            <text x="450" y="132" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">MaxGCPauseMillis 对比</text>
+            <text x="450" y="154" text-anchor="middle" font-size="9.2" class="svg-ink2">200ms vs 10ms 同负载</text>
+            <text x="450" y="171" text-anchor="middle" font-size="9.2" class="svg-ink2">暂停分布 / Eden 容量</text>
+            <text x="450" y="188" text-anchor="middle" font-size="9.2" class="svg-ink2">GC 总时长 / 失败次数</text>
+            <text x="450" y="205" text-anchor="middle" font-size="9.2" class="svg-ink2">软目标与权衡</text>
+            <rect x="396" y="226" width="108" height="22" rx="11" fill="#d97706" fill-opacity=".12" stroke="#d97706" stroke-opacity=".4"/>
+            <text x="450" y="241" text-anchor="middle" font-size="8.8" class="svg-amber" font-weight="700">第 6、10 章</text>
+
+            <!-- Exp 4 -->
+            <rect x="540" y="70" width="164" height="190" rx="12" class="svg-panel"/>
+            <circle cx="622" cy="98" r="16" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="622" y="103" text-anchor="middle" font-size="13" font-weight="800" class="svg-teal">4</text>
+            <text x="622" y="132" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">JFR 观测</text>
+            <text x="622" y="154" text-anchor="middle" font-size="9.2" class="svg-ink2">StartFlightRecording</text>
+            <text x="622" y="171" text-anchor="middle" font-size="9.2" class="svg-ink2">jfr summary / print</text>
+            <text x="622" y="188" text-anchor="middle" font-size="9.2" class="svg-ink2">G1GarbageCollection</text>
+            <text x="622" y="205" text-anchor="middle" font-size="9.2" class="svg-ink2">G1AdaptiveIHOP</text>
+            <rect x="568" y="226" width="108" height="22" rx="11" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="622" y="241" text-anchor="middle" font-size="8.8" class="svg-teal" font-weight="700">第 8 章</text>
+
+            <!-- Exp 5 -->
+            <rect x="712" y="70" width="164" height="190" rx="12" class="svg-panel"/>
+            <circle cx="794" cy="98" r="16" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".6"/>
+            <text x="794" y="103" text-anchor="middle" font-size="13" font-weight="800" class="svg-violet">5</text>
+            <text x="794" y="132" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">G1 vs ZGC A/B</text>
+            <text x="794" y="154" text-anchor="middle" font-size="9.2" class="svg-ink2">同负载、同 1GB 堆</text>
+            <text x="794" y="171" text-anchor="middle" font-size="9.2" class="svg-ink2">G1 毫秒级 Pause 行</text>
+            <text x="794" y="188" text-anchor="middle" font-size="9.2" class="svg-ink2">ZGC 微秒级暂停点</text>
+            <text x="794" y="205" text-anchor="middle" font-size="9.2" class="svg-ink2">停顿形态差异</text>
+            <rect x="740" y="226" width="108" height="22" rx="11" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".4"/>
+            <text x="794" y="241" text-anchor="middle" font-size="8.8" class="svg-violet" font-weight="700">第 9 章</text>
+
+            <text x="30" y="286" font-size="9.8" class="svg-muted">建议顺序 1 → 2 → 3 → 4 → 5；每个实验都可独立运行，遇到不懂的机制回查对应章节。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 11-1</span>
+          <span>五个实验与对应章节：1 参数体检、2 Humongous 与疏散失败、3 停顿目标对比、4 JFR 观测、5 G1 vs ZGC 同负载对比。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 11.2 ============ -->
+      <h2 id="s11-2"><span class="h-num">11.2</span><span class="h-text">实验 1：启动参数体检——默认收集器与关键默认值</span></h2>
+
+      <p><strong>验证什么</strong>：这台 JDK 实际选中了哪个收集器？第 10 章参数表里的默认值是不是真的？容器 / 小规格环境会不会改变默认选择？回查第 2、10 章。</p>
+
+      <h3>第一步：看 JVM 根据本机环境自动推导出了什么</h3>
+
+      <div class="codeblock"><code>java -XX:+PrintCommandLineFlags -version</code></div>
+
+      <p>本机（14 核 / 32GB、JDK 25）实测输出节选（省略了 JIT / 代码缓存等无关项）：</p>
+
+      <div class="codeblock"><code>-XX:ConcGCThreads=3 -XX:G1ConcRefinementThreads=11 -XX:InitialHeapSize=527390592 \
+-XX:MaxHeapSize=8438249472 -XX:MinHeapSize=6815736 -XX:+UseCompressedOops -XX:+UseG1GC ...</code></div>
+
+      <ul>
+        <li><code>-XX:+UseG1GC</code> 并没有写在命令行里，是 JVM 的 <strong>ergonomic（环境推导）</strong>结果：JDK 25 在这台机器上属于 server-class，默认就是 G1。</li>
+        <li>线程数也是推导出来的：14 核满足「&gt; 8 核：8 + (核数−8)×5/8」，14 → 11 个并行线程（<code>ParallelGCThreads=11</code>，未在节选中打印）；<code>ConcGCThreads = 11/4 → 3</code>；<code>G1ConcRefinementThreads = 11</code>（默认上限同并行线程数）。</li>
+        <li>堆的默认初始值约为物理内存的 1/64（~512MB），最大值约为 1/4（~8GB）。生产里不要依赖默认值，显式写 <code>-Xms</code> / <code>-Xmx</code> 或 <code>-XX:MaxRAMPercentage</code>。</li>
+      </ul>
+
+      <h3>第二步：用 <code>-XX:+PrintFlagsFinal</code> 核对关键默认值</h3>
+
+      <div class="codeblock"><code>java -XX:+UnlockExperimentalVMOptions -XX:+PrintFlagsFinal -version | \
+  grep -E "UseG1GC|MaxGCPauseMillis|InitiatingHeapOccupancyPercent|G1NewSizePercent|G1MaxNewSizePercent|G1MixedGCLiveThresholdPercent|G1HeapWastePercent|G1MixedGCCountTarget|G1ReservePercent|G1RSetUpdatingPauseTimePercent|G1PeriodicGCInterval|G1UseAdaptiveIHOP|ParallelGCThreads|ConcGCThreads|G1HeapRegionSize"</code></div>
+
+      <p>本机实测节选（列含义：<code>{default}</code> 编译期默认；<code>{ergonomic}</code> 按环境推导；<code>{experimental}</code> 需解锁后才能设置）：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>参数</th><th>本机输出值</th><th>来源</th><th>怎么读</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>MaxGCPauseMillis</code></td><td>200</td><td>{default}</td><td>停顿软目标，第 10 章</td></tr>
+            <tr><td><code>InitiatingHeapOccupancyPercent</code></td><td>45</td><td>{default}</td><td>自适应 IHOP 的初始阈值 / 静态阈值</td></tr>
+            <tr><td><code>G1UseAdaptiveIHOP</code></td><td>true</td><td>{default}</td><td>自适应默认开启；<strong>只设 IHOP 不会关它</strong></td></tr>
+            <tr><td><code>G1NewSizePercent</code> / <code>G1MaxNewSizePercent</code></td><td>5 / 60</td><td>{experimental}</td><td>年轻代占堆上下限；直接设置需先加 <code>-XX:+UnlockExperimentalVMOptions</code></td></tr>
+            <tr><td><code>G1MixedGCLiveThresholdPercent</code></td><td>85</td><td>{experimental}</td><td>Mixed 候选存活率上限</td></tr>
+            <tr><td><code>G1HeapWastePercent</code> / <code>G1MixedGCCountTarget</code></td><td>5 / 8</td><td>{default}</td><td>Space-Reclamation 收手阈值 / 期望次数</td></tr>
+            <tr><td><code>G1ReservePercent</code> / <code>G1RSetUpdatingPauseTimePercent</code></td><td>10 / 10</td><td>{default}</td><td>预留堆 / 暂停内 RSet 更新预算</td></tr>
+            <tr><td><code>G1PeriodicGCInterval</code></td><td>0</td><td>{default}</td><td>0 = 关闭定期回收（JEP 346）</td></tr>
+            <tr><td><code>G1HeapRegionSize</code></td><td>4194304（4MB）</td><td>{ergonomic}</td><td>按默认最大堆（~8GB ÷ 2048）推导；设 <code>-Xmx128m</code> 后变 1M</td></tr>
+            <tr><td><code>ParallelGCThreads</code> / <code>ConcGCThreads</code> / <code>G1ConcRefinementThreads</code></td><td>11 / 3 / 11</td><td>{ergonomic}</td><td>14 核推导：并行 11、并发 ≈ 并行/4 → 3、细化上限 11</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>第三步：从启动日志确认「实际生效」的收集器与 Region 大小</h3>
+
+      <div class="codeblock"><code>java -Xmx128m -Xlog:gc,gc+init=info -version 2>&1 | \
+  grep -E "Using G1|Heap Region Size|Workers|Periodic GC"</code></div>
+
+      <div class="codeblock"><code>[0.007s][info][gc     ] Using G1
+[0.008s][info][gc,init] Heap Region Size: 1M
+[0.008s][info][gc,init] Parallel Workers: 11
+[0.008s][info][gc,init] Concurrent Workers: 3
+[0.008s][info][gc,init] Concurrent Refinement Workers: 11
+[0.008s][info][gc,init] Periodic GC: Disabled</code></div>
+
+      <h3>第四步：小规格环境还会选 G1 吗？——JEP 523 的现场验证</h3>
+
+      <p>JDK 9–26 的「G1 是默认收集器」有一个例外：在核数或内存很小的环境里，JVM 会自动退回 Serial。用 <code>-XX:ActiveProcessorCount=1</code> 可以在这台大机器上模拟「1 核小规格环境」：</p>
+
+      <div class="codeblock"><code>java -XX:ActiveProcessorCount=1 -Xmx64m -XX:+PrintCommandLineFlags -version | grep -oE "\-XX:\+Use[A-Za-z]+GC"</code></div>
+
+      <p>JDK 25 实测输出：<code>-XX:+UseSerialGC</code>。而 <strong>JDK 27 的 JEP 523 取消了这个回退</strong>：无论核数与内存大小都默认选 G1，Serial 只能显式指定。如果你把小容器服务升级到 JDK 27，升级前用上面的命令对比一次默认收集器；需要沿用旧行为就显式写 <code>-XX:+UseSerialGC</code> 等参数（第 2 章、第 9 章迁移清单）。</p>
+
+      <div class="callout note">
+        <span class="c-label">实验 1 结论</span>
+        <p>「默认 G1」和「默认参数」都是 JVM 根据环境推导出来的，不是写在文档里就一成不变：核数 / 内存决定线程数与 Region 大小，容器环境决定默认收集器（直到 JDK 27 JEP 523 统一）。养成上线前跑一遍 <code>PrintCommandLineFlags</code> + 启动日志的习惯。</p>
+      </div>
+
+      <!-- ============ 11.3 ============ -->
+      <h2 id="s11-3"><span class="h-num">11.3</span><span class="h-text">实验 2：复现 Humongous 与疏散失败（to-space exhausted）</span></h2>
+
+      <p><strong>验证什么</strong>：Humongous 判定阈值、Region 大小对判定的影响，以及「Humongous 挤爆小堆 → <code>Evacuation Failure: Allocation</code>（旧称 to-space exhausted）→ <code>Pause Full</code>」完整链路。回查第 3、7 章。</p>
+
+      <h3>2A. Humongous 判定与 Region 大小的关系</h3>
+
+      <div class="codeblock"><code>// HumongousDemo.java
+import java.util.*;
+
+public class HumongousDemo {
+    public static void main(String[] args) {
+        int n = args.length &gt; 0 ? Integer.parseInt(args[0]) : 60;
+        List&lt;byte[]&gt; keep = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; n; i++) keep.add(new byte[700 * 1024]); // 每个 700KB
+        System.out.println("allocated=" + keep.size());
+    }
+}</code></div>
+
+      <div class="codeblock"><code><span class="cm"># 对照组 A：默认 Region（-Xmx128m 推导为 1MB）</span>
+java -Xmx128m -Xlog:gc*,gc+heap=info HumongousDemo.java 60
+
+<span class="cm"># 对照组 B：手动把 Region 调到 2MB</span>
+java -Xmx128m -XX:G1HeapRegionSize=2m -Xlog:gc*,gc+heap=info HumongousDemo.java 60</code></div>
+
+      <p>两组 JDK 25 实测输出（节选）：</p>
+
+      <div class="codeblock"><code><span class="cm"># A：Region 1MB → 阈值 512KB，700KB &gt; 512KB → Humongous</span>
+[info][gc,init] Heap Region Size: 1M
+[info][gc,start] GC(0) Pause Young (Concurrent Start) (G1 Humongous Allocation)
+[info][gc,heap ] GC(0) Humongous regions: 55-&gt;55
+[info][gc      ] GC(0) Pause Young (Concurrent Start) (G1 Humongous Allocation) 57M-&gt;56M(128M) 0.993ms
+
+<span class="cm"># B：Region 2MB → 阈值 1MB，700KB ≤ 1MB → 普通对象</span>
+[info][gc,init] Heap Region Size: 2M
+[info][gc,start] GC(0) Pause Young (Normal) (G1 Evacuation Pause)
+[info][gc,heap ] GC(0) Humongous regions: 0-&gt;0
+[info][gc      ] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 48M-&gt;46M(128M) 9.106ms</code></div>
+
+      <p>读法：Humongous 的判定是<strong>严格大于 Region 的一半</strong>（第 3 章源码口径）：1MB Region 下阈值 512KB，700KB 的数组被判成 Humongous——日志停在第 0 次 GC 的瞬间，<code>Humongous regions: 55-&gt;55</code> 表示当时已分配的 55 个对象各占 1 个 Region（还没分完）；把 Region 调到 2MB 后阈值变成 1MB，700KB 不再算大对象（<code>Humongous regions: 0-&gt;0</code>），日志里的触发原因也从 <code>G1 Humongous Allocation</code> 变回普通的 <code>G1 Evacuation Pause</code>。</p>
+
+      <h3>2B. 让 Humongous 撑爆小堆：<code>Evacuation Failure</code> → <code>Pause Full</code></h3>
+
+      <div class="codeblock"><code>// FullDemo.java
+import java.util.*;
+
+public class FullDemo {
+    public static void main(String[] args) {
+        List&lt;byte[]&gt; keep = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 500; i++) keep.add(new byte[700 * 1024]); // 1MB Region 下每个都是 Humongous
+    }
+}</code></div>
+
+      <div class="codeblock"><code>java -Xmx64m -Xlog:gc*,gc+heap=info FullDemo.java</code></div>
+
+      <p>本机实测日志（节选，行首时间戳与部分阶段已省略；最后抛出 <code>OutOfMemoryError: Java heap space</code>）：</p>
+
+      <div class="codeblock"><code>[info][gc,init] Heap Region Size: 1M
+GC(0) Pause Young (Concurrent Start) (G1 Humongous Allocation)
+GC(0) Humongous regions: 27-&gt;27
+GC(0) Pause Young (Concurrent Start) (G1 Humongous Allocation) 29M-&gt;28M(64M) 1.369ms
+...
+GC(2) Pause Young (Prepare Mixed) (G1 Humongous Allocation)
+GC(2) Humongous regions: 60-&gt;60
+GC(2) Pause Young (Prepare Mixed) (G1 Humongous Allocation) (Evacuation Failure: Allocation) 62M-&gt;62M(64M) 0.827ms
+GC(3) Pause Full (G1 Compaction Pause)
+GC(3) Phase 1: Mark live objects 1.427ms
+GC(3) Phase 2: Prepare compaction 0.374ms
+GC(3) Phase 3: Adjust pointers 1.297ms
+GC(3) Phase 4: Compact heap 0.280ms
+GC(3) Phase 5: Reset Metadata 0.395ms
+GC(3) Pause Full (G1 Compaction Pause) 62M-&gt;61M(64M) 4.651ms
+...（后续又出现 Humongous Allocation 与 Pause Full，最终 OutOfMemoryError）</code></div>
+
+      <p>按顺序读这 5 个线索，就是第 7 章的现场版：</p>
+
+      <ol>
+        <li><code>Heap Region Size: 1M</code> → Humongous 阈值是 512KB；<code>700KB &gt; 512KB</code>，500 个对象全是 Humongous，每个占 1 个 Region（对象本身只有 700KB，还剩约 300KB 的尾巴空间被浪费）。</li>
+        <li><code>(G1 Humongous Allocation)</code> 是触发原因：分配 Humongous 时如果堆占用超过 IHOP，会立即触发一次 <code>Concurrent Start</code> 年轻代回收（第 3、5 章）。</li>
+        <li><code>Humongous regions: 60-&gt;60</code>：64MB 堆共 64 个 Region，大对象占了 60 个，老年代和年轻代几乎没有腾挪空间。</li>
+        <li><code>(Evacuation Failure: Allocation)</code>：疏散时目标 Region 找不到空间搬对象——这就是旧文章里的 <strong>to-space exhausted</strong>（第 7 章旧术语对照）。日志里的 <code>62M-&gt;62M</code> 说明这次暂停<strong>一点空间都没腾出来</strong>。</li>
+        <li>下一行立即出现 <code>Pause Full (G1 Compaction Pause)</code>：G1 的兜底——整堆 STW 标记-压缩，日志展开五阶段（Mark live objects → Prepare compaction → Adjust pointers → Compact heap → Reset Metadata）。压缩后仍然找不到连续 Region，最终 <code>OutOfMemoryError</code>。</li>
+      </ol>
+
+      <div class="callout warn">
+        <span class="c-label">为什么这个 Demo 必然走到 Full GC</span>
+        <p>500 × 700KB ≈ 350MB，远超 64MB 堆；而且 Humongous 要求<strong>连续</strong>的 Region，哪怕还有零散空区也满足不了分配。这正是第 3 章说的「堆看着没满却触发 Full GC」：先表现为 <code>Humongous Allocation</code> 频繁打断回收节奏，然后是 <code>Evacuation Failure</code>，最后靠全堆压缩兜底。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 350" role="img" aria-label="实验 2 的两条日志路径对照：上方健康周期依次是 Normal Young、Concurrent Start、Concurrent Mark Cycle 与 Remark/Cleanup、Prepare Mixed、Mixed 多次；下方 Humongous 挤爆小堆的退化链依次是 G1 Humongous Allocation 触发 Concurrent Start、老年代被大对象占满、Evacuation Failure: Allocation 回收前后容量不变、Pause Full 五阶段压缩并最终 OOM。">
+            <text x="30" y="26" font-size="12.8" font-weight="800" class="svg-ink">实验 2 的两条日志路径：一边是健康周期，一边是 Humongous 挤爆后的退化链</text>
+            <text x="30" y="45" font-size="10.2" class="svg-muted">示意（非时间比例）；下方路径与关键词来自 JDK 25 实测 FullDemo 日志，可当 grep 关键词</text>
+
+            <!-- healthy row label -->
+            <text x="22" y="86" font-size="11.6" font-weight="800" class="svg-teal">健康周期</text>
+            <text x="22" y="102" font-size="9.2" class="svg-muted">无 Evacuation Failure</text>
+
+            <!-- healthy route -->
+            <rect x="150" y="68" width="128" height="54" rx="8" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".4"/>
+            <text x="214" y="90" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-ink">Normal Young</text>
+            <text x="214" y="106" text-anchor="middle" font-size="8.2" class="svg-ink2">(G1 Evacuation Pause)</text>
+
+            <line x1="278" y1="95" x2="290" y2="95" class="svg-line" stroke-width="1.5"/>
+            <polygon points="294,95 286,91 286,99" class="svg-muted"/>
+
+            <rect x="294" y="68" width="196" height="54" rx="8" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="392" y="90" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-ink">Concurrent Start</text>
+            <text x="392" y="106" text-anchor="middle" font-size="8.6" class="svg-ink2">借道 Young GC 点火并发标记</text>
+
+            <line x1="490" y1="95" x2="502" y2="95" class="svg-line" stroke-width="1.5"/>
+            <polygon points="506,95 498,91 498,99" class="svg-muted"/>
+
+            <rect x="506" y="68" width="186" height="54" rx="8" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="599" y="90" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-ink">Concurrent Mark Cycle</text>
+            <text x="599" y="106" text-anchor="middle" font-size="8.6" class="svg-ink2">并发标记 → Remark · Cleanup</text>
+
+            <line x1="692" y1="95" x2="704" y2="95" class="svg-line" stroke-width="1.5"/>
+            <polygon points="708,95 700,91 700,99" class="svg-muted"/>
+
+            <rect x="708" y="68" width="78" height="54" rx="8" fill="#d97706" fill-opacity=".14" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="747" y="90" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-amber">Prepare</text>
+            <text x="747" y="104" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-amber">Mixed</text>
+
+            <line x1="786" y1="95" x2="798" y2="95" class="svg-line" stroke-width="1.5"/>
+            <polygon points="802,95 794,91 794,99" class="svg-muted"/>
+
+            <rect x="802" y="68" width="78" height="54" rx="8" fill="#d97706" fill-opacity=".18" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="841" y="90" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-amber">Mixed ×N</text>
+            <text x="841" y="104" text-anchor="middle" font-size="8.4" class="svg-ink2">Old regions ↓</text>
+
+            <text x="150" y="142" font-size="9.3" class="svg-muted">关键词：Normal → Concurrent Start → Concurrent Mark Cycle → Remark → Cleanup → Prepare Mixed → Mixed（再回到 Normal）</text>
+
+            <!-- degraded row label -->
+            <text x="22" y="204" font-size="11.6" font-weight="800" class="svg-red">退化链</text>
+            <text x="22" y="220" font-size="9.2" class="svg-muted">Humongous 挤爆小堆</text>
+
+            <!-- degraded route -->
+            <rect x="150" y="176" width="150" height="72" rx="8" fill="#dc2626" fill-opacity=".08" stroke="#dc2626" stroke-opacity=".4"/>
+            <text x="225" y="195" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-red">Pause Young (Concurrent Start)</text>
+            <text x="225" y="210" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-ink">(G1 Humongous Allocation)</text>
+            <text x="225" y="228" text-anchor="middle" font-size="8.4" class="svg-ink2">27-&gt;27 … 60-&gt;60</text>
+
+            <line x1="300" y1="212" x2="312" y2="212" class="svg-line" stroke-width="1.5"/>
+            <polygon points="316,212 308,208 308,216" class="svg-muted"/>
+
+            <rect x="316" y="176" width="190" height="72" rx="8" class="svg-panel"/>
+            <text x="411" y="198" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-ink">Humongous regions: 27-&gt;27</text>
+            <text x="411" y="214" text-anchor="middle" font-size="8.8" class="svg-ink2">→ 60-&gt;60（64 个区中占 60）</text>
+            <text x="411" y="232" text-anchor="middle" font-size="8.4" class="svg-muted">大对象占满连续空间，疏散没处搬</text>
+
+            <line x1="506" y1="212" x2="518" y2="212" class="svg-line" stroke-width="1.5"/>
+            <polygon points="522,212 514,208 514,216" class="svg-muted"/>
+
+            <rect x="522" y="176" width="214" height="72" rx="8" fill="#dc2626" fill-opacity=".14" stroke="#dc2626" stroke-opacity=".55"/>
+            <text x="629" y="195" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-ink">Pause Young (Prepare Mixed)</text>
+            <text x="629" y="211" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-red">(Evacuation Failure: Allocation)</text>
+            <text x="629" y="228" text-anchor="middle" font-size="8.4" class="svg-ink2">62M-&gt;62M：本次暂停没腾出空间</text>
+
+            <line x1="736" y1="212" x2="748" y2="212" class="svg-line" stroke-width="1.5"/>
+            <polygon points="752,212 744,208 744,216" class="svg-muted"/>
+
+            <rect x="752" y="176" width="128" height="72" rx="8" fill="#dc2626" fill-opacity=".22" stroke="#dc2626" stroke-opacity=".6"/>
+            <text x="816" y="195" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-red">Pause Full</text>
+            <text x="816" y="211" text-anchor="middle" font-size="8.4" class="svg-red">(G1 Compaction Pause)</text>
+            <text x="816" y="228" text-anchor="middle" font-size="8.4" class="svg-ink2">五阶段压缩 → OOM</text>
+
+            <text x="150" y="270" font-size="9.3" class="svg-muted">关键词：G1 Humongous Allocation → Evacuation Failure: Allocation（to-space exhausted）→ Pause Full (G1 Compaction Pause)</text>
+
+            <rect x="30" y="290" width="840" height="42" rx="9" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".35"/>
+            <text x="44" y="308" font-size="9.6" class="svg-ink">分岔点就在 Humongous 判定：Region 1MB 时 700KB &gt; 512KB，全是 Humongous，占满 60/64 个区 → 疏散无空间可搬；</text>
+            <text x="44" y="324" font-size="9.6" class="svg-ink">把 Region 调到 2MB 后 Humongous regions 变为 0-&gt;0，普通 Young GC 就能正常进行（前面 2A 对照组 B）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 11-2</span>
+          <span>实验 2 的两条日志路径对照：上为健康周期（Normal → 并发标记 → Prepare Mixed → Mixed），下为 Humongous 挤爆小堆后的 Evacuation Failure → Pause Full 退化链。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>2C. 变式：<code>System.gc()</code> 的两种结局</h3>
+
+      <div class="codeblock"><code>// SysGc.java
+public class SysGc {
+    public static void main(String[] args) {
+        byte[][] k = new byte[80][];
+        for (int i = 0; i &lt; 80; i++) k[i] = new byte[256 * 1024];
+        System.gc();
+    }
+}</code></div>
+
+      <div class="codeblock"><code><span class="cm"># 默认：显式 System.gc() 直接走 Full GC</span>
+java -Xmx64m -Xlog:gc SysGc.java
+GC(0) Pause Full (System.gc()) 29M-&gt;21M(64M) 9.629ms
+
+<span class="cm"># 加 -XX:+ExplicitGCInvokesConcurrent：改走并发周期</span>
+java -Xmx64m -XX:+ExplicitGCInvokesConcurrent -Xlog:gc SysGc.java
+GC(0) Pause Young (Concurrent Start) (System.gc()) 29M-&gt;28M(64M) 6.449ms
+GC(1) Concurrent Mark Cycle
+GC(1) Pause Remark 28M-&gt;28M(64M) 0.338ms
+GC(1) Pause Cleanup 28M-&gt;28M(64M) 0.012ms
+GC(1) Concurrent Mark Cycle 5.329ms</code></div>
+
+      <p>同一个 <code>System.gc()</code>，从一次约 9.6ms 的 Full GC 变成一次年轻代回收加一轮并发周期（暂停只有几毫秒）——这就是第 10 章「<code>Pause Full (System.gc())</code>」的处置手段。</p>
+
+      <!-- ============ 11.4 ============ -->
+      <h2 id="s11-4"><span class="h-num">11.4</span><span class="h-text">实验 3：<code>MaxGCPauseMillis</code> 对比——200ms 与 10ms</span></h2>
+
+      <p><strong>验证什么</strong>：停顿目标是「软目标」到底是什么意思？把它设得很低会发生什么？回查第 6、10 章。</p>
+
+      <div class="codeblock"><code>// PauseDemo3.java
+import java.util.*;
+
+public class PauseDemo3 {
+    public static void main(String[] args) throws Exception {
+        int perRound = 3200;   // 3200 x 64KB = 200MB / 轮
+        List&lt;byte[]&gt; keep = new ArrayList&lt;&gt;();
+        for (int i = 0; i &lt; 400; i++) keep.add(new byte[256 * 1024]); // 100MB 长期存活
+        List&lt;byte[]&gt; prev = null;
+        long end = System.currentTimeMillis() + 5000;
+        int rounds = 0;
+        while (System.currentTimeMillis() &lt; end) {
+            List&lt;byte[]&gt; cur = new ArrayList&lt;&gt;(perRound);
+            for (int i = 0; i &lt; perRound; i++) cur.add(new byte[64 * 1024]);
+            prev = cur;    // 上一轮变成垃圾：存活一轮后死于 Survivor，不晋升
+            rounds++;
+            Thread.sleep(1);
+        }
+        System.out.println("rounds=" + rounds + " prev=" + (prev == null ? 0 : prev.size()));
+    }
+}</code></div>
+
+      <div class="codeblock"><code>java -Xmx1g -Xms1g -XX:MaxGCPauseMillis=200 -Xlog:gc*,gc+heap=info:file=pause-200.log PauseDemo3.java
+java -Xmx1g -Xms1g -XX:MaxGCPauseMillis=10  -Xlog:gc*,gc+heap=info:file=pause-10.log  PauseDemo3.java
+
+<span class="cm"># 统计暂停分布（对两份日志各跑一次）</span>
+for f in pause-200 pause-10; do
+  echo "== $f =="
+  grep -E "\[info\]\[gc\s*\] GC\([0-9]+\) Pause" $f.log \
+  | sed -E 's/.*\([0-9]+M\) ([0-9.]+)ms/\1/' | sort -n \
+  | awk '{a[NR]=$1; sum+=$1} END{printf "n=%d total=%.0fms avg=%.2f p50=%.2f p90=%.2f p99=%.2f max=%.2f\n", NR, sum, sum/NR, a[int(NR*0.5)], a[int(NR*0.9)], a[int(NR*0.99)], a[NR]}'
+done</code></div>
+
+      <p>本机 JDK 25 单次实测结果（同一台机器、同一 5 秒负载；数值有波动，重点看方向）：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>指标</th><th>默认目标 200ms</th><th>目标 10ms</th><th>变化</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>暂停次数</td><td>214</td><td>227</td><td>+6%（更频繁）</td></tr>
+            <tr><td>GC 总时长</td><td>891ms</td><td>1058ms</td><td>+19%</td></tr>
+            <tr><td>平均 / P50 暂停</td><td>4.16ms / 3.40ms</td><td>4.66ms / 3.22ms</td><td>中位数接近，平均略升</td></tr>
+            <tr><td>P90 / P99</td><td>7.52ms / 9.95ms</td><td>12.32ms / 14.90ms</td><td><strong>反而升高</strong></td></tr>
+            <tr><td>最大暂停</td><td>101.00ms</td><td>18.05ms</td><td><strong>明显下降</strong></td></tr>
+            <tr><td>Eden 容量中位（Region 数）</td><td>384</td><td>306</td><td>收缩约 20%</td></tr>
+            <tr><td>Evacuation Failure</td><td>0</td><td>1</td><td>多出 1 次</td></tr>
+            <tr><td>应用完成轮次（5 秒内）</td><td>210</td><td>191</td><td>-9%</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>怎么读这组对比</h3>
+
+      <ul>
+        <li><strong>目标确实会影响 Eden：</strong>预测模型为了把单次暂停压进 10ms，把 Eden 容量中位从 384 个 Region 压到 306 个——每次收得更少、跑得更勤（暂停 214 → 227 次）。</li>
+        <li><strong>但它是软目标，不是硬上限：</strong>10ms 目标下 P90 / P99 仍是 12.3ms / 14.9ms，最大 18.05ms——存活对象的复制成本摆在那里，模型压不到 10ms 以下。</li>
+        <li><strong>代价是吞吐与稳定性：</strong>GC 总时长 +19%，应用完成轮次 -9%（同样的 5 秒里少干了 9% 的活），并且多出了 1 次 <code>Evacuation Failure: Allocation</code>——Eden 更小、晋升更早，老年代余量更紧，失败风险反而上升。</li>
+        <li><strong>正确用法：</strong>目标按 SLO 与实测分布设在一个 G1 能稳定达成的区间（常见 100–200ms 量级，或按自己基线微调），一次只改这一个变量；不要把它当成「越小越好的硬指标」。</li>
+        <li><strong>顺带观察完整周期：</strong>这两份日志里还同时出现了 <code>Concurrent Start</code>、<code>Pause Remark</code>、<code>Pause Cleanup</code>、<code>Prepare Mixed</code> 与 <code>Mixed</code>（200ms 组 5 秒内各出现 41–43 次），因为它们都带 <code>Pause</code> 前缀，上面的统计把它们一起算进了暂停。想逐行解剖一轮干净周期，回到第 8 章的日志解读即可。</li>
+      </ul>
+
+      <!-- ============ 11.5 ============ -->
+      <h2 id="s11-5"><span class="h-num">11.5</span><span class="h-text">实验 4：JFR 观测——把上百次暂停聚合起来</span></h2>
+
+      <p><strong>验证什么</strong>：不用翻几千行日志，用 JDK 自带的 JFR 录制 5 秒，就能按类型统计暂停、看 IHOP 决策依据、看并发阶段耗时。回查第 8 章。继续使用实验 3 的 <code>PauseDemo3.java</code>：</p>
+
+      <div class="codeblock"><code>java -Xmx1g -Xms1g -XX:MaxGCPauseMillis=200 \
+  -XX:StartFlightRecording=filename=ch11.jfr,settings=profile,dumponexit=true \
+  -Xlog:gc:file=jfr-gc.log PauseDemo3.java
+
+<span class="cm"># 1) 看录到了哪些 GC 相关事件（数量与体积）</span>
+jfr summary ch11.jfr | grep -E "G1|GC|Safepoint"
+
+<span class="cm"># 2) 看 G1 暂停类型分布，并打印几条明细</span>
+jfr print --events jdk.G1GarbageCollection ch11.jfr | grep "type =" | sort | uniq -c
+jfr print --events jdk.G1GarbageCollection ch11.jfr | sed -n '1,12p'
+
+<span class="cm"># 3) 看自适应 IHOP 的账本</span>
+jfr print --events jdk.G1AdaptiveIHOP ch11.jfr | sed -n '1,14p'</code></div>
+
+      <p>本机实测输出节选（5 秒录制）：</p>
+
+      <div class="codeblock"><code><span class="cm"># jfr summary 事件计数（节选）</span>
+jdk.G1GarbageCollection          154
+jdk.G1AdaptiveIHOP               154
+jdk.G1BasicIHOP                  154
+jdk.G1HeapSummary                404
+jdk.GCPhasePause                 250
+jdk.GCPhasePauseLevel1           894
+jdk.GCPhaseConcurrent            288
+jdk.GCCPUTime                    250
+jdk.G1MMU                        250
+jdk.SafepointBegin               254
+
+<span class="cm"># type 分布</span>
+  7  type = "Normal"
+ 48  type = "Concurrent Start"
+ 48  type = "Prepare Mixed"
+ 51  type = "Mixed"
+
+<span class="cm"># 单条事件明细</span>
+jdk.G1GarbageCollection {
+  startTime = 15:34:07.011 (2026-12-30)
+  duration = 3.90 ms
+  gcId = 0
+  type = "Normal"
+}
+
+<span class="cm"># jdk.G1AdaptiveIHOP 首条（刚启动时样本还不足）</span>
+threshold = 460.8 MB
+thresholdPercentage = 52.94%
+ihopTargetOccupancy = 870.4 MB
+currentOccupancy = 35.6 MB
+additionalBufferSize = 393.0 MB
+predictedAllocationRate = 196.6 MB/s
+predictedMarkingDuration = 0 s
+predictionActive = false</code></div>
+
+      <h3>怎么读 JFR 输出</h3>
+
+      <ul>
+        <li><code>jdk.G1GarbageCollection</code> 的 <code>type</code> 与日志括号一一对应：154 次疏散暂停（Normal 7、Concurrent Start 48、Prepare Mixed 48、Mixed 51）。再加上 <code>jdk.GCPhasePause</code> 里 <code>name = "Pause Remark"</code> 48 次与 <code>Pause Cleanup</code> 48 次，正好凑成 250 个 <code>GCPhasePause</code> 事件（154 + 48 + 48 = 250）——和日志里逐个 <code>grep Pause</code> 数出来的结果能互相印证。</li>
+        <li><code>jdk.G1AdaptiveIHOP</code> 记录每一次 GC 后的阈值账本：<code>threshold</code>（当前阈值）、<code>thresholdPercentage</code>、<code>ihopTargetOccupancy</code>、<code>currentOccupancy</code>、<code>additionalBufferSize</code>、<code>predictedAllocationRate</code>、<code>predictedMarkingDuration</code>、<code>predictionActive</code>。首条事件 <code>predictionActive=false</code> 表示样本还不够（<code>G1AdaptiveIHOPNumInitialSamples=3</code>），此时沿用 45% 或命令行的初始阈值（第 6 章）。</li>
+        <li><code>jdk.GCPhasePauseLevel1</code>（894 条）、<code>jdk.GCPhaseConcurrent</code>（288 条）能继续下钻到具体阶段耗时；<code>jdk.G1HeapSummary</code> 给出每次 GC 前后的 Eden/Survivor/Old 用量（看晋升速率）；<code>jdk.GCCPUTime</code> 给出 user / sys / real 时间。</li>
+        <li>用 JDK Mission Control 打开同一个 <code>.jfr</code> 文件，可以按时间轴把 GC 暂停与业务请求叠加——这就是第 10 章说的「先把 Pause 和 p999 对齐」。</li>
+      </ul>
+
+      <!-- ============ 11.6 ============ -->
+      <h2 id="s11-6"><span class="h-num">11.6</span><span class="h-text">实验 5：同负载 G1 vs ZGC A/B</span></h2>
+
+      <p><strong>验证什么</strong>：同样的堆与分配负载，G1 与 ZGC 的停顿形态差多少？两者的日志怎么读？回查第 9 章。继续使用 <code>PauseDemo3.java</code>（1GB 堆、5 秒）：</p>
+
+      <div class="codeblock"><code><span class="cm"># G1：默认收集器（结果见实验 3 的 pause-200.log）</span>
+java -Xmx1g -Xms1g -XX:MaxGCPauseMillis=200 -Xlog:gc*,gc+phases=info:file=g1-ab.log PauseDemo3.java
+
+<span class="cm"># ZGC：注意 STW 暂停想看到「X ms」级别的行，要开 gc*（含 gc+phases）</span>
+java -Xmx1g -Xms1g -XX:+UseZGC -Xlog:gc*,gc+phases=info:file=zgc-ab.log PauseDemo3.java</code></div>
+
+      <p>本机 JDK 25 单次实测对比（同机、同 1GB 堆、同 5 秒负载）：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>指标</th><th>G1（默认目标 200ms）</th><th>ZGC（JDK 25 默认分代）</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>STW 暂停事件</td><td>214 次 <code>Pause</code>（含 Young / Mixed / Remark / Cleanup）</td><td>381 个暂停点（<code>Y/O: Pause Mark Start / Mark End / Relocate Start</code>）</td></tr>
+            <tr><td>STW 总时长</td><td>891ms</td><td>3.044ms</td></tr>
+            <tr><td>平均 / 最长暂停</td><td>4.16ms / 101.00ms</td><td>0.008ms / 0.025ms（25µs）</td></tr>
+            <tr><td>回收次数</td><td>214 个暂停（其中 130 次疏散暂停 + 84 次 Remark/Cleanup）</td><td>184 次 Minor + 42 次 Major 回收（含并发工作）</td></tr>
+            <tr><td>5 秒内应用轮次</td><td>210</td><td>298</td></tr>
+            <tr><td>日志代表行</td><td><code>GC(0) Pause Young (Normal) (G1 Evacuation Pause) 51M-&gt;50M(1024M) 4.113ms</code></td><td><code>GC(0) Y: Pause Mark Start (Major) 0.011ms</code><br><code>GC(111) Minor Collection (Allocation Rate) 786M(77%)-&gt;214M(21%) 0.004s</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>怎么读这组 A/B</h3>
+
+      <ul>
+        <li><strong>停顿形态一目了然：</strong>G1 的 STW 是毫秒级到百毫秒级（这次最长 101ms 出现在一次 <code>Pause Young (Normal)</code>），ZGC 的 STW 只有几十微秒（最长 25µs），且与堆大小无关——这正是第 9 章定位图的现场版。</li>
+        <li><strong>ZGC 的日志别读错：</strong><code>Minor Collection (Allocation Rate) 786M(77%)-&gt;214M(21%) 0.004s</code> 里的 <code>0.004s</code> 是<strong>整次回收的总耗时（主要是并发工作）</strong>，不是停顿；STW 只体现在带 <code>Pause</code> 的 <code>gc+phases</code> 行上（<code>Y: Pause Mark Start (Major) 0.011ms</code> 这种），看它才是看 ZGC 的暂停。</li>
+        <li><strong>ZGC 的代价没记在这张表里：</strong>ZGC 把标记与重定位搬到后台并发线程（日志里 <code>Using 4 Workers for Young Generation</code> / <code>Using 2 Workers for Old Generation</code>），需要更多 CPU 与堆余量、不支持压缩对象指针（第 9 章）；这份 5 秒玩具负载只验证停顿形态，不是吞吐基准（ZGC 这 5 秒跑完 298 轮多于 G1 的 210 轮，也与并发完成回收、暂停占用业务时间少有关，但不能外推为「ZGC 吞吐更高」）。</li>
+        <li><strong>选型别用这个 Demo 拍板：</strong>按第 9 章决策树，用真实服务、固定版本、CPU / 内存配额一致的同条件压测对比吞吐、p999 与资源占用，再决定留 G1 还是迁 ZGC。</li>
+      </ul>
+
+      <!-- ============ 11.7 ============ -->
+      <h2 id="s11-7"><span class="h-num">11.7</span><span class="h-text">前沿演进：JDK 24 → JDK 28（EA）</span></h2>
+
+      <p>第 2 章给过 G1 从 JDK 7 到 27 的完整演进年表。这里只看最近五个版本，重点回答一个问题：<strong>升级 JDK 对我们使用和调优 G1 有什么实际影响？</strong></p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 370" role="img" aria-label="JDK 24 到 JDK 28 的 G1 演进：JDK 24 的 JEP 475 晚屏障展开；JDK 25 的选区与 RSet 共享等内部优化；JDK 26 的 JEP 522 减少同步开销提升吞吐；JDK 27 的 JEP 523 G1 全环境默认与 JEP 534 紧凑对象头默认；JDK 28 处于 EA，变化以 ZGC 与 Shenandoah 为主，不改变 G1 默认地位。">
+            <text x="30" y="26" font-size="12.8" font-weight="800" class="svg-ink">JDK 24 → JDK 28（EA）：G1 还在变快，默认范围也在扩大</text>
+            <text x="30" y="45" font-size="10.2" class="svg-muted">只列与 G1 直接相关的变化；基准 JDK 25 LTS / JDK 27，JDK 28 截至 2026-12-30 为早期访问（EA）</text>
+
+            <!-- axis -->
+            <line x1="60" y1="112" x2="850" y2="112" class="svg-line" stroke-width="2"/>
+            <polygon points="860,112 848,107 848,117" class="svg-muted"/>
+
+            <!-- nodes -->
+            <circle cx="100" cy="112" r="22" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".65" stroke-width="1.5"/>
+            <text x="100" y="117" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-blue">24</text>
+            <text x="100" y="82" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">JDK 24</text>
+
+            <circle cx="275" cy="112" r="22" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".65" stroke-width="1.5"/>
+            <text x="275" y="117" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-teal">25</text>
+            <text x="275" y="82" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">JDK 25</text>
+
+            <circle cx="450" cy="112" r="22" fill="#d97706" fill-opacity=".14" stroke="#d97706" stroke-opacity=".65" stroke-width="1.5"/>
+            <text x="450" y="117" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-amber">26</text>
+            <text x="450" y="82" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">JDK 26</text>
+
+            <circle cx="625" cy="112" r="22" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".7" stroke-width="1.8"/>
+            <text x="625" y="117" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-violet">27</text>
+            <text x="625" y="82" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-ink">JDK 27</text>
+
+            <circle cx="800" cy="112" r="22" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8" stroke-opacity=".7" stroke-width="1.5" stroke-dasharray="4 3"/>
+            <text x="800" y="117" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-muted">28</text>
+            <text x="800" y="82" text-anchor="middle" font-size="11.4" font-weight="800" class="svg-muted">JDK 28（EA）</text>
+
+            <!-- cards -->
+            <rect x="18" y="150" width="164" height="152" rx="12" class="svg-panel"/>
+            <text x="30" y="172" font-size="10.6" font-weight="800" class="svg-blue">2025-03 · 屏障更轻</text>
+            <text x="30" y="194" font-size="9.3" font-weight="700" class="svg-ink">JEP 475 晚屏障展开</text>
+            <text x="30" y="214" font-size="9.1" class="svg-ink2">C2 更晚展开写屏障</text>
+            <text x="30" y="231" font-size="9.1" class="svg-ink2">生成更干净的代码</text>
+            <text x="30" y="248" font-size="9.1" class="svg-ink2">屏障开销降低</text>
+            <text x="30" y="270" font-size="9" class="svg-muted">使用者无需改参数</text>
+
+            <rect x="193" y="150" width="164" height="152" rx="12" class="svg-panel"/>
+            <text x="205" y="172" font-size="10.6" font-weight="800" class="svg-teal">2025-09 · 内部优化</text>
+            <text x="205" y="194" font-size="9.3" font-weight="700" class="svg-ink">选区与 RSet 共享优化</text>
+            <text x="205" y="214" font-size="9.1" class="svg-ink2">内部实现持续打磨</text>
+            <text x="205" y="231" font-size="9.1" class="svg-ink2">对象头默认仍 12 字节</text>
+            <text x="205" y="248" font-size="9.1" class="svg-ink2">（紧凑对象头 27 才默认）</text>
+            <text x="205" y="270" font-size="9" class="svg-muted">使用者无需改参数</text>
+
+            <rect x="368" y="150" width="164" height="152" rx="12" class="svg-panel"/>
+            <text x="380" y="172" font-size="10.6" font-weight="800" class="svg-amber">2026-03 · 吞吐更高</text>
+            <text x="380" y="194" font-size="9.3" font-weight="700" class="svg-ink">JEP 522 减少同步开销</text>
+            <text x="380" y="214" font-size="9.1" class="svg-ink2">提升 G1 吞吐</text>
+            <text x="380" y="231" font-size="9.1" class="svg-ink2">缩小与 Parallel 差距</text>
+            <text x="380" y="248" font-size="9.1" class="svg-ink2">含引用 Humongous</text>
+            <text x="380" y="265" font-size="9.1" class="svg-ink2">对象可更早回收</text>
+
+            <rect x="543" y="150" width="164" height="152" rx="12" class="svg-panel"/>
+            <text x="555" y="172" font-size="10.6" font-weight="800" class="svg-violet">2026-09 · 全环境默认</text>
+            <text x="555" y="194" font-size="9.3" font-weight="700" class="svg-ink">JEP 523 + JEP 534</text>
+            <text x="555" y="214" font-size="9.1" class="svg-ink2">G1 成为所有环境默认</text>
+            <text x="555" y="231" font-size="9.1" class="svg-ink2">小容器不再退回 Serial</text>
+            <text x="555" y="248" font-size="9.1" class="svg-ink2">紧凑对象头默认</text>
+            <text x="555" y="265" font-size="9.1" class="svg-ink2">对象头 12 → 8 字节</text>
+
+            <rect x="718" y="150" width="164" height="152" rx="12" class="svg-panel"/>
+            <text x="730" y="172" font-size="10.6" font-weight="800" class="svg-muted">EA · 尚未 GA</text>
+            <text x="730" y="194" font-size="9.3" font-weight="700" class="svg-ink">主要变化在 ZGC / Shen</text>
+            <text x="730" y="214" font-size="9.1" class="svg-ink2">JEP 545 / 546（ZGC）</text>
+            <text x="730" y="231" font-size="9.1" class="svg-ink2">JEP 535（Shen 分代默认）</text>
+            <text x="730" y="248" font-size="9.1" class="svg-ink2">不改变 G1 默认地位</text>
+            <text x="730" y="270" font-size="9" class="svg-muted">生产用 25 LTS / 27</text>
+
+            <text x="30" y="326" font-size="9.8" class="svg-muted">注：条目口径与第 2 章演进年表、第 9 章横向对比一致；JEP 475 / 522 属于「无感变快」——不需要改任何 G1 参数。</text>
+            <text x="30" y="346" font-size="9.8" class="svg-muted">JDK 27 升级要特别核对一次默认收集器：小规格环境从「自动退回 Serial」变为「默认 G1」，用实验 1 的命令验证。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 11-3</span>
+          <span>JDK 24–28（EA）与 G1 直接相关的变化：屏障优化 → 同步优化 → 全环境默认 + 紧凑对象头；JDK 28 未 GA，变化集中在 ZGC / Shenandoah。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <ul>
+        <li><strong>JDK 24 · JEP 475（Late Barrier Expansion for G1）：</strong>C2 编译器把写屏障的展开推迟到后端，生成的代码更干净，屏障开销降低（第 4 章）。对使用者：升级即受益，不改参数。</li>
+        <li><strong>JDK 25（基准 LTS）：</strong>选区与 RSet 共享等内部优化持续打磨（第 2、9 章口径）；G1 仍是默认，对象头默认还是传统 12 字节（<code>UseCompactObjectHeaders=false</code>，实验 1 的 <code>gc+metaspace</code> 日志里也能看到 <code>UseCompactObjectHeaders 0</code>）。</li>
+        <li><strong>JDK 26 · JEP 522（G1 GC: Improve Throughput by Reducing Synchronization）：</strong>减少应用线程与 GC 线程之间的同步开销，提升 G1 吞吐、缩小与 Parallel 的传统差距；含引用的 Humongous 对象可更早回收（第 2 章）。对使用者：同样是无感变快。</li>
+        <li><strong>JDK 27 · JEP 523 + JEP 534：</strong>JEP 523 让 G1 成为<strong>所有环境</strong>的默认收集器——取消此前小规格环境（极小容器、低核开发机）自动退回 Serial 的逻辑；JEP 534 让紧凑对象头成为默认（对象头 12 → 8 字节，对堆内存敏感的服务是免费收益）。升级注意：若旧部署依赖「小容器自动 Serial」，升级后用实验 1 的命令核对并在需要时显式指定；使用了依赖对象头布局的观测工具 / agent（如某些 JOL、字节码增强）时，升级前先验证。</li>
+        <li><strong>JDK 28（EA，截至 2026-12-30 未 GA）：</strong>目前可见的变化主要围绕 ZGC（JEP 545 / 546）与 Shenandoah（JEP 535 分代默认），不改变 G1 的默认地位。生产继续选 JDK 25 LTS 或 JDK 27；EA 内容以最终 GA 为准。</li>
+      </ul>
+
+      <!-- ============ 11.8 ============ -->
+      <h2 id="s11-8"><span class="h-num">11.8</span><span class="h-text">全书因果链：把 11 章串成一条线</span></h2>
+
+      <p>合上小册之前，用一条因果链把全书收拢。第 1 章的阅读心法说过：不要背名词，抓住「<strong>停顿来自哪里 → G1 用什么机制消掉它 → 为此付出了什么代价 → 什么场景下这笔交易划算</strong>」。现在我们可以把每个环节都指回具体章节：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 392" role="img" aria-label="全书因果链：第一行四张卡片分别为为什么需要 G1、把停顿装进预算、跨区引用记账、并发标记；第二行四张卡片分别为疏散执行与兜底、周期与日志、横向选型、调优排障与实验；底部总结一句话：停顿来自疏散，用 Region 与预测把每次收多少变成可调预算，代价是 RSet、写屏障、并发线程与失败兜底。">
+            <text x="30" y="26" font-size="12.8" font-weight="800" class="svg-ink">全书因果链：一个「停顿从哪来、拿什么换、到哪去用」的闭环</text>
+            <text x="30" y="45" font-size="10.2" class="svg-muted">每一章给这条链补一个环节；卡片底部的章节号可随时回查</text>
+
+            <!-- Row 1 -->
+            <rect x="16" y="70" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="28" y="92" font-size="10.9" font-weight="800" class="svg-blue">① 为什么需要 G1</text>
+            <text x="28" y="112" font-size="9.2" class="svg-ink2">CMS 碎片 · Parallel 停顿</text>
+            <text x="28" y="129" font-size="9.2" class="svg-ink2">目标：可预测的停顿</text>
+            <text x="28" y="146" font-size="9.2" class="svg-muted">第 1–2 章</text>
+
+            <line x1="212" y1="116" x2="236" y2="116" class="svg-line" stroke-width="1.6"/>
+            <polygon points="240,116 231,111.5 231,120.5" class="svg-muted"/>
+
+            <rect x="240" y="70" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="252" y="92" font-size="10.9" font-weight="800" class="svg-teal">② 把停顿装进预算</text>
+            <text x="252" y="112" font-size="9.2" class="svg-ink2">Region 分区 + 停顿预测</text>
+            <text x="252" y="129" font-size="9.2" class="svg-ink2">每次收多少 = 模型决定</text>
+            <text x="252" y="146" font-size="9.2" class="svg-muted">第 3、6 章</text>
+
+            <line x1="436" y1="116" x2="460" y2="116" class="svg-line" stroke-width="1.6"/>
+            <polygon points="464,116 455,111.5 455,120.5" class="svg-muted"/>
+
+            <rect x="464" y="70" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="476" y="92" font-size="10.9" font-weight="800" class="svg-amber">③ 跨区引用记账</text>
+            <text x="476" y="112" font-size="9.2" class="svg-ink2">写屏障 → 卡表 → Refine</text>
+            <text x="476" y="129" font-size="9.2" class="svg-ink2">RSet：谁引用了我</text>
+            <text x="476" y="146" font-size="9.2" class="svg-muted">第 4 章</text>
+
+            <line x1="660" y1="116" x2="684" y2="116" class="svg-line" stroke-width="1.6"/>
+            <polygon points="688,116 679,111.5 679,120.5" class="svg-muted"/>
+
+            <rect x="688" y="70" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="700" y="92" font-size="10.9" font-weight="800" class="svg-violet">④ 并发标记</text>
+            <text x="700" y="112" font-size="9.2" class="svg-ink2">SATB 快照 · Remark</text>
+            <text x="700" y="129" font-size="9.2" class="svg-ink2">提前算出存活账本</text>
+            <text x="700" y="146" font-size="9.2" class="svg-muted">第 5 章</text>
+
+            <!-- connector row1 -> row2 -->
+            <polyline points="786,162 786,184 114,184 114,200" fill="none" class="svg-line" stroke-width="1.6"/>
+            <polygon points="114,204 109.5,195 118.5,195" class="svg-muted"/>
+
+            <!-- Row 2 -->
+            <rect x="16" y="206" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="28" y="228" font-size="10.9" font-weight="800" class="svg-red">⑤ 疏散执行与兜底</text>
+            <text x="28" y="248" font-size="9.2" class="svg-ink2">复制 · PLAB · 转发指针</text>
+            <text x="28" y="265" font-size="9.2" class="svg-ink2">搬不动 → 疏散失败 → Full GC</text>
+            <text x="28" y="282" font-size="9.2" class="svg-muted">第 7 章</text>
+
+            <line x1="212" y1="252" x2="236" y2="252" class="svg-line" stroke-width="1.6"/>
+            <polygon points="240,252 231,247.5 231,256.5" class="svg-muted"/>
+
+            <rect x="240" y="206" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="252" y="228" font-size="10.9" font-weight="800" class="svg-blue">⑥ 周期与日志</text>
+            <text x="252" y="248" font-size="9.2" class="svg-ink2">Young → 并发标记 → Mixed</text>
+            <text x="252" y="265" font-size="9.2" class="svg-ink2">gc* 日志 · JFR</text>
+            <text x="252" y="282" font-size="9.2" class="svg-muted">第 8 章</text>
+
+            <line x1="436" y1="252" x2="460" y2="252" class="svg-line" stroke-width="1.6"/>
+            <polygon points="464,252 455,247.5 455,256.5" class="svg-muted"/>
+
+            <rect x="464" y="206" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="476" y="228" font-size="10.9" font-weight="800" class="svg-teal">⑦ 横向选型</text>
+            <text x="476" y="248" font-size="9.2" class="svg-ink2">G1 vs Parallel / ZGC / Shen</text>
+            <text x="476" y="265" font-size="9.2" class="svg-ink2">留还是走 · 迁移清单</text>
+            <text x="476" y="282" font-size="9.2" class="svg-muted">第 9 章</text>
+
+            <line x1="660" y1="252" x2="684" y2="252" class="svg-line" stroke-width="1.6"/>
+            <polygon points="688,252 679,247.5 679,256.5" class="svg-muted"/>
+
+            <rect x="688" y="206" width="196" height="92" rx="12" class="svg-panel"/>
+            <text x="700" y="228" font-size="10.9" font-weight="800" class="svg-amber">⑧ 调优、排障与实验</text>
+            <text x="700" y="248" font-size="9.2" class="svg-ink2">先观测、后参数；诊断树</text>
+            <text x="700" y="265" font-size="9.2" class="svg-ink2">5 个实验亲手复现</text>
+            <text x="700" y="282" font-size="9.2" class="svg-muted">第 10–11 章</text>
+
+            <!-- bottom banner -->
+            <rect x="16" y="316" width="868" height="58" rx="10" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".35"/>
+            <text x="30" y="339" font-size="9.9" class="svg-ink">停顿来自疏散 → 用 Region + 预测模型把「每次收多少」变成可调预算 → 代价是 RSet / 写屏障 / 并发线程 / 失败兜底</text>
+            <text x="30" y="360" font-size="9.9" class="svg-ink">→ 4–16GB、50–500ms 级尾延迟的常见服务里这笔交易最划算；JDK 27 起 G1 是全环境默认（JEP 523）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 11-4</span>
+          <span>全书因果链回顾：为什么 → 预算 → 记忆集 → 并发标记 → 疏散与兜底 → 日志 → 选型 → 调优与实验。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>如果只能带走三句话：① <strong>G1 的本质是「用 Region 分区 + 停顿预测，把原本一次做完的 STW 疏散切成可调预算」</strong>；② <strong>所有代价都来自同一个目标</strong>——为了只收一部分、边跑边找垃圾，才有了写屏障、RSet、并发线程和失败兜底；③ <strong>默认 G1 起步，先观测后调参，选型与调参都回到那条因果链</strong>。</p>
+
+      <!-- ============ 11.9 ============ -->
+      <h2 id="s11-9"><span class="h-num">11.9</span><span class="h-text">术语表</span></h2>
+
+      <p>按全书出现顺序整理的最小术语集。每个词给出一句话定义与展开章节，方便回查：</p>
+
+      <div class="grid-3">
+        <div class="mini-card term-card">
+          <h4>Region <span class="en">Heap Region</span></h4>
+          <p>堆的最小管理单元：1–32MB（自动推导上限）、2 的幂、约 2048 个；角色有 Eden / Survivor / Old / Humongous / Free，随回收动态流转。</p>
+          <span class="where">第 3 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Humongous <span class="en">大对象</span></h4>
+          <p>大小<strong>严格大于</strong>半个 Region 的对象（如 1MB Region 下 &gt;512KB）：占连续多个 Region、直接归老年代、通常不搬移，只在急切回收 / Remark / Full GC 时释放。</p>
+          <span class="where">第 3 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>卡表与脏卡 <span class="en">Card Table / Dirty Card</span></h4>
+          <p>把堆按卡（默认 512 字节）划分的字节数组；对象引用被写入后，写后屏障把对应卡标为「脏」，等待细化进 RSet。</p>
+          <span class="where">第 4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Refine <span class="en">并发细化</span></h4>
+          <p>Refine 线程扫描脏卡，把其中的跨 Region 引用细化进 RSet；默认线程上限等于 ParallelGCThreads，由 G1ConcRefinementThreads 调整。</p>
+          <span class="where">第 4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>RSet <span class="en">Remembered Set · 记忆集</span></h4>
+          <p>每个 Region 一份「谁引用了我」的索引（PRT，容器是 G1CardSet）；GC 收一个 Region 时只扫它的 RSet，不必扫整个堆；有原生内存成本。</p>
+          <span class="where">第 4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>写屏障 <span class="en">Write Barrier</span></h4>
+          <p>编译器在引用赋值处插入的检查：写前屏障把被覆盖的旧引用交给 SATB 缓冲，写后屏障给脏卡打标（G1 没有读屏障）。JDK 24 JEP 475 晚展开降低开销。</p>
+          <span class="where">第 4 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>SATB <span class="en">Snapshot-At-The-Beginning</span></h4>
+          <p>并发标记的正确性协议：把标记开始时仍然可达的对象都当作存活；被覆盖的旧引用由写前屏障记录进 SATB 缓冲，稍后补标，避免漏标。</p>
+          <span class="where">第 5 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Concurrent Start <span class="en">并发标记起点</span></h4>
+          <p>一种特殊的年轻代暂停（日志 <code>Pause Young (Concurrent Start)</code>）：既做一次 Young GC，又启动并发标记周期；老年代占用到达 IHOP 时触发。</p>
+          <span class="where">第 5、8 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Remark <span class="en">最终标记暂停</span></h4>
+          <p>并发标记收尾的 STW 暂停：排空 SATB 缓冲、处理弱引用与类卸载、完成存活统计、回收全空 Region、选定 Mixed GC 候选与需重建 RSet 的区。</p>
+          <span class="where">第 5、8 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Cleanup <span class="en">清理暂停</span></h4>
+          <p>Remark 之后的短暂停：只负责 RSet 跟踪状态收尾，并决定是否进入 Space-Reclamation（接下来是否进行 Mixed 回收）。</p>
+          <span class="where">第 5、8 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Prepare Mixed <span class="en">过渡型年轻代回收</span></h4>
+          <p>Young-Only 阶段的最后一次年轻代回收（<code>Pause Young (Prepare Mixed)</code>）：不做老年代回收，只完成从 Young-Only 到 Space-Reclamation 的切换。</p>
+          <span class="where">第 6、8 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Mixed GC <span class="en">混合回收</span></h4>
+          <p>Space-Reclamation 阶段的回收（<code>Pause Young (Mixed)</code>）：收集集 = 年轻代 + 一部分高 GC 效率的老年代候选 Region，分批回收老年代。</p>
+          <span class="where">第 6、8 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Collection Set <span class="en">CSet · 收集集</span></h4>
+          <p>一次 STW 回收中选中要疏散的 Region 集合：Young GC 就是年轻代；Mixed GC 还会加入老年代候选。每次收几个由停顿预测模型决定。</p>
+          <span class="where">第 6 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>IHOP / 自适应 IHOP <span class="en">Initiating Heap Occupancy Percent</span></h4>
+          <p>启动并发标记的老年代占用阈值：静态模式由 <code>-XX:InitiatingHeapOccupancyPercent</code>（默认 45）决定；默认开启自适应（<code>G1UseAdaptiveIHOP</code>），按标记耗时与晋升速率动态调整；要固定阈值须同时加 <code>-XX:-G1UseAdaptiveIHOP</code>。</p>
+          <span class="where">第 6、10 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>停顿预测模型 <span class="en">Pause Prediction Model</span></h4>
+          <p>用衰减平均与每个 Region 的历史疏散代价，预测「这一轮收这么多会不会超过 <code>MaxGCPauseMillis</code>」，据此决定 Eden 大小与 CSet 规模。</p>
+          <span class="where">第 6 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>GC 效率 <span class="en">GC Efficiency</span></h4>
+          <p>老年代候选 Region 的排序依据：预估可回收空间 ÷ 预估回收耗时（而非单纯垃圾率）；CollectionSetChooser 按它从高到低选候选。</p>
+          <span class="where">第 6 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>TLAB / PLAB</h4>
+          <p>线程私有分配缓冲：TLAB 用于业务线程在 Eden 里快速分配；PLAB 用于 GC 疏散时每个 GC 线程把对象复制到目标 Region。</p>
+          <span class="where">第 3、7 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Evacuation Failure <span class="en">疏散失败 · 旧称 to-space exhausted</span></h4>
+          <p>疏散时目标区空间不足（<code>Allocation</code>）或对象被钉住（<code>Pinned</code>），部分对象搬不走；日志行尾追加 <code>(Evacuation Failure: …)</code>；本暂停腾不出空间时触发 Full GC 兜底。</p>
+          <span class="where">第 7、10 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>Pause Full <span class="en">Full GC / G1 Compaction Pause</span></h4>
+          <p>整堆 STW 原位标记-压缩（JDK 10+ 并行，JEP 307），五个阶段：Mark live objects → Prepare compaction → Adjust pointers → Compact heap → Reset Metadata；正常循环里不该出现。</p>
+          <span class="where">第 2、7、8 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>G1ReservePercent</h4>
+          <p>预留堆比例（默认 10）：防晋升失败，同时扩大自适应 IHOP 的预留缓冲让标记更早启动。</p>
+          <span class="where">第 6、10 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>G1HeapWastePercent</h4>
+          <p>可容忍「不收」的垃圾比例（默认 5）：可回收空间低于它就结束本轮 Space-Reclamation，避免不划算的 Mixed。</p>
+          <span class="where">第 6、10 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>G1MixedGCLiveThresholdPercent</h4>
+          <p>Mixed 候选存活率上限（默认 85，实验参数）：存活率高于它的老年代 Region 不进候选。</p>
+          <span class="where">第 6、10 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>G1RSetUpdatingPauseTimePercent</h4>
+          <p>暂停内做 RSet 更新的时间预算（默认 10，占停顿目标百分比）：调高把更多细化挪进暂停，并发细化少抢业务 CPU，但暂停变长。</p>
+          <span class="where">第 10 章展开</span>
+        </div>
+        <div class="mini-card term-card">
+          <h4>JFR / NMT <span class="en">观测工具</span></h4>
+          <p>JFR（JDK Flight Recorder）聚合 GC 事件（<code>G1GarbageCollection</code>、<code>G1AdaptiveIHOP</code>、<code>GCPhasePause</code> 等）；NMT（Native Memory Tracking）核对 RSet / 元数据等原生内存。</p>
+          <span class="where">第 8、10、11 章展开</span>
+        </div>
+      </div>
+
+      <!-- ============ 11.10 ============ -->
+      <h2 id="s11-10"><span class="h-num">11.10</span><span class="h-text">JEP 年表：与 G1 相关的关键节点</span></h2>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>JEP</th><th>JDK / 时间</th><th>标题 / 内容</th><th>对 G1 与使用者的影响</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>JEP 248</td><td>JDK 9（2017）</td><td>Make G1 the Default Garbage Collector</td><td>G1 成为服务端默认收集器；CMS 被弃用（JEP 291）。小规格环境仍可能自动退回 Serial</td></tr>
+            <tr><td>JEP 307</td><td>JDK 10（2018）</td><td>Parallel Full GC for G1</td><td>Full GC 并行化，兜底停顿缩短；<code>Pause Full</code> 五阶段并行执行</td></tr>
+            <tr><td>JEP 344</td><td>JDK 12（2019）</td><td>Abortable Mixed Collections for G1</td><td>Mixed 回收超出停顿目标时可中止，保住停顿预算</td></tr>
+            <tr><td>JEP 346</td><td>JDK 12（2019）</td><td>Promptly Return Unused Committed Memory from G1</td><td>空闲时可归还堆内存：<code>G1PeriodicGCInterval</code>、<code>G1PeriodicGCSystemLoadThreshold</code>、<code>G1PeriodicGCInvokesConcurrent</code></td></tr>
+            <tr><td>JEP 345</td><td>JDK 14（2020）</td><td>NUMA-Aware Memory Allocation for G1</td><td>多路 NUMA 机器上的对象分配更友好</td></tr>
+            <tr><td>JEP 423</td><td>JDK 22（2024）</td><td>Region Pinning for G1</td><td>JNI 临界区（<code>GetPrimitiveArrayCritical</code> 等）从「全局禁用 GC」变为「钉住相关 Region」；与 <code>(Evacuation Failure: Pinned)</code> 相关</td></tr>
+            <tr><td>JEP 475</td><td>JDK 24（2025-03）</td><td>Late Barrier Expansion for G1</td><td>C2 更晚展开写屏障，生成更干净的代码、降低写屏障开销（无感受益）</td></tr>
+            <tr><td>JEP 522</td><td>JDK 26（2026-03）</td><td>G1 GC: Improve Throughput by Reducing Synchronization</td><td>减少应用线程与 GC 线程之间的同步开销，提升吞吐、缩小与 Parallel 的差距；含引用 Humongous 对象可更早回收</td></tr>
+            <tr><td>JEP 523</td><td>JDK 27（2026-09-15 GA）</td><td>G1 成为所有环境的默认收集器（取消 Serial 回退）</td><td>小容器 / 低核机器也默认 G1；Serial 只能显式 <code>-XX:+UseSerialGC</code> 指定</td></tr>
+            <tr><td>JEP 534</td><td>JDK 27（2026-09-15 GA）</td><td>紧凑对象头默认</td><td>对象头 12 → 8 字节，堆内存与缓存更省；升级前验证依赖对象布局的工具 / agent</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>说明：JDK 28 截至 2026-12-30 处于早期访问（EA），目前可见的新特性围绕 ZGC（JEP 545 / 546）与 Shenandoah（JEP 535 分代默认），不改变 G1 的默认地位，本册不将其作为生产依据。</p>
+
+      <!-- ============ 11.11 ============ -->
+      <h2 id="s11-11"><span class="h-num">11.11</span><span class="h-text">FAQ：十条高频疑问速答</span></h2>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">Q1</span>
+          <h4>JDK 27 默认 G1 了，还要显式写 <code>-XX:+UseG1GC</code> 吗？</h4>
+          <p>不用。JDK 27（JEP 523）起所有环境默认 G1；显式写只是写明意图、兼容旧版本或防止被其他参数覆盖。JDK 9–26 在极小容器 / 低核机器上可能自动退回 Serial（实验 1 用 <code>-XX:ActiveProcessorCount=1</code> 在 JDK 25 复现过 <code>-XX:+UseSerialGC</code>）——升级 JDK 27 前用 <code>-XX:+PrintCommandLineFlags</code> 或启动日志 <code>Using G1</code> 核对一次。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q2</span>
+          <h4>设了 <code>-XX:InitiatingHeapOccupancyPercent=15</code>，为什么阈值还是会变？</h4>
+          <p>因为 <code>G1UseAdaptiveIHOP</code> 默认是 true：JDK 25 实测只设 IHOP 时该开关仍为 true，IHOP 只作为自适应启动前的初始阈值（前 3 个样本）。要固定阈值必须同时写 <code>-XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=15</code>；只是想更早启动，优先加大 <code>G1ReservePercent</code>。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q3</span>
+          <h4>200ms 是硬上限吗？日志里为什么出现 300ms 的 Pause？</h4>
+          <p>不是，<code>MaxGCPauseMillis</code> 是软目标。预测失准、存活率突增、Mixed 回收的老年代部分、Remark 引用处理、以及 <code>Pause Full</code> 都可能超过它。超过时按第 10 章诊断树先分类（哪类暂停、年轻代还是老年代占大头），不要直接把目标再压低——实验 3 显示压到 10ms 后 P99 反而升高、GC 总时长 +19%、多出 Evacuation Failure。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q4</span>
+          <h4>G1 适合多大的堆？小服务用 G1 合适吗？</h4>
+          <p>JDK 27 起 G1 是全环境默认，小容器也能用；常见舒适区是 4–16GB 堆、尾延迟需求 50–500ms 量级（第 9 章）。纯批处理、吞吐优先且停顿无感的场景可实测 Parallel；需要 &lt;10ms 级停顿、堆几十 GB 以上且 CPU / 内存有余量时评估 ZGC（或保留压缩指针的 Shenandoah）。一切以自己服务的同条件压测为准。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q5</span>
+          <h4>为什么日志里只有 Young GC，没有 Mixed GC？</h4>
+          <p>Mixed 需要三步都发生：① 老年代占用到达 IHOP 触发并发标记（日志出现 <code>Concurrent Start</code> 与 <code>Concurrent Mark Cycle</code>）；② 标记后发现存活率低于 <code>G1MixedGCLiveThresholdPercent</code>（默认 85）且有垃圾的老年代 Region 成为候选；③ Cleanup 判定值得回收（候选可回收空间超过 <code>G1HeapWastePercent</code> 等条件），才会出现 <code>Prepare Mixed</code> 与 <code>Mixed</code>。小堆 + 默认 45% IHOP 时经常连标记周期都不会启动（第 8 章用低 IHOP 完整复现过一轮周期，可配合理解）。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q6</span>
+          <h4>日志里的 <code>Concurrent Undo Cycle</code> 是什么？</h4>
+          <p>JDK 16+ 的短路优化：<code>Concurrent Start</code> 之后，如果老年代占用因为疏散或 Humongous 急切回收又跌回 IHOP 以下，G1 判断没必要做完整标记，只并发清理内部状态（<code>Clear Claimed Marks</code> + <code>Cleanup for Next Mark</code>），回到 Young-Only。没有 Remark / Cleanup，也不是异常（第 8 章）。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q7</span>
+          <h4>Humongous 的判定阈值到底是多少？</h4>
+          <p><strong>严格大于</strong> Region 的一半（OpenJDK 25 源码口径；第 3 章）：1MB Region 下超过 512KB 才算，正好 512KB 不算。它直接进老年代、占连续 Region、通常不搬移。实验 2 里 700KB 数组在 1MB Region 下是 Humongous，把 <code>G1HeapRegionSize</code> 调到 2m 后变成普通对象。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q8</span>
+          <h4>旧文章里的 <code>to-space exhausted</code> 去哪了？</h4>
+          <p>它是疏散失败的旧称。JDK 25 日志里不再单独打这一行，而是追加在暂停行末尾：<code>(Evacuation Failure: Allocation)</code>（目标区没空间）或 <code>(Evacuation Failure: Pinned)</code>（对象被 JNI 钉住）。看到它按第 10 章症状三处置，不要用压低 <code>MaxGCPauseMillis</code> 来治。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q9</span>
+          <h4>为什么不能设 <code>-Xmn</code> 固定年轻代？</h4>
+          <p>G1 兑现停顿目标的主要手段就是自适应调整 Eden 大小。Oracle 文档明确说：固定年轻代大小（<code>-Xmn</code> 同时设置 <code>NewSize</code> 与 <code>MaxNewSize</code>）会覆盖并<strong>实质关闭停顿控制</strong>（第 10 章纪律二）。从 Parallel 迁移时要把 <code>-Xmn</code>、<code>-XX:NewRatio</code> 等参数删干净。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Q10</span>
+          <h4>空闲服务怎么把内存还给操作系统？</h4>
+          <p>用 JEP 346 的定期回收：<code>-XX:G1PeriodicGCInterval=30000</code>（毫秒，默认 0 关闭），可配 <code>-XX:G1PeriodicGCSystemLoadThreshold</code>（系统负载高于它不触发，0 为不检查）；<code>G1PeriodicGCInvokesConcurrent</code> 默认 true，走并发周期而非 Full GC。注意若设了 <code>-Xms=-Xmx</code> + <code>+AlwaysPreTouch</code>，就是主动选择不归还，按场景取舍。</p>
+        </div>
+      </div>
+
+      <!-- ============ 11.12 ============ -->
+      <h2 id="s11-12"><span class="h-num">11.12</span><span class="h-text">小结</span></h2>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>实验 1（启动参数体检）：</strong><code>-XX:+PrintCommandLineFlags</code> 看 ergonomic 推导（14 核 → 并行 11、并发 3、细化 11、默认 <code>UseG1GC</code>）；<code>-XX:+PrintFlagsFinal</code> 核对默认值（实验参数要先解锁）；<code>-Xlog:gc,gc+init=info</code> 确认实际生效的收集器与 Region 大小；<code>-XX:ActiveProcessorCount=1</code> 在 JDK 25 上复现了小规格环境回退 <code>UseSerialGC</code>，而 JDK 27 的 JEP 523 取消了回退。</li>
+          <li><strong>实验 2（Humongous 与疏散失败）：</strong>700KB 数组在 1MB Region（阈值 512KB）下是 Humongous（<code>Humongous regions: 55-&gt;55</code>、<code>G1 Humongous Allocation</code>），调到 2MB Region 后变普通对象（<code>0-&gt;0</code>）；64MB 堆 × 500 个 700KB 对象复现了完整退化链：<code>Humongous Allocation</code> → <code>(Evacuation Failure: Allocation)</code>（to-space exhausted）→ <code>Pause Full (G1 Compaction Pause)</code> 五阶段 → OOM；<code>System.gc()</code> 默认 <code>Pause Full (System.gc())</code>，加 <code>-XX:+ExplicitGCInvokesConcurrent</code> 改为并发周期。</li>
+          <li><strong>实验 3（MaxGCPauseMillis 对比）：</strong>同 1GB 堆同负载，目标 200→10ms：暂停 214→227 次、GC 总时长 891→1058ms（+19%）、最大暂停 101→18.05ms、但 P90/P99 升至 12.32/14.90ms、Eden 容量中位 384→306、Evacuation Failure 0→1、应用轮次 210→191。结论：它是软目标；压过头换来更频繁 GC、更高尾延迟与失败风险，应按 SLO 设在能稳定达成的区间。</li>
+          <li><strong>实验 4（JFR）：</strong><code>jdk.G1GarbageCollection</code> 的 type 分布（Normal 7 / Concurrent Start 48 / Prepare Mixed 48 / Mixed 51）+ <code>GCPhasePause</code> 的 Pause Remark / Cleanup 48+48 = 250 个暂停事件，与日志 <code>grep Pause</code> 一致；<code>jdk.G1AdaptiveIHOP</code> 给出 threshold / 占用 / 预测分配率 / 预测标记耗时，启动初期 <code>predictionActive=false</code>。</li>
+          <li><strong>实验 5（G1 vs ZGC A/B）：</strong>同 1GB 堆同负载 5 秒：G1 214 次暂停合计 891ms、最长 101ms；ZGC 381 个暂停点合计 3.044ms、最长 0.025ms（25µs）；ZGC 的回收汇总行（<code>Minor Collection … 0.004s</code>）是含并发工作的总耗时，不是停顿——STW 要看 <code>gc+phases</code> 的 <code>Pause … ms</code> 行。该 Demo 只验证停顿形态，选型按第 9 章。</li>
+          <li><strong>前沿演进：</strong>JDK 24 JEP 475 晚屏障展开、JDK 25 选区与 RSet 共享等内部优化、JDK 26 JEP 522 减同步提吞吐、JDK 27 JEP 523 全环境默认 + JEP 534 紧凑对象头默认、JDK 28（EA）以 ZGC / Shenandoah 为主且不改变 G1 默认地位。升级 JDK 27 要核对小规格环境的默认收集器。</li>
+          <li><strong>附录与因果链：</strong>术语表、JEP 年表与 10 条 FAQ 可当速查；全书因果链：停顿来自疏散 → Region + 预测模型把「每次收多少」变成可调预算 → 代价是 RSet / 写屏障 / 并发线程 / 失败兜底 → 4–16GB、50–500ms 级尾延迟的常见服务里这笔交易最划算（JDK 27 起全环境默认）。</li>
+        </ol>
+      </section>
+
+      <h2 id="s11-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>不看笔记，写出复现「Humongous → Evacuation Failure → Pause Full」的最小命令，并列出日志里至少要找到的 4 个关键词（或片段）。</summary>
+          <div class="answer">
+            <p>最小命令：一个循环分配 500 个 700KB 数组的 <code>FullDemo.java</code>，执行 <code>java -Xmx64m -Xlog:gc*,gc+heap=info FullDemo.java</code>（64MB 堆自动推导 1MB Region → 阈值 512KB → 700KB 严格大于 512KB 判为 Humongous）。日志线索：① <code>Heap Region Size: 1M</code>（确认阈值来源）；② <code>Pause Young (Concurrent Start) (G1 Humongous Allocation)</code>（Humongous 分配触发标记启动）与 <code>Humongous regions: 60-&gt;60</code>（大对象占满 Region）；③ <code>(Evacuation Failure: Allocation)</code> 追加在某次 Pause 行尾，且容量回收前后几乎不变（如 <code>62M-&gt;62M</code>）；④ 紧接着 <code>Pause Full (G1 Compaction Pause)</code> 及五阶段 <code>Phase 1: Mark live objects</code> … <code>Phase 5: Reset Metadata</code>；之后仍可能继续循环并最终 <code>OutOfMemoryError</code>。若想验证 Region 大小的影响：把命令加上 <code>-XX:G1HeapRegionSize=2m</code>（或用只分配 60 个对象的 HumongousDemo），日志里 <code>Humongous regions</code> 会变成 <code>0-&gt;0</code>。</p>
+          </div>
+        </details>
+        <details>
+          <summary>实验 3 把 <code>MaxGCPauseMillis</code> 从 200 调到 10：最大暂停从 101ms 降到 18ms，但 P90 / P99 反而升到 12.3ms / 14.9ms，而且多出 1 次 Evacuation Failure。请解释原因，并说明这对设置停顿目标意味着什么。</summary>
+          <div class="answer">
+            <p>原因：G1 用停顿预测模型决定 Eden 大小与 CSet。目标压到 10ms 后，模型为了把「预测暂停」压进目标，把 Eden 容量中位从 384 个 Region 缩到 306 个：每次收得更少 → 暂停更频繁（214→227 次）→ GC 总时长 +19%；同时 Eden 更小意味着对象在年轻代被复制的次数变少、更早晋升进老年代，老年代余量更紧、晋升压力更大，于是多出了 1 次 <code>Evacuation Failure: Allocation</code>。最大暂停下降是因为极端大暂停被模型削掉了，但 P90/P99 升高说明大多数暂停反而变长且更密集——预测基于历史平均代价，对突发存活率的估计不完美，10ms 这种远低于真实复制成本的目标做不到（软目标），最终牺牲了吞吐（应用完成轮次 210→191，-9%）。含义：<code>MaxGCPauseMillis</code> 应按 SLO 与实测分布设在「G1 能稳定达成」的区间（常见 100–200ms 量级或按基线微调），不要把它当硬上限或盲目压低；改完要看整条 P50/P90/P99/max 曲线、GC 总时间、应用吞吐与 Evacuation Failure，而不是只看最大值。</p>
+          </div>
+        </details>
+        <details>
+          <summary>同事把一个 2 核 4GB 容器里的服务从 JDK 25 升级到 JDK 27，说「我们小容器好像以前默认不是 G1，现在变了」。请用 JEP 523 解释，并给出验证命令与迁移注意点。</summary>
+          <div class="answer">
+            <p>解释：JDK 9–26 虽然「G1 是默认收集器」，但在小规格环境（核数 / 内存很小）会按启发式自动退回 Serial；该服务是 2 核 4GB 小容器，升级前的实际默认收集器很可能是 Serial（或取决于具体阈值）。JDK 27 的 JEP 523 取消了回退，让 G1 成为所有环境的默认收集器，Serial 只能显式指定。验证命令：<code>java -XX:+PrintCommandLineFlags -version</code>（看 <code>-XX:+UseG1GC</code> 还是 <code>-XX:+UseSerialGC</code>），或加 <code>-Xlog:gc,gc+init=info</code> 看 <code>Using G1</code> 与启动日志；想在大机器上模拟小规格环境可加 <code>-XX:ActiveProcessorCount=2</code>（JDK 25 实测 1 核会退 <code>UseSerialGC</code>）。迁移注意：① 从 Serial 切到 G1 后，CPU 与原生内存（RSet、并发线程）会上升，2 核 / 4GB 配额要重新核对 <code>-Xmx</code> / <code>MaxRAMPercentage</code> 与容器 limit，避免被 OOMKill；② 清理旧参数：删掉固定年轻代的 <code>-Xmn</code> / <code>-XX:NewRatio</code> 等（会禁用停顿控制），不要带一堆针对 Serial 的参数过来；③ 按第 10 章设合理 <code>MaxGCPauseMillis</code> 与日志 / JFR 观测，压测对比吞吐与 p999；④ 若业务确实依赖 Serial 的低 CPU 足迹，升级后显式加 <code>-XX:+UseSerialGC</code> 即可保留旧行为（第 9、10 章）。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +1087,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 11 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 4 篇 · 第 11 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 3 章 地基：Region 堆布局、对象分配与 Humongous · G1 知识梳理</title>
-<meta name="description" content="第 3 章（编写中）：Region 大小怎么定、对象怎么在 Eden 里分配、Humongous 为什么独占连续 Region 又为什么容易引发 Full GC，以及卡表与 Region 的关系。">
+<meta name="description" content="第 3 章：G1 的 Region 堆布局——Region 大小怎么推导、五种角色如何流转、对象怎样经由 TLAB 与 Eden 分配，以及 Humongous 大对象的判定（严格大于半个 Region）、连续占区、急切回收与常见坑。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,676 @@
     <header class="chapter-head">
       <div class="eyebrow">第 2 篇 · 原理</div>
       <h1>第 3 章　地基：Region 堆布局、对象分配与 Humongous</h1>
-      <p class="lead">Region 大小怎么定、对象怎么在 Eden 里分配、Humongous 为什么独占连续 Region 又为什么容易引发 Full GC，以及卡表与 Region 的关系。</p>
+      <p class="lead">
+        第 2 章给了全景地图，从这一章开始拆零件。一切 G1 机制都发生在同一个舞台上：一块被切成许多等大 <strong>Region</strong> 的堆。
+        这一章要讲清楚四件事：为什么切成 Region、Region 多大怎么定、对象的第一次分配发生在哪里、以及那个常惹麻烦的 Humongous 大对象到底按什么规则生活。
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 3 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：进阶</span>
+        <span class="chip">约 20 分钟</span>
+        <span class="chip">前置：第 2 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
+
+      <!-- ============ 3.1 ============ -->
+      <h2 id="s3-1"><span class="h-num">3.1</span><span class="h-text">为什么把堆切成等大的 Region</span></h2>
+
+      <p>先看传统分代收集器（比如 Parallel）的堆：年轻代（Eden + 两个 Survivor）是一整块连续内存，老年代是另一整块连续内存。这带来三个绕不开的麻烦：</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">麻烦 1 · 粒度太粗</span>
+          <h4>回收单位是一整代</h4>
+          <p>年轻代要么整代收，老年代要么整代压缩。即使老年代里只有一小片最值得清，也没法「只收那一小片」。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">麻烦 2 · 碎片与压缩</span>
+          <h4>不压缩就有碎片，压缩就整堆停</h4>
+          <p>标记-清除留下不连续空位；标记-压缩要把整块老年代搬一遍，停顿随存活对象数量线性增长。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">麻烦 3 · 停顿不可控</span>
+          <h4>年轻代调大调小都是两难</h4>
+          <p>调大 → 单次复制更多对象、停顿变长；调小 → GC 更频繁、吞吐下降。没有一个「每次只做一点」的旋钮。</p>
+        </div>
       </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <p>G1 的解法是把整块堆切成许多<strong>等大的 Region</strong>（约 2048 个），让 <strong>Region 同时成为分配单位、回收单位和记账单位</strong>：</p>
+
+      <div class="callout key">
+        <span class="c-label">一句话记住 Region 的三重身份</span>
+        <p><strong>分配单位</strong>：对象按区分配，区满再要新区；<strong>回收单位</strong>：每次 GC 只挑一部分 Region 组成收集集（CSet），把里面的活对象复制走后，整个 Region 立刻归还；<strong>记账单位</strong>：每个 Region 独立维护自己的存活统计与「谁引用我」的记忆集（第 4 章）。</p>
+      </div>
+
+      <p>于是「年轻代 / 老年代」从<strong>物理上连续的两大块</strong>，变成<strong>逻辑上的两组 Region</strong>：所有 Eden 和 Survivor 角色的 Region 合起来是年轻代，所有 Old（以及 Humongous）角色的 Region 合起来是老年代——它们在内存里可以任意交错，互不相邻。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 400" role="img" aria-label="传统连续分代堆与 G1 的等大 Region 堆对比：左侧年轻代与老年代各是一整块连续内存，老年代碎片需要整块压缩；右侧堆被切成约 2048 个等大 Region，分属 Eden、Survivor、Old、Humongous、Free 五种角色，逻辑分代在物理上交错分布">
+            <!-- left panel -->
+            <rect x="30" y="44" width="400" height="280" rx="12" class="svg-panel"/>
+            <text x="46" y="68" font-size="12.5" font-weight="800" class="svg-ink">① 传统分代：每代一整块连续内存</text>
+
+            <rect x="48" y="90" width="120" height="42" rx="6" fill="#2563eb" fill-opacity=".22" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="108" y="116" text-anchor="middle" font-size="11.5" class="svg-ink2">Eden</text>
+            <rect x="172" y="90" width="48" height="42" rx="6" fill="#0d9488" fill-opacity=".22" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="196" y="116" text-anchor="middle" font-size="10.5" class="svg-ink2">S0/S1</text>
+            <rect x="224" y="90" width="190" height="42" rx="6" fill="#7c3aed" fill-opacity=".20" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="319" y="116" text-anchor="middle" font-size="11.5" class="svg-ink2">Old（连续一整块）</text>
+
+            <text x="48" y="160" font-size="11" class="svg-ink2">· 年轻代大小近似固定：调小降停顿 → 回收更频繁</text>
+            <text x="48" y="184" font-size="11" class="svg-ink2">· 老年代一整块：压缩 = 把所有活对象整体搬一遍</text>
+            <text x="48" y="208" font-size="11" class="svg-ink2">· 不能只收老年代里「最脏的一小块」：全收或全不收</text>
+
+            <!-- fragmented old bar -->
+            <rect x="48" y="230" width="70" height="26" rx="4" fill="#2563eb" fill-opacity=".30"/>
+            <rect x="122" y="230" width="40" height="26" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="166" y="230" width="62" height="26" rx="4" fill="#2563eb" fill-opacity=".30"/>
+            <rect x="232" y="230" width="52" height="26" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+            <rect x="288" y="230" width="66" height="26" rx="4" fill="#2563eb" fill-opacity=".30"/>
+            <rect x="358" y="230" width="56" height="26" rx="4" fill="#94a3b8" fill-opacity=".35"/>
+            <text x="48" y="278" font-size="10.5" class="svg-muted">老年代碎片示意：死对象留下的空位不连续，大对象放不下 → 只能整块压缩</text>
+            <text x="48" y="298" font-size="10.5" class="svg-muted">（蓝色 = 存活对象，灰色 = 已释放空隙）</text>
+
+            <!-- right panel -->
+            <rect x="470" y="44" width="400" height="280" rx="12" class="svg-panel"/>
+            <text x="486" y="68" font-size="12.5" font-weight="800" class="svg-ink">② G1：等大 Region 网格 + 逻辑分代</text>
+
+            <!-- grid 8 x 5 -->
+            <g stroke-opacity=".55">
+              <!-- row1 -->
+              <rect x="494" y="86" width="36" height="32" rx="4" fill="#2563eb" fill-opacity=".26" stroke="#2563eb"/>
+              <rect x="538" y="86" width="36" height="32" rx="4" fill="#2563eb" fill-opacity=".26" stroke="#2563eb"/>
+              <rect x="582" y="86" width="36" height="32" rx="4" fill="#2563eb" fill-opacity=".26" stroke="#2563eb"/>
+              <rect x="626" y="86" width="36" height="32" rx="4" fill="#0d9488" fill-opacity=".26" stroke="#0d9488"/>
+              <rect x="670" y="86" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="714" y="86" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="758" y="86" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="802" y="86" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <!-- row2 -->
+              <rect x="494" y="126" width="36" height="32" rx="4" fill="#2563eb" fill-opacity=".26" stroke="#2563eb"/>
+              <rect x="538" y="126" width="36" height="32" rx="4" fill="#2563eb" fill-opacity=".26" stroke="#2563eb"/>
+              <rect x="582" y="126" width="36" height="32" rx="4" fill="#0d9488" fill-opacity=".26" stroke="#0d9488"/>
+              <rect x="626" y="126" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="670" y="126" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="714" y="126" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="758" y="126" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="802" y="126" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <!-- row3 -->
+              <rect x="494" y="166" width="36" height="32" rx="4" fill="#2563eb" fill-opacity=".26" stroke="#2563eb"/>
+              <rect x="538" y="166" width="36" height="32" rx="4" fill="#0d9488" fill-opacity=".26" stroke="#0d9488"/>
+              <rect x="582" y="166" width="36" height="32" rx="4" fill="#0d9488" fill-opacity=".26" stroke="#0d9488"/>
+              <rect x="626" y="166" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="670" y="166" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="714" y="166" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="758" y="166" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="802" y="166" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <!-- row4 -->
+              <rect x="494" y="206" width="36" height="32" rx="4" fill="#2563eb" fill-opacity=".26" stroke="#2563eb"/>
+              <rect x="538" y="206" width="36" height="32" rx="4" fill="#0d9488" fill-opacity=".26" stroke="#0d9488"/>
+              <rect x="582" y="206" width="36" height="32" rx="4" fill="#d97706" fill-opacity=".26" stroke="#d97706"/>
+              <rect x="626" y="206" width="36" height="32" rx="4" fill="#d97706" fill-opacity=".26" stroke="#d97706"/>
+              <rect x="670" y="206" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="714" y="206" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="758" y="206" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="802" y="206" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <!-- row5 -->
+              <rect x="494" y="246" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="538" y="246" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="582" y="246" width="36" height="32" rx="4" fill="#0d9488" fill-opacity=".26" stroke="#0d9488"/>
+              <rect x="626" y="246" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="670" y="246" width="36" height="32" rx="4" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed"/>
+              <rect x="714" y="246" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="758" y="246" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+              <rect x="802" y="246" width="36" height="32" rx="4" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8"/>
+            </g>
+            <!-- grid labels -->
+            <text x="512" y="107" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-ink">E</text>
+            <text x="512" y="147" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-ink">E</text>
+            <text x="644" y="107" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-ink">S</text>
+            <text x="688" y="107" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-ink">O</text>
+            <text x="600" y="227" text-anchor="middle" font-size="9" font-weight="700" class="svg-ink">H</text>
+            <text x="644" y="227" text-anchor="middle" font-size="9" font-weight="700" class="svg-ink">H</text>
+
+            <!-- legend -->
+            <rect x="494" y="294" width="11" height="11" rx="3" fill="#2563eb" fill-opacity=".3"/>
+            <text x="510" y="304" font-size="9.8" class="svg-ink2">Eden</text>
+            <rect x="552" y="294" width="11" height="11" rx="3" fill="#0d9488" fill-opacity=".3"/>
+            <text x="568" y="304" font-size="9.8" class="svg-ink2">Survivor</text>
+            <rect x="630" y="294" width="11" height="11" rx="3" fill="#7c3aed" fill-opacity=".3"/>
+            <text x="646" y="304" font-size="9.8" class="svg-ink2">Old</text>
+            <rect x="686" y="294" width="11" height="11" rx="3" fill="#d97706" fill-opacity=".3"/>
+            <text x="702" y="304" font-size="9.8" class="svg-ink2">Humongous</text>
+            <rect x="782" y="294" width="11" height="11" rx="3" fill="#94a3b8" fill-opacity=".25"/>
+            <text x="798" y="304" font-size="9.8" class="svg-ink2">Free</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="340" width="840" height="46" rx="10" class="svg-panel"/>
+            <text x="46" y="358" font-size="11" class="svg-ink2">G1 不要求每一代物理连续：逻辑年轻代 = 所有 Eden + Survivor 区，逻辑老年代 = 所有 Old + Humongous 区。</text>
+            <text x="46" y="376" font-size="11" class="svg-ink2">每次 GC 只挑部分 Region 组成收集集（CSet），活对象复制到 Free 区后整区归还——这就是「局部压缩」。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-1</span>
+          <span>传统连续分代堆与 G1 Region 堆的结构对比：G1 用等大 Region + 动态角色把「整代回收」拆成「按区回收」。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 3.2 ============ -->
+      <h2 id="s3-2"><span class="h-num">3.2</span><span class="h-text">Region 多大、多少个：约 2048 个等大方块的来历</span></h2>
+
+      <p>Region 的大小是<strong>启动时一次性定好的</strong>（堆大小变了会自动重算），规则非常朴素：拿最大堆除以目标区数 2048，夹在 1 MB 到 32 MB 之间，再<strong>向上取 2 的幂</strong>。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>项目</th><th>规则</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>默认推导</td>
+              <td><code>clamp(最大堆 ÷ 2048, 1 MB, 32 MB)</code> 后向上取 2 的幂</td>
+              <td>目标区数 <code>TARGET_REGION_NUMBER = 2048</code>；自动推导上限为 32 MB</td>
+            </tr>
+            <tr>
+              <td>手动指定</td>
+              <td><code>-XX:G1HeapRegionSize=N</code></td>
+              <td>范围 1 MB–512 MB（64 位），仍会被规整为 2 的幂；不指定时默认为 0（自动）</td>
+            </tr>
+            <tr>
+              <td>允许的取值</td>
+              <td>1 MB、2 MB、4 MB、8 MB、16 MB、32 MB…（2 的幂）</td>
+              <td>必须是 2 的幂，后面会看到这是为了位运算</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 380" role="img" aria-label="G1 Region 大小推导：默认用最大堆除以 2048 得到约 2048 个区，夹在 1MB 到 32MB 再向上取 2 的幂；右侧列出不同最大堆对应的默认 Region 大小（1GB 到 128GB 对应 1MB 到 32MB）">
+            <!-- left: formula flow -->
+            <rect x="30" y="40" width="370" height="270" rx="12" class="svg-panel"/>
+            <text x="46" y="64" font-size="12.5" font-weight="800" class="svg-ink">自动推导：约 2048 个区，大小取 2 的幂</text>
+
+            <rect x="48" y="82" width="334" height="38" rx="8" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="60" y="106" font-size="11" class="svg-ink2">① 最大堆 -Xmx（例：16 GB）</text>
+            <line x1="215" y1="120" x2="215" y2="138" class="svg-line" stroke-width="1.8"/>
+            <polygon points="215,143 210,135 220,135" class="svg-muted"/>
+
+            <rect x="48" y="146" width="334" height="38" rx="8" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="60" y="170" font-size="11" class="svg-ink2">② ÷ 2048 → 8 MB（目标区数 2048）</text>
+            <line x1="215" y1="184" x2="215" y2="202" class="svg-line" stroke-width="1.8"/>
+            <polygon points="215,207 210,199 220,199" class="svg-muted"/>
+
+            <rect x="48" y="210" width="334" height="38" rx="8" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="60" y="234" font-size="11" class="svg-ink2">③ 夹在 [1 MB, 32 MB]，再向上取 2 的幂 → 8 MB</text>
+            <line x1="215" y1="248" x2="215" y2="266" class="svg-line" stroke-width="1.8"/>
+            <polygon points="215,271 210,263 220,263" class="svg-muted"/>
+
+            <rect x="48" y="274" width="334" height="26" rx="8" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="60" y="292" font-size="11" font-weight="700" class="svg-ink">结果：G1HeapRegionSize = 8 MB，共 2048 个区</text>
+
+            <!-- right: table -->
+            <rect x="420" y="40" width="450" height="270" rx="12" class="svg-panel"/>
+            <text x="436" y="64" font-size="12.5" font-weight="800" class="svg-ink">不同最大堆对应的默认 Region 大小</text>
+            <text x="436" y="92" font-size="10.5" font-weight="700" class="svg-muted">-Xmx</text>
+            <text x="576" y="92" font-size="10.5" font-weight="700" class="svg-muted">Region 大小</text>
+            <text x="716" y="92" font-size="10.5" font-weight="700" class="svg-muted">区数</text>
+            <line x1="436" y1="102" x2="850" y2="102" class="svg-line" stroke-width="1"/>
+            <text x="436" y="126" font-size="11.3" class="svg-ink2">1 GB</text><text x="576" y="126" font-size="11.3" class="svg-ink2">1 MB</text><text x="716" y="126" font-size="11.3" class="svg-ink2">1024</text>
+            <text x="436" y="150" font-size="11.3" class="svg-ink2">2 GB</text><text x="576" y="150" font-size="11.3" class="svg-ink2">1 MB</text><text x="716" y="150" font-size="11.3" class="svg-ink2">2048</text>
+            <text x="436" y="174" font-size="11.3" class="svg-ink2">4 GB</text><text x="576" y="174" font-size="11.3" class="svg-ink2">2 MB</text><text x="716" y="174" font-size="11.3" class="svg-ink2">2048</text>
+            <text x="436" y="198" font-size="11.3" class="svg-ink2">8 GB</text><text x="576" y="198" font-size="11.3" class="svg-ink2">4 MB</text><text x="716" y="198" font-size="11.3" class="svg-ink2">2048</text>
+            <text x="436" y="222" font-size="11.3" class="svg-ink2">16 GB</text><text x="576" y="222" font-size="11.3" class="svg-ink2">8 MB</text><text x="716" y="222" font-size="11.3" class="svg-ink2">2048</text>
+            <text x="436" y="246" font-size="11.3" class="svg-ink2">32 GB</text><text x="576" y="246" font-size="11.3" class="svg-ink2">16 MB</text><text x="716" y="246" font-size="11.3" class="svg-ink2">2048</text>
+            <text x="436" y="270" font-size="11.3" class="svg-ink2">64 GB</text><text x="576" y="270" font-size="11.3" class="svg-ink2">32 MB</text><text x="716" y="270" font-size="11.3" class="svg-ink2">2048</text>
+            <text x="436" y="294" font-size="11.3" class="svg-ink2">128 GB</text><text x="576" y="294" font-size="11.3" class="svg-ink2">32 MB（触顶）</text><text x="716" y="294" font-size="11.3" class="svg-ink2">4096</text>
+
+            <!-- bottom -->
+            <rect x="30" y="326" width="840" height="40" rx="10" class="svg-panel"/>
+            <text x="46" y="351" font-size="11" class="svg-ink2">为什么是 2 的幂？对象地址右移即可算出 Region 下标与区内偏移，卡表、RSet、大对象判定全是位运算；为什么约 2048 个？介于元数据开销与回收粒度之间。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-2</span>
+          <span>Region 大小的默认推导规则与常见堆大小对照：堆越大 Region 越大，直到 32 MB 默认上限（再多就增加区数）。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>几个容易被忽略的细节：</p>
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong>2048 是目标，不是硬约束</strong>：16 GB 堆 → 8 MB/区正好 2048 个；128 GB 堆 → 自动值被 32 MB 封顶，于是有 4096 个区。堆小到 1 GB 时被 1 MB 保底，只有 1024 个区。</li>
+        <li><strong>2 的幂是硬要求</strong>：从对象地址算「属于哪个 Region」「区内第几张卡（第 4 章）」都靠移位和掩码；Region 大小不是 2 的幂就没法这么算。即使手动传了非 2 的幂，JVM 也会向上规整。</li>
+        <li><strong>Region 太大或太小的代价</strong>：区太大 → 一个字区里混着活对象和垃圾，「整个区变空」的机会变少、回收粒度粗；区太小 → Region 元数据、记忆集、卡表管理开销上升。所以默认把区数稳定在 2000 上下。</li>
       </ul>
+
+      <!-- ============ 3.3 ============ -->
+      <h2 id="s3-3"><span class="h-num">3.3</span><span class="h-text">五种角色与流转：Region 不是终身制</span></h2>
+
+      <p>每个 Region 在任意时刻有一个<strong>角色（类型）</strong>，可在 GC 前后改变。G1 里一共五种：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>角色</th><th>放什么</th><th>怎么产生</th><th>怎么离开</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Free（空闲）</td>
+              <td>什么都不放</td>
+              <td>新提交的区；或回收后整区搬空的区</td>
+              <td>被分配成 Eden / Survivor / Old / Humongous</td>
+            </tr>
+            <tr>
+              <td>Eden（伊甸）</td>
+              <td>新分配的普通对象（经 TLAB）</td>
+              <td>从 Free 区分配而来</td>
+              <td>Young GC 时整区进 CSet：活对象复制走，区变 Free 或变 Survivor</td>
+            </tr>
+            <tr>
+              <td>Survivor（幸存者）</td>
+              <td>从 Eden 活过一次 GC 的对象</td>
+              <td>Young GC 时承接存活对象</td>
+              <td>下次 GC 继续复制（年龄 +1），或晋升 Old；空出的区回 Free</td>
+            </tr>
+            <tr>
+              <td>Old（老年代）</td>
+              <td>长期存活对象、晋升对象</td>
+              <td>晋升分配、Humongous；或疏散失败被原地保留</td>
+              <td>并发标记后成为 Mixed 候选 → 被 Mixed GC 疏散搬空后回 Free</td>
+            </tr>
+            <tr>
+              <td>Humongous（大对象）</td>
+              <td>单个超大对象，占连续多个区</td>
+              <td>分配大对象时从 Free 区找连续空间</td>
+              <td>整组一起释放回 Free（第 3.5 节）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 396" role="img" aria-label="G1 Region 五种角色的流转图：Free 被分配为 Eden；Eden 经 Young GC 存活对象复制到 Survivor，空区回 Free；Survivor 中年龄达标则晋升 Old；Old 经 Mixed GC 疏散后可回 Free；Free 也可被分配给占用连续多个区的 Humongous，大对象死亡后整组释放回 Free">
+            <!-- nodes -->
+            <rect x="90" y="76" width="170" height="58" rx="12" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="175" y="101" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">Eden</text>
+            <text x="175" y="120" text-anchor="middle" font-size="10" class="svg-ink2">新对象（经 TLAB）</text>
+
+            <rect x="370" y="76" width="170" height="58" rx="12" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="455" y="101" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">Survivor</text>
+            <text x="455" y="120" text-anchor="middle" font-size="10" class="svg-ink2">活过一次 GC</text>
+
+            <rect x="650" y="76" width="170" height="58" rx="12" fill="#7c3aed" fill-opacity=".14" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="735" y="101" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">Old</text>
+            <text x="735" y="120" text-anchor="middle" font-size="10" class="svg-ink2">晋升 / 长期存活</text>
+
+            <rect x="90" y="244" width="170" height="58" rx="12" fill="#94a3b8" fill-opacity=".16" stroke="#94a3b8" stroke-opacity=".6"/>
+            <text x="175" y="269" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">Free</text>
+            <text x="175" y="288" text-anchor="middle" font-size="10" class="svg-ink2">空闲区池</text>
+
+            <rect x="650" y="244" width="170" height="58" rx="12" fill="#d97706" fill-opacity=".15" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="735" y="269" text-anchor="middle" font-size="12.5" font-weight="800" class="svg-ink">Humongous</text>
+            <text x="735" y="288" text-anchor="middle" font-size="10" class="svg-ink2">连续多区 · 仅首区有对象头</text>
+
+            <!-- arrows: Free -> Eden (up) & Eden -> Free (down) -->
+            <line x1="215" y1="244" x2="215" y2="140" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="215,134 210,144 220,144" fill="#2563eb"/>
+            <text x="223" y="196" font-size="10.2" class="svg-blue">分配新对象</text>
+            <line x1="135" y1="134" x2="135" y2="240" stroke="#94a3b8" stroke-width="1.8"/>
+            <polygon points="135,245 130,236 140,236" fill="#94a3b8"/>
+            <text x="46" y="196" font-size="10.2" class="svg-muted">GC 后整区</text>
+            <text x="46" y="210" font-size="10.2" class="svg-muted">搬空 → 释放</text>
+
+            <!-- Eden -> Survivor -->
+            <line x1="262" y1="105" x2="364" y2="105" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="370,105 360,100 360,110" fill="#0d9488"/>
+            <text x="316" y="64" text-anchor="middle" font-size="10.2" class="svg-teal">Young GC</text>
+            <text x="316" y="79" text-anchor="middle" font-size="10.2" class="svg-teal">存活 → 复制</text>
+
+            <!-- Survivor -> Old -->
+            <line x1="542" y1="105" x2="644" y2="105" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="650,105 640,100 640,110" fill="#7c3aed"/>
+            <text x="596" y="64" text-anchor="middle" font-size="10.2" class="svg-violet">年龄达标 /</text>
+            <text x="596" y="79" text-anchor="middle" font-size="10.2" class="svg-violet">Survivor 满 → 晋升</text>
+
+            <!-- Old -> Free -->
+            <line x1="690" y1="134" x2="690" y2="240" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="690,246 685,236 695,236" fill="#7c3aed"/>
+            <text x="698" y="182" font-size="10.2" class="svg-violet">Mixed GC 被选中：</text>
+            <text x="698" y="196" font-size="10.2" class="svg-violet">活对象搬走，</text>
+            <text x="698" y="210" font-size="10.2" class="svg-violet">整区回 Free</text>
+
+            <!-- Free <-> Humongous -->
+            <line x1="262" y1="262" x2="644" y2="262" stroke="#d97706" stroke-width="2"/>
+            <polygon points="650,262 640,257 640,267" fill="#d97706"/>
+            <text x="456" y="252" text-anchor="middle" font-size="10.2" class="svg-amber">分配对象 &gt; Region / 2：占连续多个 Free 区</text>
+            <line x1="644" y1="286" x2="266" y2="286" stroke="#d97706" stroke-width="1.8"/>
+            <polygon points="260,286 270,281 270,291" fill="#d97706"/>
+            <text x="456" y="306" text-anchor="middle" font-size="10.2" class="svg-amber">对象死亡或被回收：整组 Region 一起回 Free</text>
+
+            <!-- bottom notes -->
+            <rect x="30" y="330" width="840" height="50" rx="10" class="svg-panel"/>
+            <text x="46" y="350" font-size="10.8" class="svg-ink2">角色可反复流转：一个区今天是 Eden，明天可能是 Survivor，后天变 Old，回收后又变回 Free 再成为 Eden。</text>
+            <text x="46" y="368" font-size="10.8" class="svg-ink2">Eden / Survivor 区数量不是固定的：年轻代大小在 5%–60% 堆之间由停顿预测动态调整（第 6 章）；Full GC 是唯一会移动 Humongous 与整堆压缩的兜底（第 7 章）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-3</span>
+          <span>Region 五种角色的流转关系：分配与回收都在「从 Free 来、回 Free 去」的循环里完成，角色只是某一刻的身份。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout warn">
+        <span class="c-label">别把「逻辑分代」理解成「固定分区」</span>
+        <p>常见误解是「前面一半 Region 是年轻代、后面一半是老年代」。实际上没有「哪几个区属于哪一代」的固定名单：只要对象晋升，它所在的区就变成 Old；只要老年代区进了 CSet 被搬空，它就变回 Free，下次还可能被用来装 Eden 对象。<strong>代是贴在区上的临时标签，不是地址范围。</strong></p>
+      </div>
+
+      <!-- ============ 3.4 ============ -->
+      <h2 id="s3-4"><span class="h-num">3.4</span><span class="h-text">对象怎么落地：TLAB、Eden 与分配路径</span></h2>
+
+      <p>普通对象（大小不超过半个 Region）的分配，走一条「快到慢」的三级路径：</p>
+
+      <ol>
+        <li><strong>TLAB 快路径（绝大多数情况）</strong>：每个业务线程有一块私有缓冲区 <strong>TLAB</strong>（Thread-Local Allocation Buffer），它是从某个 Eden Region 里切出来的一小段。分配时线程只需把自己的指针往前挪几个字节（bump-the-pointer），<strong>不需要加锁</strong>。</li>
+        <li><strong>当前分配区慢路径</strong>：TLAB 用完时，线程向 G1 要一块新 TLAB。G1 的 <code>MutatorAllocRegion</code>（按 NUMA 节点各一个）负责从<strong>当前 Eden Region</strong> 切出新 TLAB，这一步要加锁，但发生频率远低于每次分配；切出的新 TLAB 记回线程，继续走快路径。</li>
+        <li><strong>申请新 Region</strong>：当前 Eden Region 也填满了，就从 Free 池里领一个新 Region 变成 Eden，继续切 TLAB。如果<strong>没有空闲 Region</strong>（且堆不能再扩），就触发一次 Young GC 腾出空间。</li>
+      </ol>
+
+      <p>要注意两件事。第一，<strong>普通对象不会直接进老年代</strong>：它总是先在 Eden 出生，经历 GC 后要么在 Survivor 之间复制、要么晋升 Old。唯一跳过年轻代的是下一节的 Humongous。第二，<strong>年轻代没有固定大小</strong>：它由 Eden 与 Survivor 两类 Region 的数量共同构成，G1 默认允许它在堆的 5%（<code>G1NewSizePercent</code>）到 60%（<code>G1MaxNewSizePercent</code>）之间浮动，具体取多少由第 6 章的停顿预测模型决定。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 360" role="img" aria-label="G1 对象分配路径：new 先在 TLAB 内指针前移分配；TLAB 用完时向 MutatorAllocRegion 申请新 TLAB；Eden Region 满了就向 Free 池申请新 Region；无空闲区时触发 Young GC 或扩容。超过半个 Region 的大对象走 Humongous 分支，向 Free 池申请连续多个 Region，找不到连续区则触发 GC 或 Full GC">
+            <!-- top row -->
+            <rect x="30" y="64" width="126" height="66" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="93" y="92" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">new 对象</text>
+            <text x="93" y="112" text-anchor="middle" font-size="10" class="svg-ink2">业务线程</text>
+
+            <rect x="182" y="64" width="150" height="66" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="257" y="90" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">TLAB（线程私有）</text>
+            <text x="257" y="110" text-anchor="middle" font-size="9.8" class="svg-ink2">① 指针前移，无锁</text>
+
+            <rect x="358" y="64" width="196" height="66" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="456" y="88" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">MutatorAllocRegion</text>
+            <text x="456" y="106" text-anchor="middle" font-size="9.8" class="svg-ink2">② 当前 Eden 区切新 TLAB</text>
+            <text x="456" y="120" text-anchor="middle" font-size="9.8" class="svg-ink2">（按 NUMA 节点，加锁）</text>
+
+            <rect x="580" y="64" width="130" height="66" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="645" y="90" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">申请新 Region</text>
+            <text x="645" y="110" text-anchor="middle" font-size="9.8" class="svg-ink2">从 Free 池领 → Eden</text>
+
+            <rect x="736" y="64" width="134" height="66" rx="10" fill="#ef4444" fill-opacity=".10" stroke="#ef4444" stroke-opacity=".5"/>
+            <text x="803" y="88" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-red">Young GC</text>
+            <text x="803" y="107" text-anchor="middle" font-size="9.8" class="svg-ink2">无空闲区时触发</text>
+            <text x="803" y="121" text-anchor="middle" font-size="9.8" class="svg-ink2">（或先扩容）</text>
+
+            <!-- arrows row -->
+            <line x1="156" y1="97" x2="178" y2="97" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="182,97 174,92 174,102" fill="#2563eb"/>
+            <text x="169" y="50" text-anchor="middle" font-size="9.8" class="svg-muted">普通对象</text>
+
+            <line x1="332" y1="97" x2="354" y2="97" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="358,97 350,92 350,102" fill="#2563eb"/>
+            <text x="345" y="50" text-anchor="middle" font-size="9.8" class="svg-muted">TLAB 用完</text>
+
+            <line x1="554" y1="97" x2="576" y2="97" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="580,97 572,92 572,102" fill="#0d9488"/>
+            <text x="567" y="50" text-anchor="middle" font-size="9.8" class="svg-muted">Eden 区满</text>
+
+            <line x1="710" y1="97" x2="732" y2="97" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="736,97 728,92 728,102" fill="#ef4444"/>
+            <text x="723" y="50" text-anchor="middle" font-size="9.8" class="svg-muted">无空闲区</text>
+
+            <!-- loop back from 申请新 Region to MutatorAllocRegion -->
+            <path d="M 645 130 L 645 172 L 456 172 L 456 134" fill="none" stroke="#0d9488" stroke-width="1.8" stroke-dasharray="5 4"/>
+            <polygon points="456,130 451,139 461,139" fill="#0d9488"/>
+            <text x="550" y="188" text-anchor="middle" font-size="9.8" class="svg-teal">成功后成为新 Eden，继续切 TLAB</text>
+
+            <!-- humongous branch -->
+            <line x1="93" y1="130" x2="93" y2="236" stroke="#d97706" stroke-width="2"/>
+            <polygon points="93,242 88,232 98,232" fill="#d97706"/>
+            <text x="104" y="186" font-size="10" class="svg-amber">对象 &gt; Region / 2</text>
+            <text x="104" y="200" font-size="10" class="svg-amber">（Humongous）</text>
+
+            <rect x="30" y="242" width="420" height="82" rx="10" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="46" y="266" font-size="11.5" font-weight="800" class="svg-ink">Humongous 分配：跳过年轻代，直接成为老年代</text>
+            <text x="46" y="288" font-size="10.2" class="svg-ink2">向 Free 池申请连续多个 Region（Starts + Continues），</text>
+            <text x="46" y="306" font-size="10.2" class="svg-ink2">对象只放在首区；分配前也会做 IHOP 检查，可能提前启动并发标记。</text>
+
+            <line x1="450" y1="283" x2="500" y2="283" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="504,283 496,278 496,288" fill="#ef4444"/>
+            <text x="477" y="272" text-anchor="middle" font-size="9.5" class="svg-muted">找不到</text>
+            <text x="477" y="299" text-anchor="middle" font-size="9.5" class="svg-muted">连续区</text>
+
+            <rect x="504" y="248" width="170" height="70" rx="10" fill="#ef4444" fill-opacity=".10" stroke="#ef4444" stroke-opacity=".5"/>
+            <text x="589" y="274" text-anchor="middle" font-size="11" font-weight="800" class="svg-red">Young GC → 仍失败</text>
+            <text x="589" y="294" text-anchor="middle" font-size="10" class="svg-ink2">升级 Full GC 压缩</text>
+
+            <rect x="696" y="248" width="174" height="70" rx="10" class="svg-panel"/>
+            <text x="783" y="270" text-anchor="middle" font-size="10.2" class="svg-ink2">Humongous 只在开头</text>
+            <text x="783" y="286" text-anchor="middle" font-size="10.2" class="svg-ink2">放一个对象，剩余空间</text>
+            <text x="783" y="302" text-anchor="middle" font-size="10.2" class="svg-ink2">也不能再分给小对象</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-4</span>
+          <span>普通对象的分配路径（TLAB → 当前 Eden 区 → 新 Region → GC）与 Humongous 分支：大对象不走 TLAB，直接要连续 Region。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 3.5 ============ -->
+      <h2 id="s3-5"><span class="h-num">3.5</span><span class="h-text">Humongous：判据、占区方式、回收时机与三个坑</span></h2>
+
+      <p><strong>Humongous 对象</strong>是 G1 对「大对象」的特殊处理：它占的空间太大，不适合放进普通 TLAB、也不适合在每次 Young GC 里被复制来复制去。判定规则只有一条，但界限很容易记错：</p>
+
+      <div class="callout key">
+        <span class="c-label">精确判据</span>
+        <p>当对象大小<strong>严格大于</strong> Region 大小的<strong>一半</strong>时，它就是 Humongous（JDK 源码 <code>is_humongous(size) = size &gt; region_size / 2</code>）。注意是 <strong>「&gt;」不是「≥」</strong>：4 MB 的 Region 里，正好 2 MB 的对象<strong>不是</strong> Humongous，2 MB + 1 字节才是。</p>
+      </div>
+
+      <p>Humongous 的占区与生命周期有四条关键规则：</p>
+
+      <ul>
+        <li><strong>占连续多个 Region</strong>：它必须占用一组<strong>虚拟地址连续</strong>的 Region——第一个区叫 <code>Starts Humongous</code>（对象头与对象起始处在这里），后面叫 <code>Continues Humongous</code>（只是同一对象的延续，不各自包含对象）。最后一个区放不下的尾巴就是浪费，不能分给别人。例如 4 MB 的 Region 放 13 MB 对象 → 要 4 个区（16 MB），浪费约 3 MB。</li>
+        <li><strong>直接归老年代</strong>：Humongous 分配跳过年轻代，登记在 Humongous 角色里（分配与回收统计中与 Old 合并视为老年代）。它<strong>不参与 Young GC 的普通复制</strong>，因此也不走 PLAB。</li>
+        <li><strong>默认拥有完整 RSet</strong>：因为大对象通常持有数组元素，为支持「急切回收」与引用管理，G1 在分配 Humongous 区时就把它标记为 RSet 完整跟踪（第 4 章会讲 RSet 是什么）。</li>
+        <li><strong>释放是「整组」的</strong>：只要这个对象被判定为可回收，它占的 Starts + Continues 区会一起回到 Free 池。</li>
+      </ul>
+
+      <p>它什么时候被回收？G1 有三条路径：</p>
+
+      <ol>
+        <li><strong>Young GC 期间的「急切回收」（Eager Reclaim）</strong>：这是最常发生的一条。在 Young GC 前，G1 会在 Humongous 对象里筛选候选——典型是 <code>typeArray</code>（如 <code>byte[]</code>、<code>int[]</code> 等数组）、RSet 完整、未被 JNI 钉住（pinned）、且 RSet 记录数不超过阈值（<code>G1EagerReclaimRemSetThreshold</code>）。GC 暂停中如果<strong>没有任何引用指向它</strong>，暂停结束时就整组释放，不必等并发标记。</li>
+        <li><strong>并发标记周期</strong>：标记结束后，被标记判定为死亡的 Humongous 对象在 Remark 暂停中统计并回收到空闲列表（第 5 章）。</li>
+        <li><strong>Full GC</strong>：正常路径都收不走时，由整堆标记-压缩兜底（可移动或压缩掉 Humongous），代价是一次长停顿（第 7 章）。</li>
+      </ol>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 400" role="img" aria-label="Humongous 判定与回收：以 4MB Region 为例，阈值是半个 Region 即 2MB，1.5MB 和正好 2MB 的对象是普通对象，5MB 对象需要 2 个连续 Region；下方列出三种回收时机：Young GC 急切回收、并发标记后的清理、Full GC 压缩兜底">
+            <!-- ruler -->
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">判定：以 4 MB 的 Region 为例（阈值 = Region ÷ 2 = 2 MB，严格大于）</text>
+            <rect x="40" y="46" width="200" height="36" rx="6" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".5"/>
+            <rect x="240" y="46" width="200" height="36" rx="0" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".5"/>
+            <rect x="440" y="46" width="200" height="36" rx="0" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".5"/>
+            <rect x="640" y="46" width="200" height="36" rx="6" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="140" y="69" text-anchor="middle" font-size="10.5" class="svg-ink2">Region 0（0–4 MB）</text>
+            <text x="340" y="69" text-anchor="middle" font-size="10.5" class="svg-ink2">Region 1（4–8 MB）</text>
+            <text x="540" y="69" text-anchor="middle" font-size="10.5" class="svg-ink2">Region 2（8–12 MB）</text>
+            <text x="740" y="69" text-anchor="middle" font-size="10.5" class="svg-ink2">Region 3（12–16 MB）</text>
+            <line x1="140" y1="34" x2="140" y2="98" stroke="#ef4444" stroke-width="1.8" stroke-dasharray="5 4"/>
+            <text x="146" y="94" font-size="10" class="svg-red">阈值 2 MB（Region 的中点，不含等号）</text>
+
+            <!-- three case cards -->
+            <rect x="30" y="116" width="260" height="92" rx="10" class="svg-panel"/>
+            <text x="44" y="140" font-size="11.5" font-weight="800" class="svg-ink">1.5 MB 对象</text>
+            <rect x="44" y="152" width="60" height="14" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <text x="44" y="184" font-size="10.2" class="svg-ink2">不是 Humongous：普通对象，</text>
+            <text x="44" y="199" font-size="10.2" class="svg-ink2">照常在 Eden 里经 TLAB 分配。</text>
+
+            <rect x="320" y="116" width="260" height="92" rx="10" class="svg-panel"/>
+            <text x="334" y="140" font-size="11.5" font-weight="800" class="svg-ink">正好 2 MB 对象</text>
+            <rect x="334" y="152" width="100" height="14" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <text x="334" y="184" font-size="10.2" class="svg-ink2">也不是 Humongous（严格大于才算）：</text>
+            <text x="334" y="199" font-size="10.2" class="svg-ink2">仍是普通对象，但放不进 TLAB，直接进 Eden。</text>
+
+            <rect x="610" y="116" width="260" height="92" rx="10" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="624" y="140" font-size="11.5" font-weight="800" class="svg-ink">5 MB 对象（Humongous）</text>
+            <rect x="624" y="152" width="115" height="14" rx="3" fill="#d97706" fill-opacity=".45"/>
+            <rect x="743" y="152" width="113" height="14" rx="3" fill="#d97706" fill-opacity=".25"/>
+            <text x="624" y="184" font-size="10.2" class="svg-ink2">独占连续 2 个区：Starts + Continues，</text>
+            <text x="624" y="199" font-size="10.2" class="svg-ink2">直接算老年代，尾巴空间不能分给别对象。</text>
+
+            <!-- reclaim timing -->
+            <rect x="30" y="226" width="840" height="154" rx="12" class="svg-panel"/>
+            <text x="46" y="250" font-size="12.2" font-weight="800" class="svg-ink">回收时机：三条路，由快到慢</text>
+
+            <rect x="46" y="264" width="250" height="98" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="60" y="286" font-size="11" font-weight="800" class="svg-teal">① Young GC 急切回收</text>
+            <text x="60" y="306" font-size="10" class="svg-ink2">候选：数组类、RSet 完整、未钉住、</text>
+            <text x="60" y="321" font-size="10" class="svg-ink2">RSet 条目不超过阈值；暂停中确认无人</text>
+            <text x="60" y="336" font-size="10" class="svg-ink2">引用 → 暂停结束即整组释放。</text>
+
+            <rect x="325" y="264" width="250" height="98" rx="10" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="339" y="286" font-size="11" font-weight="800" class="svg-violet">② 并发标记周期清理</text>
+            <text x="339" y="306" font-size="10" class="svg-ink2">标记判定对象已死亡 → 在 Remark</text>
+            <text x="339" y="321" font-size="10" class="svg-ink2">暂停统计存活时回收整组 Humongous</text>
+            <text x="339" y="336" font-size="10" class="svg-ink2">区（不适合急切回收的对象走这条）。</text>
+
+            <rect x="604" y="264" width="250" height="98" rx="10" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".5"/>
+            <text x="618" y="286" font-size="11" font-weight="800" class="svg-red">③ Full GC 兜底压缩</text>
+            <text x="618" y="306" font-size="10" class="svg-ink2">上面两条都腾不出足够连续空间时，</text>
+            <text x="618" y="321" font-size="10" class="svg-ink2">整堆标记-压缩可搬移 / 回收 Humongous；</text>
+            <text x="618" y="336" font-size="10" class="svg-ink2">停顿远大于常规疏散，是故障信号。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 3-5</span>
+          <span>Humongous 的判据（&gt; Region/2）、占区示例与三种回收时机：大部分死亡的大数组在 Young GC 里就被 eagerly reclaim 掉。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>三个真实世界里最常踩的坑</h3>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">坑 1 · 大数组风暴</span>
+          <h4>反复创建巨型 <code>byte[]</code></h4>
+          <p>日志解析、序列化、HTTP 大包常见。对象超过半个 Region 就按 Humongous 走：多占「尾巴」空间、分配时要找连续区；一旦分配速率高，就可能把堆啃出碎片并触发 Full GC。先看日志里的 <code>Pause Young ... (G1 Humongous Allocation)</code> 是否异常频繁，再定位大对象来源。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">坑 2 · 调大 Region 的取舍</span>
+          <h4>增大 Region 能把 Humongous 变普通对象</h4>
+          <p>例如 8 MB 的 <code>byte[]</code> 在 4 MB Region 下是 Humongous（占 3 个区：4+4+4，浪费 4 MB），在 16 MB Region 下只是普通对象。代价是区变大后回收粒度变粗、整区变空更难，GC 效率可能下降——这是把双刃剑，别随手改 <code>-XX:G1HeapRegionSize</code>。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">坑 3 · 连续区碎片</span>
+          <h4>「空闲总字节够」不等于「连续空闲够」</h4>
+          <p>Humongous 要的是<strong>连续</strong>多个 Free Region。空闲区被打散在不同位置时，即使总空闲很多也可能分配失败，先触发 GC，再不行只能 Full GC 压缩。这也是小堆 + 大量中等大小时 G1 容易退化的原因之一。</p>
+        </div>
+      </div>
+
+      <!-- ============ 3.6 ============ -->
+      <h2 id="s3-6"><span class="h-num">3.6</span><span class="h-text">与 ZGC 的 Region 对照：同名不同物</span></h2>
+
+      <p>《ZGC 知识梳理》第 3 章也讲了 Region，但两套收集器的「Region」只是恰好同名，思路差别很大：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>G1 的 Region</th><th>ZGC 的 Region（ZPage）</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>大小</td>
+              <td>所有区<strong>等大</strong>（1–32 MB 自动，2 的幂）</td>
+              <td><strong>三种尺寸</strong>按对象大小选：Small / Medium / Large</td>
+            </tr>
+            <tr>
+              <td>角色</td>
+              <td>Eden / Survivor / Old / Humongous / Free <strong>动态流转</strong></td>
+              <td>分代后每页带 Young / Old 身份；大对象页也有代</td>
+            </tr>
+            <tr>
+              <td>大对象</td>
+              <td>&gt; Region/2 即 Humongous；占连续多个等大 Region，通常不移动</td>
+              <td>放不进中页的进 Large 页，一页一对象，可原地老化 / 搬移</td>
+            </tr>
+            <tr>
+              <td>GC 状态记在哪</td>
+              <td>对象头 mark word（标记位、转发指针）、全局标记位图、每区 RSet</td>
+              <td>染色指针 + 页级 live map / 转发表；对象头不记 GC 状态</td>
+            </tr>
+            <tr>
+              <td>搬对象的方式</td>
+              <td><strong>STW 疏散</strong>：暂停内复制、修正所有引用</td>
+              <td><strong>并发重定位</strong>：读屏障按需自愈</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout note">
+        <span class="c-label">一句话对照</span>
+        <p>G1 用「等大 Region + 角色流转 + STW 复制」换取简单的引用修正与较低的空间 / CPU 开销；ZGC 用「按尺寸分页 + 染色指针 + 屏障」换取亚毫秒停顿。详细对比见第 9 章与《ZGC 知识梳理》第 3、8 章。</p>
+      </div>
+
+      <!-- ============ 3.7 ============ -->
+      <h2 id="s3-7"><span class="h-num">3.7</span><span class="h-text">小结与判断力</span></h2>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>看到「一个区今天是 Eden 明天是 Old」不奇怪</strong>：Region 角色是临时的，年轻代 / 老年代只是逻辑集合，不是固定地址段。</li>
+          <li><strong>看到日志里的 Humongous Allocation 或大停顿</strong>：先查有没有接近或超过半个 Region 的大对象反复创建；再考虑 <code>G1HeapRegionSize</code>（但记住粒度变粗的副作用）。</li>
+          <li><strong>看到「2 MB 对象在 4 MB Region 里是不是 Humongous」</strong>：不是。判据是<strong>严格大于</strong> Region/2；等于不算。</li>
+        </ul>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>Region 三重身份：</strong>分配单位、回收单位、记账单位；堆切成约 2048 个等大区，逻辑分代（Eden + Survivor = 年轻代；Old + Humongous = 老年代）可以物理交错。</li>
+          <li><strong>Region 大小：</strong>默认 <code>clamp(最大堆 ÷ 2048, 1 MB, 32 MB)</code> 后向上取 2 的幂；手动 <code>-XX:G1HeapRegionSize</code>（64 位最大 512 MB）也会规整为 2 的幂。2 的幂是为了地址移位计算 Region 下标、卡索引与区内偏移。</li>
+          <li><strong>五种角色：</strong>Free / Eden / Survivor / Old / Humongous 动态流转；Eden 与 Survivor 区数不固定，年轻代占比默认可在 5%–60% 堆之间由预测模型决定。</li>
+          <li><strong>普通对象分配路径：</strong>线程私有 TLAB 内指针前移（无锁）→ TLAB 用完向 MutatorAllocRegion（当前 Eden 区）切新 TLAB → Eden 区满申请新 Free 区 → 无空闲区触发 Young GC / 扩容。</li>
+          <li><strong>Humongous：</strong>大小 &gt; Region/2（严格大于）的对象，需连续多个 Region（Starts + Continues），直接算老年代且通常不移动；回收靠 Young GC 急切回收（typeArray 候选、完整 RSet、未钉住、RSet 条目 ≤ 阈值）、并发标记后的清理或 Full GC 压缩兜底。</li>
+        </ol>
+      </section>
+
+      <h2 id="s3-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么 G1 要求 Region 大小必须是 2 的幂？如果不是，会带来什么麻烦？</summary>
+          <div class="answer">
+            <p>因为 G1 把 Region 当作寻址与记账的基本单位：给定对象地址，用右移与掩码就能算出「属于哪个 Region」「区内的第几张卡（每张卡 512 字节）」「在 RSet 卡集合中的下标」，不需要除法或取模；Region 大小是 2 的幂时，这些划分才能与地址位对齐、用一次移位完成。而且卡数、区内偏移的范围也都是 2 的幂，便于位图与位运算压缩内存。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一个 4 MB Region、堆为 16 GB 的 G1 进程，创建了一个 2 MB 和 2 MB+1 字节的 <code>byte[]</code>，它们的命运一样吗？</summary>
+          <div class="answer">
+            <p>不一样。4 MB／Region 的阈值是 2 MB，且判据是严格大于：<strong>正好 2 MB 的数组不是 Humongous</strong>，只是比 TLAB 上限大，会作为普通对象直接分配在 Eden 区里，随年轻代一起疏散；<strong>2 MB + 1 字节的数组是 Humongous</strong>，需要连续 2 个 Region（4 + 4 MB，浪费近 4 MB），直接算老年代，通常不随 Young GC 复制，而走急切回收 / 标记后清理 / Full GC 三条回收路径。</p>
+          </div>
+        </details>
+        <details>
+          <summary>有人把 <code>-XX:G1HeapRegionSize</code> 从 4 MB 调到 16 MB 来「治」Humongous，可能带来什么副作用？</summary>
+          <div class="answer">
+            <p>调大 Region 后，原本超过 2 MB 的 Humongous 可能变成普通对象（阈值变成 8 MB），这确实能减少 Humongous 占区与碎片；但代价是回收粒度变粗：每个区更大，一个区里混有更多活对象，整区变空更难，Mixed GC 一次可挑选的「高垃圾率小区」变少，同时大区搬运的活对象更多、单次疏散可能更慢，Humongous 的浪费上限也更大。所以是否调大要结合对象大小分布与 GC 日志评估，而不是无脑改。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +763,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 3 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 2 篇 · 第 3 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 

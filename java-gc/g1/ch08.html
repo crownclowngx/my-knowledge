@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 8 章 一次完整的 G1 周期：时间线、日志逐行解读与 JFR · G1 知识梳理</title>
-<meta name="description" content="第 8 章（编写中）：Young GC → 并发标记 → Mixed GC 的完整时间线；-Xlog:gc* 开关与真实 GC 日志逐行解剖；JFR 事件与延迟来源全景。">
+<meta name="description" content="第 8 章：G1 完整回收周期的时间线与日志逐行解读——Young-Only 与 Space-Reclamation 两个阶段、Concurrent Start → 并发标记 → Remark → Cleanup → Prepare Mixed → Mixed 的 JDK 25 实测 GC 日志、Full GC 五阶段，以及 JFR 事件与延迟来源全景。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,965 @@
     <header class="chapter-head">
       <div class="eyebrow">第 3 篇 · 周期与选型</div>
       <h1>第 8 章　一次完整的 G1 周期：时间线、日志逐行解读与 JFR</h1>
-      <p class="lead">Young GC → 并发标记 → Mixed GC 的完整时间线；-Xlog:gc* 开关与真实 GC 日志逐行解剖；JFR 事件与延迟来源全景。</p>
+      <p class="lead">
+        第 3–7 章把 G1 拆成了零件：Region（第 3 章）、记忆集与写屏障（第 4 章）、SATB 并发标记（第 5 章）、停顿预测与收集集（第 6 章）、疏散与失败处理（第 7 章）。
+        这一章把它们装回一条时间线：一轮完整的 G1 回收周期由哪些暂停和并发阶段组成，<code>-Xlog:gc*</code> 打出来的每一行分别是什么意思——<strong>下面的日志全部来自 JDK 25 的真实运行</strong>——以及用 JFR 该看哪些事件。
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 8 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：进阶 → 实战</span>
+        <span class="chip">约 26 分钟</span>
+        <span class="chip">前置：第 5、6、7 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">含 JDK 25 实测 GC 日志</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
+
+      <!-- ============ 8.1 ============ -->
+      <h2 id="s8-1"><span class="h-num">8.1</span><span class="h-text">周期全貌：两个阶段、七种暂停</span></h2>
+
+      <p>前几章一直在分别讲「年轻代」「并发标记」「老年代候选」「疏散」。现在按时间顺序把它们串起来。Oracle 的 G1 文档把一轮完整的回收周期分成两个交替进行的阶段：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">Young-Only 阶段 · 只收年轻代</span>
+          <h4>Normal Young GC ×N → 触发并发标记 → 收尾</h4>
+          <p>先是一连串普通的年轻代疏散（日志 <code>Pause Young (Normal)</code>），老年代占用慢慢上涨。到达 IHOP 阈值后，下一次年轻代回收变成 <strong>Concurrent Start</strong>（借道 Young GC 点火并发标记）；随后并发标记跑完，以 <strong>Remark</strong> 和 <strong>Cleanup</strong> 两次短暂停收尾。如果 Cleanup 判定老年代值得回收，Young-Only 阶段以<strong>一次</strong> <code>Prepare Mixed</code> 年轻代回收结束。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Space-Reclamation 阶段 · 分批收老年代</span>
+          <h4>Mixed GC ×1~N，每轮只收一部分 Old 区</h4>
+          <p>每轮 <code>Mixed</code> 回收的收集集 = 全部年轻代 + 第 6 章选出的<strong>一部分</strong>老年代候选区（高垃圾率、RSet 小、GC 效率高）。当候选区耗尽、或剩余可回收空间低于浪费阈值（<code>G1HeapWastePercent</code>，默认 5% 堆），阶段结束，回到 Normal Young GC，开始新一轮 Young-Only。</p>
+        </div>
       </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <p>两个阶段里共有六种循环内暂停，再加上循环外的兜底 <code>Pause Full</code>，日志里一共会遇到七种暂停（外加一条很短的支线 <code>Concurrent Undo Cycle</code>）：</p>
+
+      <div class="callout note">
+        <span class="c-label">六种循环内暂停 + 一条支线 + 一个兜底</span>
+        <ul>
+          <li><strong>Young-Only 阶段：</strong><code>Pause Young (Normal)</code> → <code>Pause Young (Concurrent Start)</code> → <code>Pause Remark</code> → <code>Pause Cleanup</code> → <code>Pause Young (Prepare Mixed)</code>（单次过渡）。</li>
+          <li><strong>Space-Reclamation 阶段：</strong><code>Pause Young (Mixed)</code> × 1~N。</li>
+          <li><strong>支线 <code>Concurrent Undo Cycle</code>（JDK 16+，非暂停）：</strong>Concurrent Start 暂停结束后，如果老年代占用因为疏散或 Humongous 急切回收又<strong>跌回 IHOP 以下</strong>，G1 判断没必要做完整标记，跳过整轮并发标记，只并发清理一下内部状态（<code>Clear Claimed Marks</code> + <code>Cleanup for Next Mark</code>），然后回到 Young-only。它不会出现 Remark / Cleanup，看到它不用紧张。</li>
+          <li><strong>兜底 <code>Pause Full</code>（第七种暂停）：</strong>不属于正常循环。分配失败、疏散失败后仍然腾不出空间时，G1 才停下来做整堆标记-压缩（第 7 章）；正常服务日志里出现它，就是需要排查的告警信号。</li>
+        </ul>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 440" role="img" aria-label="G1 周期全景：Young-Only 阶段依次为 Normal Young GC、Concurrent Start、Concurrent Mark、Remark、并发 Rebuild RSet 与 Scrub、Cleanup、Prepare Mixed；随后 Space-Reclamation 阶段从右向左进行多次 Mixed GC，候选耗尽或剩余可回收低于 5% 堆后回到下一轮 Young-Only；Full GC 是循环外的兜底，Concurrent Undo Cycle 是点火后占用跌破 IHOP 的短支线">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">G1 一轮回收周期：Young-Only 阶段 → Space-Reclamation 阶段 → 回到 Young-Only</text>
+            <rect x="640" y="13" width="13" height="13" rx="3" fill="#ef4444" fill-opacity=".85"/>
+            <text x="658" y="24" font-size="9.8" class="svg-ink2">STW 暂停</text>
+            <rect x="742" y="13" width="13" height="13" rx="3" fill="#0d9488" fill-opacity=".6"/>
+            <text x="760" y="24" font-size="9.8" class="svg-ink2">与业务线程并发</text>
+
+            <!-- band 1 -->
+            <rect x="30" y="42" width="840" height="22" rx="6" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".45"/>
+            <text x="42" y="57" font-size="10" font-weight="700" class="svg-amber">Young-Only 阶段：只收年轻代，老年代占用逐步上涨（Normal Young GC ×N，直到触发并发标记）</text>
+
+            <!-- row 1 -->
+            <rect x="30" y="74" width="124" height="64" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="92" y="93" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Normal Young GC ×N</text>
+            <text x="92" y="108" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Young (Normal)</text>
+            <text x="92" y="122" text-anchor="middle" font-size="8.2" class="svg-ink2">只疏散年轻代</text>
+            <text x="92" y="135" text-anchor="middle" font-size="8.2" class="svg-muted">老年代占用慢慢涨</text>
+
+            <rect x="160" y="74" width="126" height="64" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="223" y="92" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Concurrent Start</text>
+            <text x="223" y="106" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Young</text>
+            <text x="223" y="119" text-anchor="middle" font-size="8.2" class="svg-ink2">(Concurrent Start)</text>
+            <text x="223" y="133" text-anchor="middle" font-size="8.2" class="svg-muted">借道 Young GC 点火标记</text>
+
+            <rect x="292" y="74" width="150" height="64" rx="9" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="367" y="93" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-teal">Concurrent Mark</text>
+            <text x="367" y="108" text-anchor="middle" font-size="8.2" class="svg-ink2">Scan Root Regions → Mark</text>
+            <text x="367" y="122" text-anchor="middle" font-size="8.2" class="svg-ink2">From Roots (+ Preclean)</text>
+            <text x="367" y="135" text-anchor="middle" font-size="8.2" class="svg-muted">期间可穿插 Normal Young GC</text>
+
+            <rect x="448" y="74" width="86" height="64" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="491" y="93" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Remark</text>
+            <text x="491" y="108" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Remark</text>
+            <text x="491" y="122" text-anchor="middle" font-size="8.2" class="svg-ink2">排空 SATB·弱引用</text>
+            <text x="491" y="135" text-anchor="middle" font-size="8.2" class="svg-ink2">回收全空区·建候选</text>
+
+            <rect x="540" y="74" width="136" height="64" rx="9" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="608" y="93" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-teal">Rebuild RSet + Scrub</text>
+            <text x="608" y="108" text-anchor="middle" font-size="8.2" class="svg-ink2">Concurrent Rebuild</text>
+            <text x="608" y="122" text-anchor="middle" font-size="8.2" class="svg-ink2">Remembered Sets and Scrub</text>
+            <text x="608" y="135" text-anchor="middle" font-size="8.2" class="svg-muted">只处理候选区（并发）</text>
+
+            <rect x="682" y="74" width="76" height="64" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="720" y="93" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Cleanup</text>
+            <text x="720" y="108" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Cleanup</text>
+            <text x="720" y="122" text-anchor="middle" font-size="8.2" class="svg-ink2">RSet 跟踪收尾</text>
+            <text x="720" y="135" text-anchor="middle" font-size="8.2" class="svg-ink2">决定是否 Mixed</text>
+
+            <rect x="764" y="74" width="106" height="64" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="817" y="93" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Prepare Mixed</text>
+            <text x="817" y="108" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Young</text>
+            <text x="817" y="122" text-anchor="middle" font-size="8.2" class="svg-ink2">(Prepare Mixed)</text>
+            <text x="817" y="135" text-anchor="middle" font-size="8.2" class="svg-muted">单次过渡 Young GC</text>
+
+            <text x="450" y="158" text-anchor="middle" font-size="8.6" class="svg-muted">注：并发标记期间 Eden 若满，会插入 Normal Young GC；标记线程与业务线程同时运行</text>
+
+            <!-- band 2 -->
+            <rect x="30" y="172" width="840" height="22" rx="6" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="42" y="187" font-size="10" font-weight="700" class="svg-teal">Space-Reclamation 阶段：每轮 Mixed 多疏散一部分老年代候选区（按 GC 效率挑区、按预算分批）</text>
+
+            <!-- connector Prepare Mixed -> Mixed ① -->
+            <line x1="817" y1="138" x2="817" y2="203" stroke="#94a3b8" stroke-width="1.5"/>
+            <polygon points="817,209 812,201 822,201" fill="#94a3b8"/>
+
+            <!-- row 2 (right to left) -->
+            <rect x="750" y="214" width="120" height="62" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="810" y="233" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Mixed GC ①</text>
+            <text x="810" y="248" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Young (Mixed)</text>
+            <text x="810" y="261" text-anchor="middle" font-size="8.2" class="svg-ink2">年轻代 + 部分 Old 候选区</text>
+            <text x="810" y="273" text-anchor="middle" font-size="8.2" class="svg-muted">从最划算的区开始收</text>
+
+            <line x1="748" y1="245" x2="741" y2="245" stroke="#94a3b8" stroke-width="1.5"/>
+            <polygon points="737,245 744,241 744,249" fill="#94a3b8"/>
+
+            <rect x="616" y="214" width="120" height="62" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="676" y="233" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Mixed GC ②</text>
+            <text x="676" y="248" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Young (Mixed)</text>
+            <text x="676" y="261" text-anchor="middle" font-size="8.2" class="svg-ink2">年轻代 + 部分 Old 候选区</text>
+            <text x="676" y="273" text-anchor="middle" font-size="8.2" class="svg-muted">预算内按收集组装填</text>
+
+            <line x1="614" y1="245" x2="607" y2="245" stroke="#94a3b8" stroke-width="1.5"/>
+            <polygon points="603,245 610,241 610,249" fill="#94a3b8"/>
+
+            <rect x="482" y="214" width="120" height="62" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="542" y="233" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-red">Mixed GC ③</text>
+            <text x="542" y="248" text-anchor="middle" font-size="8.2" class="svg-ink2">Pause Young (Mixed)</text>
+            <text x="542" y="261" text-anchor="middle" font-size="8.2" class="svg-ink2">年轻代 + 部分 Old 候选区</text>
+            <text x="542" y="273" text-anchor="middle" font-size="8.2" class="svg-muted">轮数默认参考 8 轮</text>
+
+            <text x="466" y="236" text-anchor="middle" font-size="14" class="svg-muted">…</text>
+            <line x1="480" y1="248" x2="460" y2="248" stroke="#94a3b8" stroke-width="1.5"/>
+            <polygon points="456,248 463,244 463,252" fill="#94a3b8"/>
+
+            <rect x="30" y="214" width="422" height="62" rx="9" class="svg-panel"/>
+            <text x="44" y="233" font-size="9.8" font-weight="800" class="svg-ink">Space-Reclamation 结束（判定就在 Mixed 过程中）</text>
+            <text x="44" y="248" font-size="8.8" class="svg-ink2">候选 Old 区耗尽，或剩余可回收空间 &lt; 5% 堆（G1HeapWastePercent）</text>
+            <text x="44" y="262" font-size="8.8" class="svg-ink2">→ 回到 Normal Young GC，开始新一轮 Young-Only；本实验（8.5 节）只 1 轮 Mixed 就结束</text>
+
+            <!-- return arrow -->
+            <polyline points="30,245 16,245 16,106 25,106" fill="none" stroke="#94a3b8" stroke-width="1.5"/>
+            <polygon points="29,106 22,102 22,110" fill="#94a3b8"/>
+
+            <!-- bottom panel -->
+            <rect x="30" y="300" width="840" height="104" rx="12" class="svg-panel"/>
+            <text x="46" y="322" font-size="11" font-weight="800" class="svg-ink">看日志时抓住三句话</text>
+            <text x="46" y="342" font-size="10" class="svg-ink2">① 类型顺序：Pause Young (Normal) → (Concurrent Start) → Pause Remark → Pause Cleanup → (Prepare Mixed) → (Mixed)。</text>
+            <text x="46" y="360" font-size="10" class="svg-ink2">② 支线 Concurrent Undo Cycle（JDK 16+）：Concurrent Start 后占用又跌破 IHOP → 跳过整轮标记，只清内部状态，没有 Remark/Cleanup。</text>
+            <text x="46" y="378" font-size="10" class="svg-ink2">③ Full GC（Pause Full）不在循环里：分配失败 / 疏散失败后腾不出空间才兜底（第 7 章）；日志出现它就是排查信号（第 10 章）。</text>
+            <text x="46" y="396" font-size="10" class="svg-ink2">④ 红色 = STW 暂停，青色 = 并发（业务线程照常运行）；时间线不按比例，依据 Oracle JDK 25 G1 文档与 JDK 25 实测日志。</text>
+
+            <text x="30" y="420" font-size="9.6" class="svg-muted">补充：Prepare Mixed 是官方口径里 Young-Only 阶段的最后一次过渡 Young GC；Space-Reclamation 的轮数可以是 1 轮，也可以多轮，</text>
+            <text x="30" y="435" font-size="9.6" class="svg-muted">由候选量与 G1HeapWastePercent、G1MixedGCCountTarget 等共同决定。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 8-1</span>
+          <span>一轮完整的 G1 周期：Young-Only 以 Prepare Mixed 收尾，Space-Reclamation 做 1~N 轮 Mixed 后回到起点；Undo Cycle 是短支线，Full GC 是循环外的兜底。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 8.2 ============ -->
+      <h2 id="s8-2"><span class="h-num">8.2</span><span class="h-text">触发与命名：日志里每个括号都在说什么</span></h2>
+
+      <p>G1 的暂停汇总行几乎都长成同一个模板：</p>
+
+      <div class="codeblock"><code>GC(n) Pause &lt;大类&gt; (&lt;细分类型&gt;) (&lt;触发原因&gt;) &lt;回收前&gt;-&gt;&lt;回收后&gt;(&lt;最大堆&gt;) &lt;耗时&gt;</code></div>
+
+      <p>第一对括号是「哪一种暂停」，第二对括号是「为什么触发」；如果这次疏散有对象搬不走，还会在末尾追加第三对括号 <code>(Evacuation Failure: …)</code>。把所有暂停类型集中列出来：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>日志里的暂停行</th><th>所处阶段</th><th>触发条件 / 作用</th><th>机制章节</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Pause Young (Normal) (G1 Evacuation Pause)</code></td>
+              <td>Young-Only</td>
+              <td>Eden 区耗尽、普通分配失败：只疏散年轻代（Eden + Survivor），老年代不动</td>
+              <td>第 6、7 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Young (Concurrent Start) (G1 Evacuation Pause)</code></td>
+              <td>Young-Only → 并发标记</td>
+              <td>老年代 + Humongous 占用达到 IHOP：借这次 Young GC 点火并发标记（记 TAMS、标根、激活 SATB）</td>
+              <td>第 5、6 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Young (Concurrent Start) (G1 Humongous Allocation)</code></td>
+              <td>Young-Only → 并发标记</td>
+              <td>Humongous 大对象分配时检查到占用超过 IHOP，直接强制一次 Concurrent Start——真实日志里非常常见</td>
+              <td>第 3、5 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Remark</code></td>
+              <td>并发标记周期内</td>
+              <td>STW 收尾：排空 SATB、弱引用与类卸载、统计存活、回收全空区、挑 Mixed 候选</td>
+              <td>第 5 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Cleanup</code></td>
+              <td>并发标记周期内</td>
+              <td>很短：RSet 跟踪状态收尾，决定接下来是否进入 Mixed 阶段</td>
+              <td>第 5、6 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Young (Prepare Mixed)</code></td>
+              <td>Young-Only 收尾</td>
+              <td>Cleanup 决定进入 Space-Reclamation 后的<strong>唯一一次</strong>过渡 Young GC：只收年轻代，为接下来的 Mixed 做准备</td>
+              <td>第 6 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Young (Mixed)</code></td>
+              <td>Space-Reclamation</td>
+              <td>年轻代 + 一部分老年代候选区一起疏散；每轮只收一部分，按预算分批</td>
+              <td>第 6、7 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Full (G1 Compaction Pause)</code></td>
+              <td>兜底（不在循环里）</td>
+              <td>分配失败 / 疏散失败后仍腾不出空间：整堆 STW 标记-压缩（JDK 10 起并行，JEP 307）</td>
+              <td>第 7 章</td>
+            </tr>
+            <tr>
+              <td><code>Pause Full (System.gc())</code></td>
+              <td>兜底（显式）</td>
+              <td>应用调用 <code>System.gc()</code>：默认走 Full GC；只有开启 <code>-XX:+ExplicitGCInvokesConcurrent</code> 才改为并发周期</td>
+              <td>第 10 章</td>
+            </tr>
+            <tr>
+              <td><code>… (Evacuation Failure: Allocation / Pinned)</code></td>
+              <td>附注，不是新暂停</td>
+              <td>追加在同一行末尾：本次疏散有对象搬不走（目标空间不足 / JNI 钉住），细节见第 7 章</td>
+              <td>第 7 章</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>另外还有几个容易看到却不属于「暂停」的行：</p>
+
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong><code>Concurrent Undo Cycle</code></strong>（JDK 16+，JDK-8240556）：Concurrent Start 之后老年代占用又跌破 IHOP 的短路优化——不做完整标记，只并发跑 <code>Concurrent Clear Claimed Marks</code> 和 <code>Concurrent Cleanup for Next Mark</code>，日志大致长这样：
+          <div class="codeblock" style="margin:.5em 0;"><code>GC(9) Concurrent Undo Cycle
+GC(9) Concurrent Clear Claimed Marks 0.013ms
+GC(9) Concurrent Cleanup for Next Mark 0.039ms
+GC(9) Concurrent Undo Cycle 0.172ms</code></div>
+          看到它说明 G1 省下了一整轮标记的 CPU，不是故障。</li>
+        <li><strong><code>Using N workers of M for evacuation</code></strong>（标签 <code>gc,task</code>）：本次暂停实际用了 N 个并行工作线程干活，M 是并行线程上限（<code>ParallelGCThreads</code>，本机为 11）。小收集集时 N 会明显小于 M。并发标记阶段对应的是 <code>Using 3 workers of 3 for marking</code>，来自 <code>ConcGCThreads</code>（默认约为并行线程数的 1/4）。</li>
+        <li><strong>其他触发原因：</strong>除了 <code>G1 Evacuation Pause</code> 和 <code>G1 Humongous Allocation</code>，还可能看到 <code>Metadata GC Threshold</code>（元空间阈值）、<code>GCLocker Initiated GC</code>（JNI 临界区释放后触发）、<code>G1 Periodic GC</code>（开启 <code>-XX:G1PeriodicGCInterval</code> 后的空闲定期回收，默认关闭，JEP 346）。</li>
       </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 396" role="img" aria-label="G1 触发条件与暂停类型分流图：Eden 耗尽触发 Normal Young GC；老年代加 Humongous 占用达到 IHOP 触发 Concurrent Start 并进入并发标记周期（若占用跌破 IHOP 则走 Concurrent Undo Cycle）；Cleanup 判定可回收超过 5% 堆后经过 Prepare Mixed 进入多轮 Mixed；疏散失败或 System.gc 触发 Pause Full 兜底">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">谁触发了哪种暂停？——触发条件、日志类型与下一步的分流图</text>
+            <text x="30" y="42" font-size="9.4" class="svg-muted">左列：触发条件　中列：日志里的暂停类型　右列：接下来发生什么</text>
+
+            <!-- R1 -->
+            <rect x="30" y="52" width="252" height="44" rx="9" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="44" y="72" font-size="9.6" class="svg-ink2">Eden 区耗尽，普通分配失败</text>
+            <text x="44" y="87" font-size="8.6" class="svg-muted">（最常见；年轻代朝生夕灭）</text>
+            <line x1="284" y1="74" x2="306" y2="74" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="310,74 302,70 302,78" fill="#94a3b8"/>
+            <rect x="318" y="52" width="282" height="44" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="332" y="72" font-size="9.8" font-weight="800" class="svg-red">Pause Young (Normal)</text>
+            <text x="332" y="87" font-size="8.6" class="svg-ink2">普通年轻代疏散，只收年轻代</text>
+            <line x1="602" y1="74" x2="624" y2="74" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="628,74 620,70 620,78" fill="#94a3b8"/>
+            <rect x="636" y="52" width="234" height="44" rx="9" class="svg-panel"/>
+            <text x="650" y="72" font-size="9.4" class="svg-ink2">回到分配，循环继续</text>
+            <text x="650" y="87" font-size="8.6" class="svg-muted">老年代占用慢慢上涨</text>
+
+            <!-- R2 -->
+            <rect x="30" y="108" width="252" height="62" rx="9" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="44" y="127" font-size="9.6" class="svg-ink2">老年代 + Humongous 占用达到 IHOP</text>
+            <text x="44" y="143" font-size="8.4" class="svg-muted">（普通 Young GC 决策，或 Humongous</text>
+            <text x="44" y="157" font-size="8.4" class="svg-muted">分配时检查；自适应或静态 45%）</text>
+            <line x1="284" y1="139" x2="306" y2="139" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="310,139 302,135 302,143" fill="#94a3b8"/>
+            <rect x="318" y="108" width="282" height="62" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="332" y="127" font-size="9.8" font-weight="800" class="svg-red">Pause Young (Concurrent Start)</text>
+            <text x="332" y="143" font-size="7.9" class="svg-ink2">(G1 Evacuation Pause / G1 Humongous Allocation)</text>
+            <text x="332" y="158" font-size="8.6" class="svg-ink2">借道 Young GC 点火并发标记（记 TAMS、标根）</text>
+            <line x1="602" y1="139" x2="624" y2="139" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="628,139 620,135 620,143" fill="#94a3b8"/>
+            <rect x="636" y="108" width="234" height="62" rx="9" fill="#0d9488" fill-opacity=".09" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="650" y="127" font-size="9.4" font-weight="800" class="svg-teal">GC(n+1) 并发标记周期（并发）</text>
+            <text x="650" y="143" font-size="8.6" class="svg-ink2">Concurrent Mark → Pause Remark</text>
+            <text x="650" y="158" font-size="8.6" class="svg-ink2">→ Rebuild RSet &amp; Scrub → Pause Cleanup</text>
+
+            <!-- R3 -->
+            <rect x="30" y="182" width="252" height="62" rx="9" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="44" y="201" font-size="9.6" class="svg-ink2">Cleanup 判定：可回收的 Old 区够多</text>
+            <text x="44" y="217" font-size="8.4" class="svg-muted">（超过 G1HeapWastePercent = 5% 堆阈值）</text>
+            <text x="44" y="231" font-size="8.4" class="svg-muted">→ 进入 Space-Reclamation 阶段</text>
+            <line x1="284" y1="213" x2="306" y2="213" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="310,213 302,209 302,217" fill="#94a3b8"/>
+            <rect x="318" y="182" width="282" height="62" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".6"/>
+            <text x="332" y="201" font-size="9.8" font-weight="800" class="svg-red">Pause Young (Prepare Mixed) → (Mixed)</text>
+            <text x="332" y="217" font-size="8.4" class="svg-ink2">Prepare Mixed 只过渡一次；Mixed 可有 1~N 轮</text>
+            <text x="332" y="231" font-size="8.4" class="svg-ink2">每轮：年轻代 + 预算内选中的 Old 候选区</text>
+            <line x1="602" y1="213" x2="624" y2="213" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="628,213 620,209 620,217" fill="#94a3b8"/>
+            <rect x="636" y="182" width="234" height="62" rx="9" class="svg-panel"/>
+            <text x="650" y="201" font-size="9.4" class="svg-ink2">老年代候选区开始被分批回收</text>
+            <text x="650" y="217" font-size="8.6" class="svg-muted">直到候选耗尽 / 剩余可回收 &lt; 5% 堆</text>
+            <text x="650" y="231" font-size="8.6" class="svg-muted">→ 回到 Normal Young GC</text>
+
+            <!-- R4 -->
+            <rect x="30" y="256" width="252" height="48" rx="9" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="44" y="275" font-size="9.6" class="svg-ink2">Concurrent Start 后占用又跌破 IHOP</text>
+            <text x="44" y="291" font-size="8.4" class="svg-muted">（疏散或 Humongous 急切回收让占用下降）</text>
+            <line x1="284" y1="280" x2="306" y2="280" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="310,280 302,276 302,284" fill="#94a3b8"/>
+            <rect x="318" y="256" width="282" height="48" rx="9" fill="#d97706" fill-opacity=".12" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="332" y="275" font-size="9.8" font-weight="800" class="svg-amber">Concurrent Undo Cycle（不是暂停）</text>
+            <text x="332" y="291" font-size="8.4" class="svg-ink2">只跑 Clear Claimed Marks + Cleanup for Next Mark</text>
+            <line x1="602" y1="280" x2="624" y2="280" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="628,280 620,276 620,284" fill="#94a3b8"/>
+            <rect x="636" y="256" width="234" height="48" rx="9" class="svg-panel"/>
+            <text x="650" y="275" font-size="8.8" class="svg-ink2">跳过整轮标记，省 CPU；无 Remark/Cleanup</text>
+            <text x="650" y="291" font-size="8.8" class="svg-muted">回到 Young-only（JDK 16+）</text>
+
+            <!-- R5 -->
+            <rect x="30" y="316" width="252" height="52" rx="9" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".5"/>
+            <text x="44" y="336" font-size="9.6" class="svg-ink2">疏散失败 / 分配失败仍腾不出空间；</text>
+            <text x="44" y="352" font-size="9.6" class="svg-ink2">或显式 System.gc()</text>
+            <line x1="284" y1="342" x2="306" y2="342" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="310,342 302,338 302,346" fill="#94a3b8"/>
+            <rect x="318" y="316" width="282" height="52" rx="9" fill="#ef4444" fill-opacity=".16" stroke="#ef4444" stroke-opacity=".7"/>
+            <text x="332" y="336" font-size="9.8" font-weight="800" class="svg-red">Pause Full (G1 Compaction Pause)</text>
+            <text x="332" y="352" font-size="8.4" class="svg-ink2">System.gc() 时显示 Pause Full (System.gc())</text>
+            <line x1="602" y1="342" x2="624" y2="342" stroke="#94a3b8" stroke-width="1.4"/>
+            <polygon points="628,342 620,338 620,346" fill="#94a3b8"/>
+            <rect x="636" y="316" width="234" height="52" rx="9" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".45"/>
+            <text x="650" y="336" font-size="8.8" class="svg-ink2">整堆 STW 标记-压缩（JDK 10+ 并行）</text>
+            <text x="650" y="352" font-size="8.8" class="svg-red">出现即告警信号，应排查（第 7、10 章）</text>
+
+            <text x="30" y="386" font-size="9.4" class="svg-muted">注：第一对括号是暂停细分类型，第二对括号是触发原因；「Evacuation Failure: Allocation / Pinned」作为附注追加在同一行末尾。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 8-2</span>
+          <span>触发条件 → 日志暂停类型 → 下一步：Normal、Concurrent Start（含 Undo 支线）、Prepare Mixed / Mixed 与 Full GC 兜底。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 8.3 ============ -->
+      <h2 id="s8-3"><span class="h-num">8.3</span><span class="h-text">一次疏散暂停的解剖：五个阶段与 heap 行</span></h2>
+
+      <p>先看最基本的单位：一次疏散暂停（Evacuation Pause）。下面的日志来自 <strong>JDK 25.0.5.1（Temurin）</strong>的真实运行，启动参数：</p>
+
+      <div class="codeblock"><code>java -Xmx512m -Xms512m -XX:G1HeapRegionSize=2m \
+     -XX:-G1UseAdaptiveIHOP -XX:InitiatingHeapOccupancyPercent=45 \
+     -Xlog:gc*:file=gc.log:time,uptime,level,tags G1CycleDemo</code></div>
+
+      <p>固定堆、关闭自适应 IHOP 并固定 45%，只是为了让我们能在几秒内稳定复现并发标记与 Mixed；生产里这些通常都交给自适应（第 6 章）。先认识一行日志由哪些片段组成：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 320" role="img" aria-label="一行 G1 日志的解剖：时间戳 1.375s、级别 info、标签 gc、GC 编号 GC(14)、暂停大类 Pause Young、细分类型 Mixed、触发原因 G1 Evacuation Pause、堆占用 439M 到 200M 最大堆 512M、耗时 1.759ms，各段用引线标注含义">
+            <rect x="30" y="116" width="82" height="46" rx="7" fill="#94a3b8" fill-opacity=".26"/>
+            <text x="71" y="144" text-anchor="middle" font-size="10.4" font-weight="700" class="svg-ink2">[1.375s]</text>
+            <rect x="114" y="116" width="58" height="46" rx="7" fill="#94a3b8" fill-opacity=".16"/>
+            <text x="143" y="144" text-anchor="middle" font-size="10.4" class="svg-ink2">[info]</text>
+            <rect x="174" y="116" width="52" height="46" rx="7" fill="#94a3b8" fill-opacity=".22"/>
+            <text x="200" y="144" text-anchor="middle" font-size="10.4" font-weight="700" class="svg-ink2">[gc]</text>
+            <rect x="228" y="116" width="70" height="46" rx="7" fill="#2563eb" fill-opacity=".16"/>
+            <text x="263" y="144" text-anchor="middle" font-size="10.4" font-weight="700" class="svg-blue">GC(14)</text>
+            <rect x="302" y="116" width="104" height="46" rx="7" fill="#ef4444" fill-opacity=".14"/>
+            <text x="354" y="144" text-anchor="middle" font-size="10.4" font-weight="700" class="svg-ink">Pause Young</text>
+            <rect x="410" y="116" width="70" height="46" rx="7" fill="#ef4444" fill-opacity=".09"/>
+            <text x="445" y="144" text-anchor="middle" font-size="10.4" font-weight="700" class="svg-ink">(Mixed)</text>
+            <rect x="484" y="116" width="164" height="46" rx="7" fill="#d97706" fill-opacity=".15"/>
+            <text x="566" y="144" text-anchor="middle" font-size="10.2" font-weight="700" class="svg-amber">(G1 Evacuation Pause)</text>
+            <rect x="652" y="116" width="146" height="46" rx="7" fill="#0d9488" fill-opacity=".16"/>
+            <text x="725" y="144" text-anchor="middle" font-size="10.2" font-weight="700" class="svg-teal">439M-&gt;200M(512M)</text>
+            <rect x="802" y="116" width="68" height="46" rx="7" fill="#7c3aed" fill-opacity=".16"/>
+            <text x="836" y="144" text-anchor="middle" font-size="10.2" font-weight="700" class="svg-violet">1.759ms</text>
+
+            <!-- top annotations -->
+            <line x1="71" y1="116" x2="71" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="71" y="34" text-anchor="middle" font-size="9.8" class="svg-ink2">时间戳：JVM 启动后秒数</text>
+            <line x1="200" y1="116" x2="200" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="200" y="34" text-anchor="middle" font-size="9.8" class="svg-ink2">标签集：-Xlog 过滤</text>
+            <line x1="354" y1="116" x2="354" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="354" y="34" text-anchor="middle" font-size="9.8" class="svg-ink2">暂停大类（Pause 开头 = STW）</text>
+            <line x1="566" y1="116" x2="566" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="566" y="34" text-anchor="middle" font-size="9.8" class="svg-ink2">触发原因（GC Cause）</text>
+            <line x1="836" y1="116" x2="836" y2="48" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="836" y="34" text-anchor="middle" font-size="9.8" class="svg-ink2">本次暂停耗时</text>
+
+            <!-- bottom annotations -->
+            <line x1="143" y1="162" x2="143" y2="224" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="143" y="242" text-anchor="middle" font-size="9.8" class="svg-ink2">级别：info</text>
+            <line x1="263" y1="162" x2="263" y2="224" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="263" y="242" text-anchor="middle" font-size="9.8" class="svg-ink2">GC 编号（第 14 次事件）</text>
+            <line x1="445" y1="162" x2="445" y2="224" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="445" y="242" text-anchor="middle" font-size="9.8" class="svg-ink2">细分类型：Normal / Mixed 等</text>
+            <line x1="725" y1="162" x2="725" y2="224" class="svg-stroke-muted" stroke-width="1.2"/>
+            <text x="725" y="242" text-anchor="middle" font-size="9.8" class="svg-ink2">堆占用：前 439M → 后 200M（最大堆 512M）</text>
+
+            <rect x="30" y="270" width="840" height="36" rx="8" class="svg-panel"/>
+            <text x="44" y="292" font-size="9.8" class="svg-ink2">记法：只有 Pause 开头才是 STW；堆占用格式为 回收前-&gt;回收后(最大堆)。示例取自 8.5 节 GC(14) 的真实日志（原行标签后还有对齐空格，此处略）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 8-3</span>
+          <span>一行 G1 日志的解剖：时间戳 / 级别 / 标签 / GC 编号 / 暂停大类 / 细分类型 / 触发原因 / 堆占用 / 耗时。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>下面是编号 GC(15) 的一次普通 Young GC（紧接在 8.5 的 Mixed 之后，所以老年代区数已经很平稳）：</p>
+
+      <div class="codeblock"><code>[1.523s][info][gc,start    ] GC(15) Pause Young (Normal) (G1 Evacuation Pause)
+[1.523s][info][gc,task     ] GC(15) Using 11 workers of 11 for evacuation
+[1.524s][info][gc,phases   ] GC(15)   Pre Evacuate Collection Set: 0.19ms
+[1.524s][info][gc,phases   ] GC(15)   Merge Heap Roots: 0.09ms
+[1.524s][info][gc,phases   ] GC(15)   Evacuate Collection Set: 0.11ms
+[1.524s][info][gc,phases   ] GC(15)   Post Evacuate Collection Set: 0.31ms
+[1.524s][info][gc,phases   ] GC(15)   Other: 0.08ms
+[1.524s][info][gc,heap     ] GC(15) Eden regions: 127-&gt;0(132)
+[1.524s][info][gc,heap     ] GC(15) Survivor regions: 1-&gt;1(16)
+[1.524s][info][gc,heap     ] GC(15) Old regions: 101-&gt;101
+[1.524s][info][gc,heap     ] GC(15) Humongous regions: 0-&gt;0
+[1.524s][info][gc,metaspace] GC(15) Metaspace: 140K(320K)-&gt;140K(320K) NonClass: 129K(192K)-&gt;129K(192K) Class: 11K(128K)-&gt;11K(128K)
+[1.524s][info][gc          ] GC(15) Pause Young (Normal) (G1 Evacuation Pause) 454M-&gt;200M(512M) 1.047ms
+[1.524s][info][gc,cpu      ] GC(15) User=0.00s Sys=0.00s Real=0.00s</code></div>
+
+      <h3>五段内部顺序（<code>gc,phases</code> 行）</h3>
+
+      <p>Oracle 的 G1 文档把一次疏散暂停拆成四段标准流程，加上日志里的 <code>Other</code> 共五行：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>日志行（本样例）</th><th>做什么</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Pre Evacuate Collection Set: 0.19ms</code></td>
+              <td><strong>准备</strong>：断开业务线程的 TLAB、确定本轮收集集（CSet）并做其他小准备工作。</td>
+            </tr>
+            <tr>
+              <td><code>Merge Heap Roots: 0.09ms</code></td>
+              <td><strong>合并堆根</strong>：把 CSet 各区的 RSet 合并成一份统一的记忆集并去重，方便后面并行扫描（第 4 章）。</td>
+            </tr>
+            <tr>
+              <td><code>Evacuate Collection Set: 0.11ms</code></td>
+              <td><strong>疏散主体</strong>：各 worker 从外部根、代码根、堆根（合并后的 RSet）出发，把 CSet 里的存活对象复制到新 Survivor / Old（第 7 章 PLAB）。</td>
+            </tr>
+            <tr>
+              <td><code>Post Evacuate Collection Set: 0.31ms</code></td>
+              <td><strong>收尾</strong>：引用对象处理、恢复疏散失败的区、释放 CSet、更新存活统计与 RSet 等。</td>
+            </tr>
+            <tr>
+              <td><code>Other: 0.08ms</code></td>
+              <td>其余未归入以上四段的串行开销。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>想看更细的子阶段（例如 <code>Ext Root Scanning</code>、<code>Scan Heap Roots</code>、<code>Object Copy</code>、<code>Termination</code> 等每个 worker 的耗时），需要把 <code>gc+phases</code> 调到 debug：<code>-Xlog:gc*,gc+phases=debug</code>（Oracle G1 文档：这些子阶段对应 <code>gc+phases=debug</code> 输出）。默认 <code>gc*</code> 已经包含上面五行 info 级别的阶段汇总。</p>
+
+      <h3>任务行与堆行怎么读</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>日志行 / 字段</th><th>怎么读</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>Using 11 workers of 11 for evacuation</code></td><td>本次疏散实际用了 11 个并行工作线程，上限 11（<code>ParallelGCThreads</code>，本机 14 核推导出来是 11）。收集集很小时前一个数字会变小。</td></tr>
+            <tr><td><code>Eden regions: 127-&gt;0(132)</code></td><td>回收前 127 个 Eden 区 → 回收后 0 个（全部搬空）；括号里 132 是<strong>本次调整后的 Eden 容量</strong>（下一轮最多可用 132 个区，第 6 章的自适应结果）。</td></tr>
+            <tr><td><code>Survivor regions: 1-&gt;1(16)</code></td><td>回收前 1 个 → 回收后 1 个；容量调整为 16 个区。幸存者去了 Survivor 或晋升 Old。</td></tr>
+            <tr><td><code>Old regions: 101-&gt;101</code></td><td>老年代区数不变：本次没有对象晋升，也没有回收老年代——普通 Young GC 的正常样子。老年代行不带括号，因为老年代容量不随每轮 GC 调整。</td></tr>
+            <tr><td><code>Humongous regions: 0-&gt;0</code></td><td>Humongous 大对象区数量（第 3 章）；这里是 0，说明本段没有大对象。</td></tr>
+            <tr><td><code>Metaspace: 140K(320K)-&gt;140K(320K) ...</code></td><td>元空间：已用（已提交）回收前后对比；与堆无关，顺带打印。</td></tr>
+            <tr><td><code>Pause Young (Normal) ... 454M-&gt;200M(512M) 1.047ms</code></td><td>汇总行：回收前整堆占用 454 MB → 回收后 200 MB；最大堆 512 MB；本次暂停耗时 1.047 ms。</td></tr>
+            <tr><td><code>User=0.00s Sys=0.00s Real=0.00s</code></td><td>本次暂停的 CPU 时间：user 态 / 内核态 / 墙钟（Real）。并行时 User 是各线程累加，可能大于 Real。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">把账对上：454M → 200M 掉的空间从哪来？</span>
+        <p>差值 254 MB；本轮搬空的 Eden 区是 127 个 × 2 MB = <strong>254 MB</strong>，正好对上。Survivor 与 Old 区数都没变，说明这次没有晋升、也没有老年代回收。学会用「<code>前-&gt;后(容量)</code>」和 Region 大小对账，看到任何一行异常（比如 Young GC 后 Old 区突然 +20）都能立刻判断是晋升还是回收。</p>
+      </div>
+
+      <!-- ============ 8.4 ============ -->
+      <h2 id="s8-4"><span class="h-num">8.4</span><span class="h-text">并发标记周期：从 Concurrent Start 到 Cleanup</span></h2>
+
+      <p>把镜头拉到 Young-Only 阶段的后半段。下面还是同一份 JDK 25 实测日志（GC(11) → GC(12)），为了紧凑省略了 metaspace 与 cpu 行。注意一个新手最容易困惑的细节：<strong>点火标记的那次 Young GC 是 GC(11)，而随后的并发标记周期是 GC(12)</strong>——G1 的 GC 编号按事件递增，并发标记周期本身也占一个编号，周期内部的 <code>Pause Remark</code>、<code>Pause Cleanup</code> 都用 GC(12) 编号。</p>
+
+      <div class="codeblock"><code>[1.138s][info][gc,start    ] GC(11) Pause Young (Concurrent Start) (G1 Evacuation Pause)
+[1.138s][info][gc,task     ] GC(11) Using 11 workers of 11 for evacuation
+[1.141s][info][gc,phases   ] GC(11)   Pre Evacuate Collection Set: 0.30ms
+[1.141s][info][gc,phases   ] GC(11)   Merge Heap Roots: 0.12ms
+[1.141s][info][gc,phases   ] GC(11)   Evacuate Collection Set: 1.72ms
+[1.141s][info][gc,phases   ] GC(11)   Post Evacuate Collection Set: 0.44ms
+[1.141s][info][gc,phases   ] GC(11)   Other: 0.12ms
+[1.141s][info][gc,heap     ] GC(11) Eden regions: 87-&gt;0(81)
+[1.142s][info][gc,heap     ] GC(11) Survivor regions: 14-&gt;10(13)
+[1.142s][info][gc,heap     ] GC(11) Old regions: 116-&gt;129
+[1.142s][info][gc,heap     ] GC(11) Humongous regions: 0-&gt;0
+[1.142s][info][gc          ] GC(11) Pause Young (Concurrent Start) (G1 Evacuation Pause) 430M-&gt;275M(512M) 3.599ms
+[1.142s][info][gc          ] GC(12) Concurrent Mark Cycle
+[1.142s][info][gc,marking  ] GC(12) Concurrent Scan Root Regions
+[1.143s][info][gc,marking  ] GC(12) Concurrent Scan Root Regions 0.432ms
+[1.143s][info][gc,marking  ] GC(12) Concurrent Mark
+[1.143s][info][gc,marking  ] GC(12) Concurrent Mark From Roots
+[1.143s][info][gc,task     ] GC(12) Using 3 workers of 3 for marking
+[1.146s][info][gc,marking  ] GC(12) Concurrent Mark From Roots 3.213ms
+[1.146s][info][gc,marking  ] GC(12) Concurrent Preclean
+[1.146s][info][gc,marking  ] GC(12) Concurrent Preclean 0.054ms
+[1.146s][info][gc,start    ] GC(12) Pause Remark
+[1.147s][info][gc          ] GC(12) Pause Remark 282M-&gt;212M(512M) 0.914ms
+[1.147s][info][gc,marking  ] GC(12) Concurrent Mark 4.528ms
+[1.147s][info][gc,marking  ] GC(12) Concurrent Rebuild Remembered Sets and Scrub Regions
+[1.149s][info][gc,marking  ] GC(12) Concurrent Rebuild Remembered Sets and Scrub Regions 1.258ms
+[1.149s][info][gc,start    ] GC(12) Pause Cleanup
+[1.149s][info][gc          ] GC(12) Pause Cleanup 220M-&gt;220M(512M) 0.066ms
+[1.149s][info][gc,marking  ] GC(12) Concurrent Clear Claimed Marks
+[1.149s][info][gc,marking  ] GC(12) Concurrent Clear Claimed Marks 0.038ms
+[1.149s][info][gc,marking  ] GC(12) Concurrent Cleanup for Next Mark
+[1.150s][info][gc,marking  ] GC(12) Concurrent Cleanup for Next Mark 1.135ms
+[1.150s][info][gc          ] GC(12) Concurrent Mark Cycle 8.142ms</code></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>日志行（本样例）</th><th>STW？</th><th>怎么读</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>GC(11) Pause Young (Concurrent Start) ... 430M-&gt;275M(512M) 3.599ms</code></td><td>是</td><td>一次年轻代疏散暂停，同时点火并发标记。<code>Old regions: 116-&gt;129</code>：年轻代存活对象晋升，老年代多了 13 个区；所以它仍然是一次「花钱的」Young GC。</td></tr>
+            <tr><td><code>GC(12) Concurrent Mark Cycle</code></td><td>否</td><td>并发标记周期的开始标记，编号变成 GC(12)。它本身不是暂停。</td></tr>
+            <tr><td><code>Concurrent Scan Root Regions 0.432ms</code></td><td>否</td><td>并发扫描「根区间」——本轮 Concurrent Start 新复制出来的 Survivor 等区域，找出指向老年代的引用（第 5 章）。</td></tr>
+            <tr><td><code>Concurrent Mark From Roots 3.213ms</code> / <code>Using 3 workers of 3 for marking</code></td><td>否</td><td>并发标记主体：3 个并发标记线程（<code>ConcGCThreads</code>=3）从已发现对象沿引用图推进。</td></tr>
+            <tr><td><code>Concurrent Preclean 0.054ms</code></td><td>否</td><td>预清洗软 / 弱 / 虚引用并尝试消化剩余 SATB 缓冲，替 Remark 减负。</td></tr>
+            <tr><td><code>Pause Remark 282M-&gt;212M(512M) 0.914ms</code></td><td>是</td><td>标记收尾与算账：排空 SATB、弱引用、类卸载、统计每区存活、<strong>回收完全空的区</strong>。占用从 282M 降到 212M（少 70 MB）正是因为回收了全空的 Old / Humongous 区。</td></tr>
+            <tr><td><code>Concurrent Mark 4.528ms</code></td><td>否</td><td>并发标记（Scan Root + Mark From Roots + Preclean）的总耗时汇总。日志里它出现在 Remark 之后，<strong>不是新阶段</strong>，也不是停顿。</td></tr>
+            <tr><td><code>Concurrent Rebuild Remembered Sets and Scrub Regions 1.258ms</code></td><td>否</td><td>并发重建候选区的 RSet，并把死对象改写成 filler（第 4、5 章）。</td></tr>
+            <tr><td><code>Pause Cleanup 220M-&gt;220M(512M) 0.066ms</code></td><td>是</td><td>极短的收尾：更新 RSet 跟踪状态，决定是否进入 Space-Reclamation。<strong>堆占用不变</strong>——它不改堆内容。</td></tr>
+            <tr><td><code>Concurrent Clear Claimed Marks 0.038ms</code> / <code>Concurrent Cleanup for Next Mark 1.135ms</code></td><td>否</td><td>并发清理类加载器上的 claimed 标记、清空全局标记位图，为下一轮标记准备干净状态。</td></tr>
+            <tr><td><code>GC(12) Concurrent Mark Cycle 8.142ms</code></td><td>否</td><td>整个并发标记周期的总耗时（从 1.142s 到 1.150s，约 8 ms）。注意它是并发时间，不是停顿。</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">三个最容易误读的点</span>
+        <ul>
+          <li><strong>「GC(12) 的日志全是并发吗？」不是。</strong>GC(12) 这个并发周期里嵌着两次 STW：<code>GC(12) Pause Remark</code> 与 <code>GC(12) Pause Cleanup</code>（各 0.9ms、0.07ms 量级）。只有 <code>Concurrent …</code> 开头的才是并发工作。</li>
+          <li><strong>「Remark 282M→212M 是在暂停里搬了 70 MB 对象？」不是。</strong>Remark 里只是<em>回收完全空的老年代 / Humongous 区</em>（第 5 章：统计每区存活后顺带回收全空区）；清空整区不需要搬对象，所以 0.9 ms 就能「降」70 MB。</li>
+          <li><strong>「Cleanup 220M→220M 没变化，是不是没干活？」</strong>它做的是 RSet 跟踪收尾与「是否进入 Mixed」的决策（JDK 25 源码口径），本来就不改堆；JDK 27 还专门让 Cleanup 不再更新 <code>MemoryPoolMXBean.getCollectionUsage()</code>（因为它不改变 Java 堆）。</li>
+        </ul>
+      </div>
+
+      <!-- ============ 8.5 ============ -->
+      <h2 id="s8-5"><span class="h-num">8.5</span><span class="h-text">Prepare Mixed 与 Mixed：老年代区第一次进 CSet</span></h2>
+
+      <p>Cleanup 判定「可回收的 Old 区超过 <code>G1HeapWastePercent</code>（默认 5% 堆）」后，进入 Space-Reclamation。按 Oracle 文档口径：Young-Only 阶段以<strong>一次 Prepare Mixed young collection</strong> 收尾，之后才是 Mixed。看真实日志（GC(13) 与 GC(14)）：</p>
+
+      <div class="codeblock"><code>[1.232s][info][gc,start    ] GC(13) Pause Young (Prepare Mixed) (G1 Evacuation Pause)
+[1.232s][info][gc,task     ] GC(13) Using 11 workers of 11 for evacuation
+[1.234s][info][gc,phases   ] GC(13)   Pre Evacuate Collection Set: 0.21ms
+[1.234s][info][gc,phases   ] GC(13)   Merge Heap Roots: 0.09ms
+[1.234s][info][gc,phases   ] GC(13)   Evacuate Collection Set: 0.83ms
+[1.234s][info][gc,phases   ] GC(13)   Post Evacuate Collection Set: 0.35ms
+[1.234s][info][gc,phases   ] GC(13)   Other: 0.14ms
+[1.234s][info][gc,heap     ] GC(13) Eden regions: 81-&gt;0(117)
+[1.234s][info][gc,heap     ] GC(13) Survivor regions: 10-&gt;1(12)
+[1.234s][info][gc,heap     ] GC(13) Old regions: 94-&gt;104
+[1.234s][info][gc,heap     ] GC(13) Humongous regions: 0-&gt;0
+[1.234s][info][gc          ] GC(13) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 367M-&gt;205M(512M) 2.181ms
+[1.375s][info][gc,start    ] GC(14) Pause Young (Mixed) (G1 Evacuation Pause)
+[1.375s][info][gc,task     ] GC(14) Using 11 workers of 11 for evacuation
+[1.376s][info][gc,phases   ] GC(14)   Pre Evacuate Collection Set: 0.24ms
+[1.376s][info][gc,phases   ] GC(14)   Merge Heap Roots: 0.09ms
+[1.376s][info][gc,phases   ] GC(14)   Evacuate Collection Set: 0.34ms
+[1.376s][info][gc,phases   ] GC(14)   Post Evacuate Collection Set: 0.40ms
+[1.376s][info][gc,phases   ] GC(14)   Other: 0.13ms
+[1.376s][info][gc,heap     ] GC(14) Eden regions: 117-&gt;0(127)
+[1.376s][info][gc,heap     ] GC(14) Survivor regions: 1-&gt;1(15)
+[1.377s][info][gc,heap     ] GC(14) Old regions: 104-&gt;101
+[1.377s][info][gc,heap     ] GC(14) Humongous regions: 0-&gt;0
+[1.377s][info][gc          ] GC(14) Pause Young (Mixed) (G1 Evacuation Pause) 439M-&gt;200M(512M) 1.759ms</code></div>
+
+      <ul>
+        <li><strong>GC(13) Prepare Mixed：</strong>名字里虽然带 Mixed，但它本身仍是一次只收年轻代的 Young GC；<code>Old regions: 94-&gt;104</code> 是年轻代存活对象晋升造成的<strong>增加</strong>，不是回收。它的作用是把阶段从 Young-Only 切到 Space-Reclamation（第 6 章的候选、收集组、预算都已就绪）。</li>
+        <li><strong>GC(14) Mixed：</strong>日志结构与 Young GC 完全一样——同样的五段 phases、同样的四类 heap 行，唯一差别是收集集里多了第 6 章选出的 Old 候选区。所以 <code>Old regions: 104-&gt;101</code>：这一轮先收了 3 个 Old 区（约 6 MB）；<code>439M-&gt;200M</code> 少掉的 239 MB 主要来自 117 个 Eden 区（234 MB）加这 3 个 Old 区（6 MB），其余是日志取整与统计口径差异。「Mixed」指的是收集集混合，不是日志格式不同。</li>
+        <li><strong>为什么只收 3 个 Old 区？</strong>这正是第 6 章的设计：每轮 Mixed 受<strong>停顿预算</strong>（预测模型）、<strong>Old 区数量上限</strong>（<code>G1OldCSetRegionThresholdPercent</code>，默认 10% 已提交区）、<strong>收集组</strong>（<code>G1OldCSetGroupSize</code>，默认每组最多 5 个区）与<strong>保底进度</strong>（<code>G1MixedGCCountTarget</code>，默认 8）共同约束，不是 bug。</li>
+        <li><strong>本次实验只跑了 1 轮 Mixed 就结束：</strong>旧候选区里的垃圾被收掉后，剩余可回收空间已低于 <code>G1HeapWastePercent</code>（5% 堆 = 25.6 MB），于是 GC(15) 回到 <code>Normal</code>。Space-Reclamation 可以是 1 轮，也可以是多轮；<code>G1MixedGCCountTarget=8</code> 只是计划轮数的目标值，不是硬性次数。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 404" role="img" aria-label="并发标记与 Mixed 的真实堆账本：GC(11) Concurrent Start 后占用从 430M 降到 275M，Old 区从 116 增至 129；GC(12) Remark 从 282M 降到 212M，全空 Old 区被回收，Old 区从 129 降到 94；GC(13) Prepare Mixed 从 367M 降到 205M，Old 从 94 增至 104；GC(14) Mixed 从 439M 降到 200M，Old 从 104 减到 101">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">并发标记与 Mixed 的真实堆账本（JDK 25 实测：512MB 堆、2MB Region）</text>
+
+            <!-- card 1 -->
+            <rect x="30" y="46" width="200" height="226" rx="11" class="svg-panel"/>
+            <text x="42" y="68" font-size="10.2" font-weight="800" class="svg-blue">① GC(11) Concurrent Start</text>
+            <text x="42" y="83" font-size="8.4" class="svg-muted">Young GC 借道，点火并发标记</text>
+            <text x="42" y="101" font-size="8.4" class="svg-ink2">回收前</text>
+            <text x="218" y="101" text-anchor="end" font-size="9.4" font-weight="800" class="svg-blue">430M</text>
+            <rect x="42" y="105" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="42" y="105" width="148" height="11" rx="4" fill="#2563eb" fill-opacity=".45"/>
+            <text x="42" y="132" font-size="8.4" class="svg-ink2">回收后</text>
+            <text x="218" y="132" text-anchor="end" font-size="9.4" font-weight="800" class="svg-teal">275M</text>
+            <rect x="42" y="136" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="42" y="136" width="95" height="11" rx="4" fill="#0d9488" fill-opacity=".55"/>
+            <text x="42" y="166" font-size="8.6" class="svg-ink2">Eden 87-&gt;0，Survivor 14-&gt;10</text>
+            <text x="42" y="182" font-size="8.6" class="svg-ink2">Old 116-&gt;129（晋升带来增加）</text>
+            <text x="42" y="198" font-size="8.6" class="svg-ink2">Humongous 0-&gt;0</text>
+            <text x="42" y="218" font-size="8.6" class="svg-ink2">这次暂停本身是 STW：</text>
+            <text x="42" y="234" font-size="8.6" class="svg-red">3.599ms（含点火与标根）</text>
+            <text x="42" y="256" font-size="8.2" class="svg-muted">日志 GC(11) 行</text>
+
+            <!-- card 2 -->
+            <rect x="243" y="46" width="200" height="226" rx="11" class="svg-panel"/>
+            <text x="255" y="68" font-size="10.2" font-weight="800" class="svg-teal">② GC(12) Pause Remark</text>
+            <text x="255" y="83" font-size="8.4" class="svg-muted">并发标记的 STW 收尾</text>
+            <text x="255" y="101" font-size="8.4" class="svg-ink2">回收前</text>
+            <text x="431" y="101" text-anchor="end" font-size="9.4" font-weight="800" class="svg-blue">282M</text>
+            <rect x="255" y="105" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="255" y="105" width="97" height="11" rx="4" fill="#2563eb" fill-opacity=".45"/>
+            <text x="255" y="132" font-size="8.4" class="svg-ink2">回收后</text>
+            <text x="431" y="132" text-anchor="end" font-size="9.4" font-weight="800" class="svg-teal">212M</text>
+            <rect x="255" y="136" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="255" y="136" width="73" height="11" rx="4" fill="#0d9488" fill-opacity=".55"/>
+            <text x="255" y="166" font-size="8.6" class="svg-ink2">下降 70M = 35 个 2MB 区</text>
+            <text x="255" y="182" font-size="8.6" class="svg-ink2">全空 Old 区在 Remark 当场回收</text>
+            <text x="255" y="198" font-size="8.6" class="svg-ink2">（第 5 章；两段日志对照 Old</text>
+            <text x="255" y="214" font-size="8.6" class="svg-ink2">区数 129-&gt;94，与 70M 吻合）</text>
+            <text x="255" y="234" font-size="8.6" class="svg-red">Remark 暂停仅 0.914ms</text>
+            <text x="255" y="256" font-size="8.2" class="svg-muted">日志 GC(12) Pause Remark 行</text>
+
+            <!-- card 3 -->
+            <rect x="456" y="46" width="200" height="226" rx="11" class="svg-panel"/>
+            <text x="468" y="68" font-size="10.2" font-weight="800" class="svg-amber">③ GC(13) Prepare Mixed</text>
+            <text x="468" y="83" font-size="8.4" class="svg-muted">过渡 Young GC（只收年轻代）</text>
+            <text x="468" y="101" font-size="8.4" class="svg-ink2">回收前</text>
+            <text x="644" y="101" text-anchor="end" font-size="9.4" font-weight="800" class="svg-blue">367M</text>
+            <rect x="468" y="105" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="468" y="105" width="126" height="11" rx="4" fill="#2563eb" fill-opacity=".45"/>
+            <text x="468" y="132" font-size="8.4" class="svg-ink2">回收后</text>
+            <text x="644" y="132" text-anchor="end" font-size="9.4" font-weight="800" class="svg-teal">205M</text>
+            <rect x="468" y="136" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="468" y="136" width="70" height="11" rx="4" fill="#0d9488" fill-opacity=".55"/>
+            <text x="468" y="166" font-size="8.6" class="svg-ink2">Eden 81-&gt;0，Survivor 10-&gt;1</text>
+            <text x="468" y="182" font-size="8.6" class="svg-ink2">Old 94-&gt;104：年轻代晋升</text>
+            <text x="468" y="198" font-size="8.6" class="svg-ink2">不是回收 Old！Prepare Mixed</text>
+            <text x="468" y="214" font-size="8.6" class="svg-ink2">本身仍只收年轻代</text>
+            <text x="468" y="234" font-size="8.6" class="svg-red">暂停 2.181ms</text>
+            <text x="468" y="256" font-size="8.2" class="svg-muted">日志 GC(13) 行</text>
+
+            <!-- card 4 -->
+            <rect x="669" y="46" width="200" height="226" rx="11" class="svg-panel"/>
+            <text x="681" y="68" font-size="10.2" font-weight="800" class="svg-red">④ GC(14) Mixed（第 1 轮）</text>
+            <text x="681" y="83" font-size="8.4" class="svg-muted">Space-Reclamation 第一轮</text>
+            <text x="681" y="101" font-size="8.4" class="svg-ink2">回收前</text>
+            <text x="857" y="101" text-anchor="end" font-size="9.4" font-weight="800" class="svg-blue">439M</text>
+            <rect x="681" y="105" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="681" y="105" width="151" height="11" rx="4" fill="#2563eb" fill-opacity=".45"/>
+            <text x="681" y="132" font-size="8.4" class="svg-ink2">回收后</text>
+            <text x="857" y="132" text-anchor="end" font-size="9.4" font-weight="800" class="svg-teal">200M</text>
+            <rect x="681" y="136" width="176" height="11" rx="4" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="681" y="136" width="69" height="11" rx="4" fill="#0d9488" fill-opacity=".55"/>
+            <text x="681" y="166" font-size="8.6" class="svg-ink2">Eden 117-&gt;0（234M 大头）</text>
+            <text x="681" y="182" font-size="8.6" class="svg-ink2">Old 104-&gt;101：才收了 3 个区</text>
+            <text x="681" y="198" font-size="8.6" class="svg-ink2">CSet 首次加入 Old 候选区</text>
+            <text x="681" y="214" font-size="8.6" class="svg-ink2">先收一小部分，后续按预算多轮</text>
+            <text x="681" y="234" font-size="8.6" class="svg-red">暂停 1.759ms</text>
+            <text x="681" y="256" font-size="8.2" class="svg-muted">日志 GC(14) 行</text>
+
+            <!-- bottom panel -->
+            <rect x="30" y="286" width="840" height="64" rx="10" class="svg-panel"/>
+            <text x="44" y="307" font-size="9.8" class="svg-ink2">① 并发标记的收益先在 Remark 兑现：全空 Old 区被当场回收（Old 129-&gt;94，约 70MB）。</text>
+            <text x="44" y="324" font-size="9.8" class="svg-ink2">② Prepare Mixed 是过渡 Young GC：Old 94-&gt;104 是年轻代晋升，不是回收；Mixed 的 CSet 才第一次加入 Old 候选区，Old 104-&gt;101。</text>
+            <text x="44" y="341" font-size="9.8" class="svg-ink2">③ 之后每轮 Mixed 继续按预算收旧区，直到候选耗尽 / 剩余可回收 &lt; 5% 堆（本次实验只 1 轮就满足，于是 GC(15) 回到 Normal）。</text>
+
+            <text x="30" y="370" font-size="9.2" class="svg-muted">数据取自同一份 JDK 25 实测日志（-Xmx512m -Xms512m -XX:G1HeapRegionSize=2m；GC(11)~GC(14)）；灰底条满格 = 512MB 最大堆，蓝色 = 回收前占用，青色 = 回收后占用。</text>
+            <text x="30" y="390" font-size="9.2" class="svg-muted">「Old 129-&gt;94」由 GC(11) 回收后区数与 GC(13) 回收前区数对照得出，与 Remark 占用下降 70MB（35 区 × 2MB）吻合。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 8-4</span>
+          <span>并发标记到 Mixed 的真实堆账本：Remark 先靠回收全空区降 70MB，Prepare Mixed 只是过渡，Mixed 才开始收 Old 候选区（先收 3 个区）。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 8.6 ============ -->
+      <h2 id="s8-6"><span class="h-num">8.6</span><span class="h-text">Full GC 兜底：五阶段整堆压缩</span></h2>
+
+      <p>Full GC 不属于正常循环，是「局部疏散实在腾不出空间」后的兜底。下面日志来自另一组刻意制造空间紧张的实测：<code>-Xmx64m -Xms64m -XX:G1HeapRegionSize=1m</code>，程序连续分配 700 KB 的大对象并全部持有——每个 700 KB 对象都 ≥ Region 的一半（512 KB），按第 3 章判为 Humongous，各占 1 个 Region，很快把 64 MB 堆塞满。</p>
+
+      <div class="codeblock"><code>[0.080s][info][gc,start    ] GC(2) Pause Young (Prepare Mixed) (G1 Humongous Allocation)
+[0.080s][info][gc,task     ] GC(2) Using 2 workers of 11 for evacuation
+[0.081s][info][gc,heap     ] GC(2) Humongous regions: 60-&gt;60
+[0.081s][info][gc          ] GC(2) Pause Young (Prepare Mixed) (G1 Humongous Allocation) (Evacuation Failure: Allocation) 61M-&gt;61M(64M) 0.984ms
+[0.081s][info][gc,ergo     ] Attempting full compaction
+[0.081s][info][gc,start    ] GC(3) Pause Full (G1 Compaction Pause)
+[0.082s][info][gc,task     ] GC(3) Using 2 workers of 11 for full compaction
+[0.082s][info][gc,phases,start] GC(3) Phase 1: Mark live objects
+[0.083s][info][gc,phases      ] GC(3) Phase 1: Mark live objects 0.732ms
+[0.083s][info][gc,phases,start] GC(3) Phase 2: Prepare compaction
+[0.083s][info][gc,phases      ] GC(3) Phase 2: Prepare compaction 0.101ms
+[0.083s][info][gc,phases,start] GC(3) Phase 3: Adjust pointers
+[0.084s][info][gc,phases      ] GC(3) Phase 3: Adjust pointers 0.349ms
+[0.084s][info][gc,phases,start] GC(3) Phase 4: Compact heap
+[0.084s][info][gc,phases      ] GC(3) Phase 4: Compact heap 0.098ms
+[0.084s][info][gc,phases,start] GC(3) Phase 5: Reset Metadata
+[0.084s][info][gc,phases      ] GC(3) Phase 5: Reset Metadata 0.177ms
+[0.084s][info][gc,heap        ] GC(3) Eden regions: 0-&gt;0(1)
+[0.084s][info][gc,heap        ] GC(3) Survivor regions: 0-&gt;0(0)
+[0.084s][info][gc,heap        ] GC(3) Old regions: 4-&gt;3
+[0.084s][info][gc,heap        ] GC(3) Humongous regions: 60-&gt;60
+[0.084s][info][gc             ] GC(3) Pause Full (G1 Compaction Pause) 61M-&gt;61M(64M) 3.611ms</code></div>
+
+      <p>逐段读：</p>
+
+      <ul>
+        <li><strong>GC(2) 是 Humongous 分配触发的 Young 暂停，但带了疏散失败：</strong><code>(Evacuation Failure: Allocation)</code> 表示复制时目标空间不够（第 7 章的自转发 + Restore 流程）。堆从 61M 到 61M，一个字节都没腾出来；紧接着 <code>[gc,ergo] Attempting full compaction</code> 宣布放弃局部疏散，升级整堆压缩。</li>
+        <li><strong>GC(3) 是 Full GC：</strong><code>Using 2 workers of 11 for full compaction</code>——JDK 10（JEP 307）起 G1 的 Full GC 已经并行，这里用了 2 个 worker（上限 11，实际数量由堆大小等因素决定）。</li>
+        <li><strong>五个阶段全部在 STW 内：</strong>Phase 1 标记活对象 → Phase 2 准备压缩 → Phase 3 修正指向被移动对象的引用 → Phase 4 搬移对象压缩堆 → Phase 5 重置内部元数据。日志用 <code>[gc,phases,start]</code> 与 <code>[gc,phases]</code> 成对打印开始与耗时。</li>
+        <li><strong>结果：</strong><code>Old regions: 4-&gt;3</code>（普通老年代只挪动了 1 个区的量），<code>Humongous regions: 60-&gt;60</code>（60 个 700 KB 的大对象全部还活着，一个也回收不了）。所以堆占用仍是 61M→61M，这次 Full GC 只是徒劳地压缩了一遍；程序继续分配到 64 MB 后最终抛出 OOM。这就是第 7 章说的：Full GC 能清碎片，但救不了真正没有空间的情况。</li>
+      </ul>
+
+      <p>Full GC 的常见入口有两类，日志里看括号就能分清：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">空间兜底</span>
+          <h4><code>Pause Full (G1 Compaction Pause)</code></h4>
+          <p>疏散失败 / 分配失败后，扩容和局部回收都腾不出空间，G1 才升级为整堆压缩。日志常能看到它前面的 <code>(Evacuation Failure: Allocation)</code> 或 <code>Attempting full compaction</code>。若当时并发标记正在进行，周期会以 <code>Concurrent Mark Abort</code> 被中止（本组实测日志里 GC(5) 就出现了 <code>Concurrent Mark Abort</code>）。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">显式请求</span>
+          <h4><code>Pause Full (System.gc())</code></h4>
+          <p>应用调用 <code>System.gc()</code> 时，G1 默认做一次 Full GC（实测 JDK 25：<code>GC(0) Pause Full (System.gc()) 29M-&gt;21M(64M) 10.887ms</code>）。只有显式加上 <code>-XX:+ExplicitGCInvokesConcurrent</code>，才会改为启动一轮并发周期。业务代码里的 <code>System.gc()</code> 应当排查。</p>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">两个「中止」别混</span>
+        <p><code>Concurrent Undo Cycle</code>（8.2 节）是 G1 <strong>主动</strong>判断「这轮不用标了」的短路优化，很快且无害；<code>Concurrent Mark Abort</code> 是并发标记<strong>被迫中止</strong>（例如被 Full GC 打断或 JVM 退出），后面通常跟着 Full GC。看到前者可以放心，看到后者要查前后日志。</p>
+      </div>
+
+      <!-- ============ 8.7 ============ -->
+      <h2 id="s8-7"><span class="h-num">8.7</span><span class="h-text">JFR 与延迟来源全景</span></h2>
+
+      <p>GC 日志擅长还原「单次事件的时间线」，JFR（JDK Flight Recorder）擅长把大量事件聚合起来看分布，并把 GC 暂停和业务延迟对齐。下面这些事件名都来自本机 <strong>JDK 25 实际录制</strong>（<code>-XX:StartFlightRecording=filename=app.jfr,settings=profile</code>），用 JDK Mission Control 或 <code>jfr print</code> 都能看到：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>JFR 事件（实测 JDK 25）</th><th>记录什么</th><th>怎么用</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>jdk.G1GarbageCollection</code></td><td>G1 暂停的分类事件，<code>type</code> 取 <code>Normal</code> / <code>Concurrent Start</code> / <code>Prepare Mixed</code> / <code>Mixed</code></td><td>与日志括号一一对应：按 <code>type</code> 聚合看各类暂停的频次与耗时占比</td></tr>
+            <tr><td><code>jdk.GarbageCollection</code></td><td>通用回收事件：<code>name</code> 为 <code>G1New</code> / <code>G1Old</code>，<code>cause</code> 如 <code>G1 Evacuation Pause</code>，含 <code>sumOfPauses</code>、<code>longestPause</code></td><td>看每个 GC 编号的总体停顿与最长停顿；<code>G1Old</code> 对应并发标记周期</td></tr>
+            <tr><td><code>jdk.GCPhasePause</code> / <code>GCPhasePauseLevel1</code>~<code>Level4</code></td><td>暂停阶段；级别越高粒度越细（如 <code>Notify Soft/WeakReferences</code>、<code>Ext Root Scanning</code>、<code>Object Copy</code> 等）</td><td>哪一步吃掉了暂停：疏散慢还是引用处理 / 类卸载慢</td></tr>
+            <tr><td><code>jdk.GCPhaseConcurrent</code> / <code>Level1</code>、<code>jdk.GCPhaseParallel</code></td><td>并发阶段（如 <code>Concurrent Scan Root Regions</code>、<code>Concurrent Mark From Roots</code>、<code>Concurrent Preclean</code>）与并行 worker 阶段</td><td>看并发标记/重建耗时，判断标记是否能赶在堆满前结束（第 6 章 IHOP）</td></tr>
+            <tr><td><code>jdk.G1HeapSummary</code> / <code>jdk.GCHeapSummary</code></td><td>每次 GC 前后的 Eden / Survivor / Old 用量、Region 数（<code>when = Before GC / After GC</code>）</td><td>看晋升速率与 Old 存活集趋势；对照 <code>Old regions</code> 日志行</td></tr>
+            <tr><td><code>jdk.G1EvacuationYoungStatistics</code> / <code>G1EvacuationOldStatistics</code></td><td>疏散统计：allocated、wasted、used、undoWaste、regionEndWaste、regionsRefilled 等</td><td>对照第 7 章 PLAB 浪费与疏散效率；wasted / undoWaste 突然升高要看 PLAB 与存活率</td></tr>
+            <tr><td><code>jdk.G1BasicIHOP</code> / <code>jdk.G1AdaptiveIHOP</code></td><td>IHOP 阈值、阈值百分比、目标占用、当前占用、近期分配速率、标记耗时</td><td>验证第 6.4 节的公式：为什么这轮标记启动得早或晚</td></tr>
+            <tr><td><code>jdk.G1MMU</code> / <code>jdk.GCCPUTime</code></td><td>MMU 采样（<code>timeSlice</code>、<code>gcTime</code>、<code>pauseTarget</code>）；每次 GC 的 user / system / real 时间</td><td>看 GC 占用 CPU 的比例与是否真正兑现停顿目标</td></tr>
+            <tr><td><code>jdk.GCReferenceStatistics</code> / <code>jdk.SafepointBegin</code></td><td>引用处理计数；safepoint 暂停（含非 GC 的 safepoint）</td><td>排查 Remark 里弱引用 / 类卸载开销，以及非 GC 的停世界</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">推荐日志参数与 JFR 组合</span>
+        <div class="codeblock" style="margin:.6em 0 .2em;"><code># 生产常开：汇总 + 阶段，按天切割
+-Xlog:gc*:file=gc-%p.log:time,uptime,level,tags:filecount=5,filesize=50m
+
+# 排查某次异常时临时加细（注意体积）：
+-Xlog:gc*,gc+phases=debug:file=gc-detail.log:time,uptime,level,tags
+-Xlog:gc*,gc+ergo=debug:file=gc-ergo.log:time,uptime,level,tags   # IHOP / CSet 预测与决策
+
+# JFR：profile 配置开销通常低于 2%，default 低于 1%
+-XX:StartFlightRecording=filename=app.jfr,settings=profile,dumponexit=true</code></div>
+        <p style="margin-top:.6em;"><code>gc+ergo=debug</code> 能看到第 6 章讲的预测值与决策依据（如 IHOP 阈值计算、CSet 选择），是调优排障的利器（第 10 章）。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 400" role="img" aria-label="G1 延迟来源全景：一次请求时间线上有 Young 与 Mixed 疏散暂停、Remark 与 Cleanup 短暂停、Full GC 长暂停、并发标记与 Refine 线程抢 CPU、写屏障与 RSet 开销；下方四张卡片分别说明量级、变异因素与观察证据">
+            <text x="30" y="28" font-size="12.5" font-weight="800" class="svg-ink">一次请求的耗时（业务线程视角）：G1 造成的延迟不只有 Pause 行</text>
+            <rect x="30" y="46" width="840" height="36" rx="8" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".35"/>
+            <rect x="180" y="46" width="300" height="36" fill="#0d9488" fill-opacity=".14"/>
+            <rect x="70" y="46" width="22" height="36" fill="#ef4444" opacity=".85"/>
+            <rect x="112" y="54" width="4" height="28" fill="#ef4444"/>
+            <rect x="500" y="46" width="26" height="36" fill="#ef4444" opacity=".85"/>
+            <rect x="610" y="54" width="4" height="28" fill="#ef4444"/>
+            <rect x="760" y="46" width="72" height="36" fill="#ef4444" opacity=".9"/>
+            <text x="796" y="68" text-anchor="middle" font-size="10" font-weight="700" fill="#ffffff">Full GC</text>
+            <rect x="145" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+            <rect x="220" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+            <rect x="280" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+            <rect x="350" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+            <rect x="430" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+            <rect x="560" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+            <rect x="660" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+            <rect x="705" y="54" width="3" height="28" fill="#f59e0b" opacity=".9"/>
+
+            <!-- legend -->
+            <rect x="36" y="92" width="12" height="12" rx="3" fill="#ef4444" fill-opacity=".85"/>
+            <text x="54" y="103" font-size="9.6" class="svg-ink2">Young / Mixed 疏散暂停（预算内）</text>
+            <rect x="246" y="92" width="12" height="12" rx="3" fill="#ef4444" fill-opacity=".75"/>
+            <text x="264" y="103" font-size="9.6" class="svg-ink2">Remark / Cleanup（通常很短）</text>
+            <rect x="468" y="92" width="12" height="12" rx="3" fill="#ef4444" fill-opacity=".9"/>
+            <text x="486" y="103" font-size="9.6" class="svg-ink2">Full GC 兜底（秒级）</text>
+            <rect x="628" y="92" width="12" height="12" rx="3" fill="#0d9488" fill-opacity=".5"/>
+            <text x="646" y="103" font-size="9.6" class="svg-ink2">并发标记 / Refine 抢 CPU</text>
+            <rect x="782" y="92" width="12" height="12" rx="3" fill="#f59e0b"/>
+            <text x="800" y="103" font-size="9.6" class="svg-ink2">写屏障 / RSet</text>
+
+            <!-- cards -->
+            <rect x="30" y="126" width="200" height="176" rx="12" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="42" y="148" font-size="11.2" font-weight="800" class="svg-red">① 疏散暂停</text>
+            <text x="42" y="170" font-size="8.7" class="svg-ink2">Pause Young (Normal / Mixed)</text>
+            <text x="42" y="186" font-size="8.7" class="svg-ink2">量级：预算内（默认 200ms 软目标）</text>
+            <text x="42" y="202" font-size="8.7" class="svg-ink2">变异：存活率预测失准、晋升突增、</text>
+            <text x="42" y="218" font-size="8.7" class="svg-ink2">RSet / 脏卡暴涨 → 可能超目标</text>
+            <text x="42" y="240" font-size="8.3" class="svg-ink2">看：日志 Pause 行 / JFR</text>
+            <text x="42" y="256" font-size="8.1" class="svg-ink2">GCPhasePause + G1GarbageCollection</text>
+            <text x="42" y="280" font-size="8.1" class="svg-muted">（停顿预算模型见第 6 章）</text>
+
+            <rect x="243" y="126" width="200" height="176" rx="12" fill="#ef4444" fill-opacity=".05" stroke="#ef4444" stroke-opacity=".35"/>
+            <text x="255" y="148" font-size="11.2" font-weight="800" class="svg-red">② Remark / Cleanup</text>
+            <text x="255" y="170" font-size="8.7" class="svg-ink2">通常很短（本实验 0.9ms / 0.07ms）</text>
+            <text x="255" y="186" font-size="8.7" class="svg-ink2">但 SATB 缓冲堆积、弱引用多、</text>
+            <text x="255" y="202" font-size="8.7" class="svg-ink2">类卸载、Rebuild RSet 可能拉长</text>
+            <text x="255" y="218" font-size="8.7" class="svg-ink2">虽不计入疏散预算，同样停世界</text>
+            <text x="255" y="240" font-size="8.3" class="svg-ink2">看：日志 Pause Remark / Cleanup</text>
+            <text x="255" y="256" font-size="8.3" class="svg-ink2">JFR GCPhasePauseLevel1~4</text>
+            <text x="255" y="280" font-size="8.1" class="svg-muted">（Remark 收尾清单见第 5 章）</text>
+
+            <rect x="456" y="126" width="200" height="176" rx="12" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="468" y="148" font-size="11.2" font-weight="800" class="svg-teal">③ 并发与后台工作</text>
+            <text x="468" y="170" font-size="8.7" class="svg-ink2">并发标记线程（ConcGCThreads ≈</text>
+            <text x="468" y="186" font-size="8.7" class="svg-ink2">ParallelGCThreads ÷ 4）+ Refine 线程</text>
+            <text x="468" y="202" font-size="8.7" class="svg-ink2">不直接停世界，但抢 CPU / 带宽</text>
+            <text x="468" y="218" font-size="8.7" class="svg-ink2">CPU 紧张时拉长业务线程延迟</text>
+            <text x="468" y="240" font-size="8.3" class="svg-ink2">看：JFR GCPhaseConcurrent</text>
+            <text x="468" y="256" font-size="8.3" class="svg-ink2">GCCPUTime / 容器 CPU throttle</text>
+            <text x="468" y="280" font-size="8.1" class="svg-muted">（写屏障与卡表见第 4 章）</text>
+
+            <rect x="669" y="126" width="200" height="176" rx="12" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".45"/>
+            <text x="681" y="148" font-size="11.2" font-weight="800" class="svg-amber">④ 疏散失败与 Full GC</text>
+            <text x="681" y="170" font-size="8.7" class="svg-ink2">Evacuation Failure 后恢复（Restore）</text>
+            <text x="681" y="186" font-size="8.7" class="svg-ink2">升级 Pause Full 整堆压缩</text>
+            <text x="681" y="202" font-size="8.7" class="svg-ink2">可达秒级，是明确故障信号</text>
+            <text x="681" y="218" font-size="8.7" class="svg-ink2">不是「调参预期内」的停顿</text>
+            <text x="681" y="240" font-size="8.3" class="svg-ink2">看：日志搜 Evacuation Failure /</text>
+            <text x="681" y="256" font-size="8.3" class="svg-ink2">Pause Full；JFR GarbageCollection</text>
+            <text x="681" y="280" font-size="8.1" class="svg-muted">（退化链与排查见第 7、10 章）</text>
+
+            <!-- bottom panel -->
+            <rect x="30" y="318" width="840" height="46" rx="10" class="svg-panel"/>
+            <text x="44" y="338" font-size="9.8" class="svg-ink2">排障顺序：先搜日志有无 Pause Full / Evacuation Failure → 没有则把 Pause 最大值 / 分位与请求 p999 对齐 →</text>
+            <text x="44" y="354" font-size="9.8" class="svg-ink2">再看并发标记 / Refine 线程的 CPU 与容器 throttle → 最后才怀疑写屏障 / RSet 等业务线程侧开销（第 10 章细讲）。</text>
+
+            <text x="30" y="386" font-size="9.2" class="svg-muted">JFR 事件名与线程数规则取自 JDK 25 实测录制与 Oracle JDK 25 G1 文档（ConcGCThreads 默认约为 ParallelGCThreads 的 1/4）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 8-5</span>
+          <span>G1 延迟来源全景：疏散暂停只是第一类；Remark/Cleanup、并发线程抢 CPU、写屏障/RSet、疏散失败与 Full GC 各自记在不同的账上。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 8.8 ============ -->
+      <h2 id="s8-8"><span class="h-num">8.8</span><span class="h-text">一张表把周期串起来</span></h2>
+
+      <p>把第 5–7 章的机制、本章的日志关键字与是否 STW 对齐成一张总表；读陌生日志时按表对照即可：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>阶段 / 事件</th><th>STW？</th><th>日志关键字（JDK 25）</th><th>做什么</th><th>详见</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>普通年轻代疏散</td><td>是</td><td><code>Pause Young (Normal) (G1 Evacuation Pause)</code></td><td>只疏散 Eden + Survivor，存活对象去新 Survivor 或晋升 Old</td><td>第 6、7 章</td></tr>
+            <tr><td>并发起点火（初始标记）</td><td>是（借道 Young GC）</td><td><code>Pause Young (Concurrent Start) …</code></td><td>疏散年轻代；记录老年代各区 TAMS、标记根直接指向的老对象、登记根区间、激活 SATB</td><td>第 5、6 章</td></tr>
+            <tr><td>并发扫描根区间 / 并发标记 / 预清洗</td><td>否</td><td><code>Concurrent Scan Root Regions</code> → <code>Concurrent Mark</code> → <code>Concurrent Preclean</code></td><td>从根区间与根出发沿引用图标记老年代存活对象（写屏障做 SATB）</td><td>第 4、5 章</td></tr>
+            <tr><td>Remark（收尾算账）</td><td>是</td><td><code>Pause Remark</code></td><td>排空 SATB、处理弱引用、类卸载、统计存活、回收全空区、选 RSet 重建区与 Mixed 候选</td><td>第 5、6 章</td></tr>
+            <tr><td>并发重建 RSet 与 Scrub</td><td>否</td><td><code>Concurrent Rebuild Remembered Sets and Scrub Regions</code></td><td>只对候选区重建 RSet，把死对象改写为 filler</td><td>第 4、5 章</td></tr>
+            <tr><td>Cleanup（定型）</td><td>是</td><td><code>Pause Cleanup</code></td><td>更新 RSet 跟踪状态，决定是否进入 Space-Reclamation</td><td>第 5、6 章</td></tr>
+            <tr><td>并发清理标记状态</td><td>否</td><td><code>Concurrent Clear Claimed Marks</code> → <code>Concurrent Cleanup for Next Mark</code></td><td>清 CLD claimed 标记与全局标记位图，为下一轮准备</td><td>第 5 章</td></tr>
+            <tr><td>Concurrent Undo Cycle（支线）</td><td>否</td><td><code>Concurrent Undo Cycle</code></td><td>Concurrent Start 后占用跌破 IHOP：跳过整轮标记，只清内部状态（JDK 16+）</td><td>本章 8.2</td></tr>
+            <tr><td>Prepare Mixed（过渡）</td><td>是</td><td><code>Pause Young (Prepare Mixed)</code></td><td>Young-Only 阶段最后一次 Young GC，只收年轻代；之后切到 Mixed</td><td>第 6 章</td></tr>
+            <tr><td>Mixed（混合回收）</td><td>是</td><td><code>Pause Young (Mixed)</code></td><td>年轻代 + 预算内选中的 Old 候选区；每轮只收一部分，1~N 轮</td><td>第 6、7 章</td></tr>
+            <tr><td>Full GC（兜底）</td><td>是</td><td><code>Pause Full (G1 Compaction Pause / System.gc())</code></td><td>整堆 STW 标记-压缩（JDK 10+ 并行），五阶段：Mark → Prepare → Adjust → Compact → Reset</td><td>第 7 章</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">读日志的三步法</span>
+        <ol>
+          <li><strong>先看暂停类型与编号：</strong>是 <code>Pause Young</code> 的哪一种、有没有独立的并发周期编号、有没有 <code>Pause Full</code>。这一步就能判断服务处在周期的哪个阶段、有没有告警。</li>
+          <li><strong>再看 heap 行的四类区数：</strong>Eden 是否归零、Survivor 增了还是减了、Old 是涨（晋升）还是降（回收）、Humongous 有没有异常；用「区数 × Region 大小」和汇总行的 MB 变化对账。</li>
+          <li><strong>最后看时间：</strong>只有 <code>Pause …</code> 行算停顿，<code>Concurrent …</code> 是并发耗时；把超预算的 Pause 与 JFR / 请求 p999 对齐（第 10 章）。</li>
+        </ol>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>两个阶段、七种暂停：</strong>Young-Only 阶段 = <code>Normal</code> Young GC ×N → <code>Concurrent Start</code>（点火标记）→ 并发标记 → <code>Remark</code> → <code>Cleanup</code> → 单次 <code>Prepare Mixed</code>；Space-Reclamation 阶段 = <code>Mixed</code> ×1~N（候选耗尽或剩余可回收 &lt; 5% 堆后结束）。<code>Concurrent Undo Cycle</code> 是点火后占用跌破 IHOP 的短路支线（JDK 16+）；<code>Pause Full</code> 是循环外的兜底。</li>
+          <li><strong>日志模板：</strong><code>GC(n) Pause &lt;大类&gt; (&lt;细分类型&gt;) (&lt;触发原因&gt;) 前-&gt;后(最大堆) 耗时</code>。括号看类型与原因，<code>Pause</code> 开头才是 STW，<code>Concurrent</code> 开头是并发耗时；<code>(Evacuation Failure: …)</code> 是追加在同一行末尾的附注。</li>
+          <li><strong>疏散暂停五段：</strong>Pre Evacuate Collection Set（准备）→ Merge Heap Roots（合并 RSet）→ Evacuate Collection Set（复制主体）→ Post Evacuate Collection Set（收尾）→ Other；更细的 <code>Ext Root Scanning</code> / <code>Object Copy</code> 等子阶段把 <code>gc+phases</code> 调到 debug 看。</li>
+          <li><strong>heap 行记法：</strong><code>Eden regions: 127-&gt;0(132)</code> 读作「回收前 127 → 回收后 0，调整后容量 132 个区」；只有 Eden / Survivor 带括号（容量逐轮调整），Old / Humongous 不带。用「区数 × Region 大小」可与汇总行 MB 变化对账。</li>
+          <li><strong>并发标记周期用独立 GC 编号：</strong>点火是 <code>GC(11)</code>，并发周期是 <code>GC(12)</code>（其内的 <code>Pause Remark</code> / <code>Pause Cleanup</code> 用 GC(12) 编号）。<code>Pause Remark</code> 会回收全空 Old / Humongous 区（282M→212M），<code>Pause Cleanup</code> 不改堆（220M→220M）；<code>Concurrent Mark</code> 总耗时行出现在 Remark 之后只是汇总。</li>
+          <li><strong>Prepare Mixed 与 Mixed：</strong>Prepare Mixed 是只收年轻代的过渡 Young GC（Old 区因晋升上升）；Mixed 才把 Old 候选区加入 CSet（<code>Old 104-&gt;101</code> 先收一部分）。Full GC 日志为 <code>Pause Full (G1 Compaction Pause)</code> / <code>(System.gc())</code>，五阶段 Mark → Prepare → Adjust → Compact → Reset，出现即告警。</li>
+          <li><strong>JFR 与延迟：</strong><code>jdk.G1GarbageCollection</code>（type = Normal / Concurrent Start / Prepare Mixed / Mixed）、<code>jdk.GarbageCollection</code>（name = G1New / G1Old）、<code>GCPhasePause(Level1~4)</code>、<code>GCPhaseConcurrent</code>、<code>G1HeapSummary</code>、<code>G1Evacuation*Statistics</code>、<code>G1BasicIHOP</code> / <code>G1AdaptiveIHOP</code>、<code>G1MMU</code>、<code>GCCPUTime</code> 是主力事件；G1 的延迟账本除了 Pause，还有 Remark/Cleanup、并发线程抢 CPU、写屏障/RSet 与 Full GC。</li>
+        </ol>
+      </section>
+
+      <h2 id="s8-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>日志里先是 <code>GC(11) Pause Young (Concurrent Start)</code>，紧接着是 <code>GC(12) Concurrent Mark Cycle</code>，后面又出现 <code>GC(12) Pause Remark</code>。为什么编号从 11 变成了 12？哪几行才是 STW？</summary>
+          <div class="answer">
+            <p>G1 的 GC 编号按事件递增：<code>GC(11)</code> 是点火标记的那次年轻代疏散暂停；随后的并发标记周期本身是另一个事件，拿到 <code>GC(12)</code>，周期内部的 <code>Pause Remark</code>、<code>Pause Cleanup</code> 都属于 GC(12)。所以 STW 的行是：<code>GC(11) Pause Young (Concurrent Start) …</code>（3.599ms）、<code>GC(12) Pause Remark …</code>（0.914ms）和 <code>GC(12) Pause Cleanup …</code>（0.066ms）。所有 <code>Concurrent …</code> 开头的行（Scan Root Regions、Mark、Preclean、Rebuild、Clear Claimed Marks、Cleanup for Next Mark）以及与它们对应的总耗时行 <code>Concurrent Mark Cycle</code> 都是并发工作，不是停顿。</p>
+          </div>
+        </details>
+        <details>
+          <summary><code>Pause Remark 282M-&gt;212M</code> 一口气降了 70MB，但 <code>Pause Cleanup 220M-&gt;220M</code> 毫无变化。为什么？Cleanup 到底做了什么？</summary>
+          <div class="answer">
+            <p>Remark 负责「收尾 + 算账」：完成全部标记后统计每个区的存活字节，把<strong>完全空的老年代 / Humongous 区</strong>当场回收（第 5 章）——70 MB 恰好等于 35 个 2 MB 的 Region，与后续日志里 Old 区数从 129 降到 94 吻合；清空整区不需要搬对象，所以 0.9 ms 就能完成。Cleanup 则只做两件事：更新 Rebuild 后各区的 RSet 跟踪状态，以及根据候选与浪费阈值决定是否进入 Space-Reclamation（第 5、6 章），它本来就不修改堆内容，所以占用不变（JDK 27 起还专门不再让 Cleanup 更新 <code>MemoryPoolMXBean.getCollectionUsage()</code>）。</p>
+          </div>
+        </details>
+        <details>
+          <summary>GC(13) <code>Pause Young (Prepare Mixed)</code> 后 Old 区从 94 涨到了 104，随后 GC(14) <code>Pause Young (Mixed)</code> 只把 Old 从 104 降到 101。Prepare Mixed 是不是白干了？Mixed 只收 3 个区是不是没生效？</summary>
+          <div class="answer">
+            <p>都不是。① Prepare Mixed 按 Oracle 文档口径是 Young-Only 阶段的最后一次过渡 Young GC：它本身只收年轻代，CSet 里<strong>没有</strong> Old 候选区；Old 94→104 是年轻代存活对象晋升的结果，不是回收，它的职责是把阶段切换到 Space-Reclamation。② 进入 Mixed 后，CSet 才第一次加入第 6 章选出的 Old 候选区；受停顿预算、<code>G1OldCSetRegionThresholdPercent</code>（默认 10%）、收集组（<code>G1OldCSetGroupSize</code> 默认 5）等约束，每轮只收一部分，所以第一轮只收了 3 个区（6 MB），而 439M→200M 的 239 MB 主要来自 117 个 Eden 区（234 MB）。③ 后续每轮 Mixed 继续收旧候选区，直到候选耗尽或剩余可回收低于 <code>G1HeapWastePercent</code>（5% 堆）；本次实验里剩余已低于阈值，所以下一轮 GC(15) 回到 Normal，属于正常结束。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +1052,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 8 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 3 篇 · 第 8 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 

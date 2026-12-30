@@ -219,7 +219,7 @@
         <li><strong>Eden</strong>：新对象分配在这里（对象先落在 Region 内部的 TLAB）；Young GC 后存活的被复制走，整个 Region 被清空。</li>
         <li><strong>Survivor</strong>：Young GC 存活者的暂存区；每轮回收时，存活对象在 Survivor 之间复制、年龄加 1，放不下或年龄达标就晋升。</li>
         <li><strong>Old</strong>：老年代 Region，存放晋升对象与长期存活对象；Mixed GC 会从 Old Region 里挑出垃圾率高的加入收集集。</li>
-        <li><strong>Humongous</strong>：当对象大小达到或超过 <strong>半个 Region</strong>（Region 大小 ÷ 2）时判为 Humongous 大对象，直接分配在一个或连续多个 Region 上，整体算作老年代；释放时整块归还，通常不参与疏散复制。</li>
+        <li><strong>Humongous</strong>：当对象大小<strong>严格大于半个 Region</strong>（&gt; Region 大小 ÷ 2；正好等于不算）时判为 Humongous 大对象，直接分配在一个或连续多个 Region 上，整体算作老年代；释放时整块归还，通常不参与疏散复制。</li>
         <li><strong>Free</strong>：空闲 Region 池，既用来分配给新的 Eden / Survivor / Old，也作为疏散时的目标空间（to-space）。</li>
       </ul>
       <p>关键点是<strong>角色动态</strong>：一次 Young GC 之后，原来装 Eden 对象的 Region 可能变成 Free，下一次回收它又可能被划成 Old 或 Survivor。年轻代（Eden + Survivor）与老年代（Old + Humongous）只是对当前 Region 角色集合的<strong>逻辑称呼</strong>，G1 不需要为年轻代预留一整块连续内存。</p>
@@ -352,7 +352,7 @@
       <p>Eden 空间耗尽、装不下新对象时触发，只回收年轻代 Region。STW，把 Eden 与 Survivor 中的存活对象复制到新的 Survivor，年龄达标或放不下的晋升为 Old。日志里通常写作 <code>Pause Young (Normal)</code>。</p>
 
       <h3>并发标记周期：给老年代「算账」</h3>
-      <p>它不是一次回收，而是为后面的老年代回收做准备——算出每个 Region 的存活率。分五步：<strong>初始标记</strong>（借道一次 Young GC 的暂停完成，日志 <code>Pause Young (Concurrent Start)</code>）→ <strong>并发根区间扫描</strong>（Concurrent Root Region Scanning，扫描存活的 Survivor 区，找出指向老年代的引用）→ <strong>并发标记</strong>（与应用线程并发，通常耗时最长；日志中整个并发周期记为 <code>Concurrent Mark Cycle</code>）→ <strong>重新标记 Remark</strong>（STW，<code>Pause Remark</code>，处理 SATB 缓冲里剩余的引用）→ <strong>清理 Cleanup</strong>（STW，<code>Pause Cleanup</code>，回收完全空的 Region、清理记忆集、统计各 Region 的存活率，并决定后续是否进入 Mixed 阶段）。</p>
+      <p>它不是一次回收，而是为后面的老年代回收做准备——算出每个 Region 的存活率。分五步：<strong>初始标记</strong>（借道一次 Young GC 的暂停完成，日志 <code>Pause Young (Concurrent Start)</code>）→ <strong>并发根区间扫描</strong>（Concurrent Root Region Scanning，扫描存活的 Survivor 区，找出指向老年代的引用）→ <strong>并发标记</strong>（与应用线程并发，通常耗时最长；日志中整个并发周期记为 <code>Concurrent Mark Cycle</code>）→ <strong>重新标记 Remark</strong>（STW，<code>Pause Remark</code>，处理 SATB 缓冲里剩余的引用，并完成存活统计与收尾算账）→ <strong>清理 Cleanup</strong>（STW，<code>Pause Cleanup</code>，完成 RSet 跟踪状态收尾，并决定后续是否进入 Mixed 阶段；统计各 Region 存活率与回收完全空的 Region 实际在 Remark 暂停中先完成，第 5 章细讲）。</p>
 
       <h3>Mixed GC：混合回收</h3>
       <p>并发标记完成后的若干次疏散回收里，除了年轻代，还会把一部分<strong>高垃圾率的老年代 Region</strong> 加入收集集。一次只收一部分：候选老年代 Region 的目标是在有限轮次内收完（由 <code>-XX:G1MixedGCCountTarget</code> 等参数约束，默认 8 轮左右），每轮挑多少仍由停顿预算决定。日志里写作 <code>Pause Young (Mixed)</code>。</p>
@@ -422,8 +422,8 @@
             <tr><td>初始标记</td><td>是（借道 Young GC）</td><td>标记 GC Roots 直接引用，开启 SATB 快照</td><td><code>Pause Young (Concurrent Start)</code></td></tr>
             <tr><td>并发根区间扫描</td><td>否</td><td>扫描存活的 Survivor 区，找出指向老年代的引用</td><td>—（并发阶段，第 8 章详解）</td></tr>
             <tr><td>并发标记</td><td>否</td><td>遍历对象图标记存活、跟踪引用变化</td><td><code>Concurrent Mark Cycle</code></td></tr>
-            <tr><td>Remark</td><td>是</td><td>处理剩余 SATB 引用、弱引用等</td><td><code>Pause Remark</code></td></tr>
-            <tr><td>Cleanup</td><td>是</td><td>回收全空 Region、清理记忆集、统计存活率</td><td><code>Pause Cleanup</code></td></tr>
+            <tr><td>Remark</td><td>是</td><td>排空 SATB 完成标记、弱引用、类卸载；统计存活、回收全空区、选重建区与 Mixed 候选</td><td><code>Pause Remark</code></td></tr>
+            <tr><td>Cleanup</td><td>是</td><td>更新 RSet 跟踪状态、决定是否进入 Mixed 阶段</td><td><code>Pause Cleanup</code></td></tr>
             <tr><td>Mixed GC</td><td>是</td><td>年轻代 + 一部分高垃圾率老年代 Region 疏散</td><td><code>Pause Young (Mixed)</code></td></tr>
             <tr><td>Full GC</td><td>是</td><td>整堆标记-压缩（失败兜底）</td><td><code>Pause Full</code></td></tr>
           </tbody>
@@ -720,7 +720,7 @@
         <h2>本章要点回顾</h2>
         <ol>
           <li>一句话：G1 = <strong>Region 化堆 + 并发标记 + 记忆集 + 停顿预测模型 + 复制式疏散</strong>——局部压缩代替整堆压缩，可调预算代替不可控停顿。</li>
-          <li>堆被切成约 2048 个等大 Region（1–32MB，2 的幂）；五种角色 Eden / Survivor / Old / Humongous / Free 动态流转，年轻代 / 老年代只是逻辑集合；≥ 半个 Region 的对象是 Humongous，独占连续 Region。</li>
+          <li>堆被切成约 2048 个等大 Region（1–32MB，2 的幂）；五种角色 Eden / Survivor / Old / Humongous / Free 动态流转，年轻代 / 老年代只是逻辑集合；严格大于半个 Region（&gt; Region/2）的对象是 Humongous，独占连续 Region。</li>
           <li>三种回收：Young GC（只收年轻代，STW 复制）；并发标记周期（初始标记借道 Young GC → 并发根区间扫描 → 并发标记 → Remark → Cleanup，只算账不搬老年代）；Mixed GC（分多次、每次在预算内收年轻代 + 一部分高垃圾率老年代）；Full GC 是失败兜底。</li>
           <li>演进：JDK 7 引入 → JDK 9 默认（JEP 248）→ JDK 10 并行 Full GC（307）→ JDK 12 可中止 Mixed / 归还内存（344 / 346）→ JDK 14 NUMA（345）+ 移除 CMS（363）→ JDK 22 Region Pinning（423）→ JDK 24 晚屏障扩展（475）→ JDK 26 减同步（522）→ JDK 27 全环境默认（523）+ 紧凑对象头默认（534）。</li>
           <li>六个名词：Region、CSet、RSet、卡表 / 写屏障、SATB、停顿预测模型 / IHOP——第 3–7 章逐个拆开。</li>

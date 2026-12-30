@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 5 章 并发标记周期：SATB 与边跑边找 · G1 知识梳理</title>
-<meta name="description" content="第 5 章（编写中）：三色标记与 SATB；初始标记、并发标记、Remark、Cleanup 各阶段；并发标记线程与辅助标记；一个标记周期留下的「账本」怎么交给 Mixed GC。">
+<meta name="description" content="第 5 章：G1 并发标记周期全解——三色标记与两种漏标危险、SATB（写前屏障）与 TAMS 快照、Concurrent Start / 根区间扫描 / 并发标记 / Preclean / Remark / 并发 Rebuild & Scrub / Cleanup 各阶段，以及标记结束后每个 Region 的体检与去向。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,565 @@
     <header class="chapter-head">
       <div class="eyebrow">第 2 篇 · 原理</div>
       <h1>第 5 章　并发标记周期：SATB 与边跑边找</h1>
-      <p class="lead">三色标记与 SATB；初始标记、并发标记、Remark、Cleanup 各阶段；并发标记线程与辅助标记；一个标记周期留下的「账本」怎么交给 Mixed GC。</p>
+      <p class="lead">
+        第 4 章的写前屏障一直「引而不发」，这一章揭晓它的主线任务：<strong>并发标记</strong>。G1 把「遍历对象图找垃圾」这件最耗时的事放到业务线程运行期间去做，只在开始、Remark、Cleanup 三处短暂停一下。
+        业务线程一直在改引用，怎么保证不漏标？答案就是 <strong>TAMS</strong> 与 <strong>SATB</strong> 这一正一反的组合。读完这一章，你会明白并发标记为什么是「拍快照」而不是「实时追着业务跑」，以及 Remark 里到底在算什么账。
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 5 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：进阶</span>
+        <span class="chip">约 25 分钟</span>
+        <span class="chip">前置：第 4 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
+
+      <!-- ============ 5.1 ============ -->
+      <h2 id="s5-1"><span class="h-num">5.1</span><span class="h-text">为什么标记要并发：三色标记与两种漏标危险</span></h2>
+
+      <p>并发标记要回答的问题很朴素：<strong>这一轮开始时，老年代里哪些对象还活着？</strong>如果让 GC 独占世界（STW）慢慢从根遍历对象图，当然不会出错，但标记耗时正比于存活对象数量——堆越大、活对象越多，停顿越长。G1 选择让<strong>标记线程与业务线程同时运行</strong>，代价是「对象图在被遍历的同时还在被改写」。</p>
+
+      <p>分析并发错误的标准工具是<strong>三色标记</strong>：把每个对象想成白、灰、黑三种状态之一。</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">白色 · 未访问</span>
+          <h4>还没被标记到</h4>
+          <p>标记结束时仍是白色 → 判定为「本轮不可达」，可以被回收。一开始所有对象都是白色。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">灰色 · 待扫描</span>
+          <h4>已发现，引用还没扫完</h4>
+          <p>对象本身已被标到，但它的字段里还指向谁没检查完。灰色对象都在标记线程的「标记栈」里排队。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">黑色 · 已扫完</span>
+          <h4>自己已标，引用也扫完</h4>
+          <p>从它出发的所有引用都已被发现。黑色对象以后不会再被扫描，除非有屏障把它重新拉回队列。</p>
+        </div>
       </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <p>标记线程沿着「根 → 灰对象 → 它的引用」一路把白色染成灰色、再染成黑色。麻烦出在业务线程同时改引用上。经典分析里有两类<strong>漏标危险</strong>：</p>
+
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong>危险 A · 删路径（删除）</strong>：黑色对象 <code>B</code> 指向 <code>G</code>，<code>G</code> 指向白色 <code>W</code>；标记线程已经扫完了 <code>B</code>（或者 <code>B</code> 是被标活的新对象），业务线程此时把 <code>B → G</code> 的引用改成 null。此后标记线程不会再从 <code>B</code> 走到 <code>G</code>，<code>G</code> 和 <code>W</code> 很可能永远是白色——可业务线程可能早已把 <code>G</code> 的引用复制到了别处（例如刚写进某个新对象），真正还在使用的对象却被当成垃圾收掉。</li>
+        <li><strong>危险 B · 加引用（插入）</strong>：黑色对象 <code>B</code> 新增一条指向白色 <code>W</code> 的引用。因为 <code>B</code> 已经扫完、不会再被扫，<code>W</code> 似乎也漏掉了。</li>
       </ul>
+
+      <p>G1 选择了 <strong>SATB（Snapshot-At-The-Beginning，标记开始瞬间快照）</strong>方案，核心是一句话：<strong>用写前屏障把「被删掉的旧引用」捡回来</strong>，从而保证「标记开始那一刻可达的对象，这一轮一定都能被标到」。危险 B 不需要专门的屏障，因为业务线程不可能凭空拿到一个白对象的引用——它能拿到的引用必然来自快照时刻就已可达的对象图（迟早会被标到），或者来自标记开始后新分配的对象（下面 TAMS 会兜底，默认视为存活）。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 404" role="img" aria-label="三色标记与两种漏标危险：左图展示白灰黑三色的含义与推进；右图展示删除路径的危险 A 由 SATB 写前屏障保存旧值 G 兜底，以及危险 B 新增黑到白引用为何被 SATB 与 TAMS 隐式覆盖">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">三色标记：并发时的两种漏标危险，SATB 如何接住</text>
+
+            <!-- left panel -->
+            <rect x="30" y="42" width="400" height="304" rx="12" class="svg-panel"/>
+            <text x="46" y="66" font-size="11.8" font-weight="800" class="svg-ink">① 三种颜色 = 标记进度的三个状态</text>
+
+            <rect x="46" y="84" width="104" height="62" rx="10" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".6"/>
+            <text x="98" y="108" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">白 White</text>
+            <text x="98" y="124" text-anchor="middle" font-size="9.2" class="svg-ink2">未访问</text>
+            <text x="98" y="138" text-anchor="middle" font-size="9.2" class="svg-ink2">可能被回收</text>
+
+            <rect x="170" y="84" width="112" height="62" rx="10" fill="#fbbf24" fill-opacity=".22" stroke="#d97706" stroke-opacity=".6"/>
+            <text x="226" y="108" text-anchor="middle" font-size="11.5" font-weight="800" class="svg-ink">灰 Gray</text>
+            <text x="226" y="124" text-anchor="middle" font-size="9.2" class="svg-ink2">已发现、待扫引用</text>
+            <text x="226" y="138" text-anchor="middle" font-size="9.2" class="svg-ink2">在标记栈里排队</text>
+
+            <rect x="302" y="84" width="112" height="62" rx="10" fill="#16202e" fill-opacity=".82" stroke="#16202e" stroke-opacity=".9"/>
+            <text x="358" y="108" text-anchor="middle" font-size="11.5" font-weight="800" fill="#ffffff">黑 Black</text>
+            <text x="358" y="124" text-anchor="middle" font-size="9.2" fill="#e2e8f0">自己已标</text>
+            <text x="358" y="138" text-anchor="middle" font-size="9.2" fill="#e2e8f0">引用也扫完</text>
+
+            <line x1="150" y1="115" x2="166" y2="115" stroke="#d97706" stroke-width="1.8"/>
+            <polygon points="170,115 162,110 162,120" fill="#d97706"/>
+            <line x1="282" y1="115" x2="298" y2="115" stroke="#2563eb" stroke-width="1.8"/>
+            <polygon points="302,115 294,110 294,120" fill="#2563eb"/>
+            <text x="226" y="162" text-anchor="middle" font-size="8.8" class="svg-muted">标到</text>
+            <text x="358" y="162" text-anchor="middle" font-size="8.8" class="svg-muted">扫完出栈</text>
+
+            <!-- mini graph -->
+            <rect x="46" y="182" width="368" height="146" rx="10" fill="#2563eb" fill-opacity=".05" stroke="#2563eb" stroke-opacity=".35"/>
+            <text x="60" y="202" font-size="9.8" font-weight="700" class="svg-muted">标记推进：从根一路染过去</text>
+            <rect x="60" y="216" width="52" height="34" rx="7" fill="#7c3aed" fill-opacity=".16" stroke="#7c3aed" stroke-opacity=".6"/>
+            <text x="86" y="237" text-anchor="middle" font-size="9.5" class="svg-ink">根</text>
+            <line x1="112" y1="233" x2="134" y2="233" stroke="#94a3b8" stroke-width="1.6"/>
+            <polygon points="138,233 131,229 131,237" fill="#94a3b8"/>
+
+            <rect x="140" y="216" width="58" height="34" rx="7" fill="#16202e" fill-opacity=".78"/>
+            <text x="169" y="237" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">黑 B</text>
+            <line x1="198" y1="233" x2="220" y2="233" stroke="#94a3b8" stroke-width="1.6"/>
+            <polygon points="224,233 217,229 217,237" fill="#94a3b8"/>
+
+            <rect x="226" y="216" width="58" height="34" rx="7" fill="#fbbf24" fill-opacity=".3" stroke="#d97706" stroke-opacity=".7"/>
+            <text x="255" y="237" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-ink">灰 G</text>
+            <line x1="284" y1="233" x2="306" y2="233" stroke="#94a3b8" stroke-width="1.6"/>
+            <polygon points="310,233 303,229 303,237" fill="#94a3b8"/>
+
+            <rect x="314" y="216" width="58" height="34" rx="7" fill="#94a3b8" fill-opacity=".16" stroke="#94a3b8" stroke-opacity=".65"/>
+            <text x="343" y="237" text-anchor="middle" font-size="9.5" font-weight="700" class="svg-ink">白 W</text>
+
+            <text x="60" y="280" font-size="9.4" class="svg-ink2">B 已扫完 → 不会再被标记线程访问</text>
+            <text x="60" y="296" font-size="9.4" class="svg-ink2">G 在队列里 → 扫到它时会把 W 标活</text>
+            <text x="60" y="312" font-size="9.4" class="svg-ink2">前提：B → G → W 这条路径在标记期间「还在」</text>
+
+            <!-- right panel -->
+            <rect x="450" y="42" width="420" height="304" rx="12" class="svg-panel"/>
+            <text x="466" y="66" font-size="11.8" font-weight="800" class="svg-ink">② 两种危险，SATB 怎么接</text>
+
+            <rect x="466" y="80" width="388" height="118" rx="10" fill="#7c3aed" fill-opacity=".06" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="480" y="100" font-size="10.6" font-weight="800" class="svg-violet">危险 A · 删路径（SATB 主要防线）</text>
+            <text x="480" y="118" font-size="9.4" class="svg-ink2">标记期间业务线程把 B → G 改成 null，G 与 W 将失去入口。</text>
+            <text x="480" y="134" font-size="9.4" class="svg-ink2">写前屏障在改写前读旧值 G（非空，SATB 已激活）→ 把 G 放进</text>
+            <text x="480" y="150" font-size="9.4" class="svg-ink2">线程本地 SATB 队列 → Remark 前必然被标记线程捡起 → G、W 都标活。</text>
+            <rect x="480" y="160" width="360" height="28" rx="7" fill="#7c3aed" fill-opacity=".10"/>
+            <text x="492" y="178" font-size="9.2" class="svg-ink2">核心：不阻止删，而是在删之前把「旧值」留了一份底。</text>
+
+            <rect x="466" y="210" width="388" height="118" rx="10" fill="#0d9488" fill-opacity=".06" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="480" y="230" font-size="10.6" font-weight="800" class="svg-teal">危险 B · 黑对象新增指向白对象的引用</text>
+            <text x="480" y="248" font-size="9.4" class="svg-ink2">SATB 不记录新值，为什么也安全？因为引用不会凭空出现：</text>
+            <text x="480" y="266" font-size="9.4" class="svg-ink2">① 这个白对象 W 必须原本就能从根/快照活对象到达（否则业务线程</text>
+            <text x="480" y="280" font-size="9.4" class="svg-ink2">   拿不到它的引用）→ 属于快照可达集合，迟早会被标到；</text>
+            <text x="480" y="298" font-size="9.4" class="svg-ink2">② 若 W 是标记开始后才 new 出来的 → 它在 TAMS 之上，默认算活。</text>
+            <text x="480" y="316" font-size="9.4" class="svg-ink2">所以 SATB 只需防「删」，不必防「增」。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="356" width="840" height="38" rx="10" class="svg-panel"/>
+            <text x="46" y="380" font-size="10.6" class="svg-ink2">SATB 的承诺：标记开始瞬间可达的对象一定活过本轮；开始后才死的对象最多多留一轮（浮动垃圾）——用一点堆余量换并发安全。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-1</span>
+          <span>三色标记的推进与并发时的两种漏标危险：SATB 用写前屏障保存被删除的旧值；「插入」与「新对象」由快照可达性与 TAMS 兜底。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 5.2 ============ -->
+      <h2 id="s5-2"><span class="h-num">5.2</span><span class="h-text">TAMS 与 SATB：给堆拍一张「开始标记时的快照」</span></h2>
+
+      <p>把 SATB 落到 G1 的具体实现上，是两件互补的工具：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">工具一 · TAMS（Top At Mark Start）</span>
+          <h4>每个区记一条「标记开始线」</h4>
+          <p>在 <strong>Concurrent Start 暂停</strong>里，G1 为老年代与 Humongous 的每个 Region 记录当前分配指针 <code>top</code>，这个位置叫 <strong>TAMS</strong>。TAMS 以下的对象属于「标记开始前就存在」，要靠标记位图标记；TAMS 以上到 <code>top</code> 之间是<strong>标记开始后新分配的对象</strong>——它们默认视为存活，标记线程根本不用去标它们。<code>TAMS</code> 与 <code>top</code> 的差值就是「本轮新造出来的量」。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">工具二 · SATB 写前屏障</span>
+          <h4>每个线程一个 SATB 队列，记录被删的旧值</h4>
+          <p>Concurrent Start 结束时，所有线程的 SATB 队列被<strong>激活</strong>（<code>set_active_all_threads(true)</code>）。此后每次引用改写，写前屏障（第 4.3 节）检查旧值：非空就塞进线程本地 SATB 缓冲（默认 1K 项；<code>G1SATBBufferSize</code>）。缓冲满时先过滤掉本轮已标记的对象，保留比例超过 60%（<code>G1SATBBufferEnqueueingThresholdPercent</code>）才整批交给全局队列，由标记线程和 Remark 排空并标记。</p>
+        </div>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">为什么「保存旧值」就够：SATB 的直觉证明</span>
+        <p>反证：假设对象 <code>X</code> 在标记开始瞬间从根可达，但本轮结束时仍未被标记。沿着快照时刻从根到 <code>X</code> 的引用链，考虑链上第一个「快照时成立、标记结束时已不存在」的引用——它必然是被业务线程的一次写操作覆盖掉的。写前屏障在这次覆盖之前就把它的旧值放进了 SATB 队列，这个旧值指向链上的下一跳对象；队列会在 Remark 前被排空并标记，于是一跳接一跳地传播下去，<code>X</code> 最终必然被标到，矛盾。<strong>结论：快照时刻可达的对象一个都不会漏。</strong></p>
+      </div>
+
+      <p>再看一眼「危险 B」为什么不需要别的屏障：业务线程执行 <code>B.field = W</code>（<code>B</code> 黑、<code>W</code> 白）时，<code>W</code> 的引用是从哪来的？只能来自某个线程手里已有的引用。如果 <code>W</code> 在快照时刻就可达，它属于上面证明里的「快照可达对象」，迟早会被标到；如果 <code>W</code> 是标记开始后才 new 出来的，它落在 TAMS 之上，默认算活。真正可能造成漏标的只有「删路径」——所以 G1 的写前屏障只记录旧值。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 380" role="img" aria-label="TAMS 与 SATB 时间线：Concurrent Start 暂停记下每个老区当前的 top 作为 TAMS，TAMS 以上新分配对象默认视为存活；并发标记期间业务线程把 obj.f 置空，写前屏障把旧值 W 放入 SATB 队列；Remark 暂停排空 SATB 队列并标记 W 及可达对象，W 按快照语义存活">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">TAMS 与 SATB 一正一反：给「开始标记那一刻」拍一张逻辑快照</text>
+
+            <!-- region strip -->
+            <text x="40" y="54" font-size="10" class="svg-muted">老年代某个 Region（标记开始前后的内容分布）</text>
+            <rect x="40" y="64" width="520" height="44" rx="6" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="300" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">TAMS 以下：标记开始前已存在的对象（按标记位图标记）</text>
+            <rect x="560" y="64" width="200" height="44" rx="0" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="660" y="84" text-anchor="middle" font-size="10" class="svg-teal">TAMS 以上新分配</text>
+            <text x="660" y="99" text-anchor="middle" font-size="9.4" class="svg-ink2">默认视为存活，无需标记</text>
+            <rect x="760" y="64" width="80" height="44" rx="0" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".5"/>
+            <text x="800" y="91" text-anchor="middle" font-size="9.6" class="svg-muted">未使用</text>
+
+            <line x1="560" y1="52" x2="560" y2="128" stroke="#7c3aed" stroke-width="2" stroke-dasharray="5 4"/>
+            <text x="560" y="140" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-violet">TAMS（记录于 Concurrent Start 暂停）</text>
+            <text x="760" y="140" text-anchor="middle" font-size="9.6" class="svg-ink2">top（当前分配指针）</text>
+            <text x="40" y="140" font-size="9.6" class="svg-muted">bottom</text>
+
+            <!-- timeline -->
+            <line x1="110" y1="166" x2="110" y2="310" stroke="#ef4444" stroke-width="2" stroke-dasharray="5 4"/>
+            <text x="110" y="162" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-red">T0 · Concurrent Start（暂停）</text>
+
+            <rect x="36" y="176" width="156" height="58" rx="9" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".5"/>
+            <text x="50" y="196" font-size="9.8" class="svg-ink2">· 重置标记状态，记 TAMS</text>
+            <text x="50" y="212" font-size="9.8" class="svg-ink2">· 根扫描顺带标活老对象</text>
+            <text x="50" y="228" font-size="9.8" class="svg-ink2">· 结束后激活 SATB 队列</text>
+
+            <line x1="370" y1="166" x2="370" y2="310" stroke="#0d9488" stroke-width="2" stroke-dasharray="5 4"/>
+            <text x="370" y="162" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-teal">T1 · 并发期间业务线程改引用</text>
+
+            <rect x="230" y="176" width="280" height="44" rx="9" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="244" y="196" font-size="10" font-weight="700" class="svg-ink">mutator：obj.f = null（旧值 = W）</text>
+            <text x="244" y="211" font-size="9.2" class="svg-ink2">若没有屏障：B → G → W 的路径从此消失</text>
+
+            <line x1="370" y1="220" x2="370" y2="238" stroke="#7c3aed" stroke-width="1.8"/>
+            <polygon points="370,242 365,234 375,234" fill="#7c3aed"/>
+
+            <rect x="230" y="244" width="280" height="50" rx="9" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="244" y="264" font-size="10" font-weight="700" class="svg-violet">写前屏障：读旧值 W ≠ null 且 SATB 激活</text>
+            <text x="244" y="281" font-size="9.4" class="svg-ink2">→ 把 W 放入线程本地 SATB 队列（1K 项满则过滤入全局）</text>
+
+            <!-- remark box -->
+            <line x1="640" y1="166" x2="640" y2="310" stroke="#ef4444" stroke-width="2" stroke-dasharray="5 4"/>
+            <text x="640" y="162" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-red">T2 · Remark（暂停）</text>
+            <rect x="560" y="176" width="300" height="118" rx="9" fill="#ef4444" fill-opacity=".06" stroke="#ef4444" stroke-opacity=".45"/>
+            <text x="574" y="197" font-size="9.8" class="svg-ink2">① 排空所有线程的 SATB 缓冲</text>
+            <text x="574" y="215" font-size="9.8" class="svg-ink2">② 标记队列里的旧值 W 及其可达对象</text>
+            <text x="574" y="233" font-size="9.8" class="svg-ink2">③ 结果：W 按快照语义存活，本轮不收</text>
+            <text x="574" y="257" font-size="9.2" class="svg-muted">Preclean 只能在 Remark 前提前消化一部分，</text>
+            <text x="574" y="272" font-size="9.2" class="svg-muted">替代不了 Remark 的最终排空。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="320" width="840" height="48" rx="10" class="svg-panel"/>
+            <text x="46" y="339" font-size="10.6" class="svg-ink2">TAMS 给「新对象」兜底：标记开始后才分配的对象默认算活；SATB 给「旧路径」兜底：标记开始后才被删掉的引用由写前屏障捡回。</text>
+            <text x="46" y="357" font-size="10.6" class="svg-ink2">两者合起来 = 整张堆在 T0 瞬间的逻辑快照；快照之后死掉的对象（浮动垃圾）会多活一轮——这是并发的固有代价。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-2</span>
+          <span>TAMS 与 SATB 的配合：TAMS 划出「开始后新对象」，写前屏障接住「被删的旧引用」，二者共同兑现标记开始瞬间的快照语义。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 5.3 ============ -->
+      <h2 id="s5-3"><span class="h-num">5.3</span><span class="h-text">一个并发标记周期的八个阶段</span></h2>
+
+      <p>并发标记不是「启动一个线程去标就完了」，而是一条由 <code>G1ConcurrentMarkThread</code> 驱动的流水线：<strong>三处 STW 暂停 + 若干并发阶段</strong>。下面按时间顺序拆开（阶段名同时给出 GC 日志里的写法，方便第 8 章对日志）：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 320" role="img" aria-label="G1 并发标记周期时间线：Concurrent Start 暂停（借道 Young GC，记 TAMS、标根、激活 SATB）→ 并发扫描根区间（本轮新 Survivor 区）→ 并发标记与可选 Preclean → Remark 暂停（排空 SATB、弱引用、类卸载、统计存活、收空区、选重建区、建候选）→ 并发 Rebuild RSet 与 Scrub → Cleanup 暂停（RSet 跟踪收尾、决定是否 Mixed）→ 并发清 CLD 标记与标记位图，为下一轮准备">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">一次并发标记周期：三处暂停（红）+ 四段并发（青）</text>
+            <rect x="640" y="12" width="13" height="13" rx="3" fill="#ef4444" fill-opacity=".85"/>
+            <text x="658" y="23" font-size="9.8" class="svg-ink2">STW 暂停</text>
+            <rect x="742" y="12" width="13" height="13" rx="3" fill="#0d9488" fill-opacity=".6"/>
+            <text x="760" y="23" font-size="9.8" class="svg-ink2">与业务线程并发</text>
+
+            <!-- blocks: y 70..150 -->
+            <rect x="44" y="66" width="88" height="88" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".65"/>
+            <text x="88" y="100" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-red">Concurrent</text>
+            <text x="88" y="115" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-red">Start</text>
+            <text x="88" y="133" text-anchor="middle" font-size="8.6" class="svg-ink2">暂停 · 借道 Young GC</text>
+
+            <rect x="138" y="66" width="150" height="88" rx="9" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="213" y="102" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-teal">并发阶段 1</text>
+            <text x="213" y="119" text-anchor="middle" font-size="9" class="svg-ink2">并发扫描根区间</text>
+            <text x="213" y="134" text-anchor="middle" font-size="8.4" class="svg-ink2">Scan Root Regions</text>
+
+            <rect x="294" y="66" width="176" height="88" rx="9" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="382" y="102" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-teal">并发阶段 2</text>
+            <text x="382" y="119" text-anchor="middle" font-size="9" class="svg-ink2">Mark From Roots</text>
+            <text x="382" y="134" text-anchor="middle" font-size="9" class="svg-ink2">（+ Preclean 可选）</text>
+
+            <rect x="476" y="66" width="70" height="88" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".65"/>
+            <text x="511" y="105" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-red">Remark</text>
+            <text x="511" y="123" text-anchor="middle" font-size="8.6" class="svg-ink2">暂停</text>
+
+            <rect x="552" y="66" width="138" height="88" rx="9" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="621" y="102" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-teal">并发阶段 3</text>
+            <text x="621" y="119" text-anchor="middle" font-size="9" class="svg-ink2">Rebuild RSet</text>
+            <text x="621" y="134" text-anchor="middle" font-size="9" class="svg-ink2">+ Scrub Regions</text>
+
+            <rect x="696" y="66" width="64" height="88" rx="9" fill="#ef4444" fill-opacity=".13" stroke="#ef4444" stroke-opacity=".65"/>
+            <text x="728" y="105" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-red">Cleanup</text>
+            <text x="728" y="123" text-anchor="middle" font-size="8.6" class="svg-ink2">暂停</text>
+
+            <rect x="766" y="66" width="100" height="88" rx="9" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="816" y="102" text-anchor="middle" font-size="9.8" font-weight="800" class="svg-teal">并发阶段 4</text>
+            <text x="816" y="119" text-anchor="middle" font-size="8.2" class="svg-ink2">Clear Claimed</text>
+            <text x="816" y="134" text-anchor="middle" font-size="8.4" class="svg-ink2">Marks + Bitmap</text>
+
+            <!-- under descriptions -->
+            <text x="88" y="172" text-anchor="middle" font-size="8.8" class="svg-ink2">重置·记 TAMS</text>
+            <text x="88" y="186" text-anchor="middle" font-size="8.8" class="svg-ink2">根扫描顺带标老对象</text>
+            <text x="88" y="200" text-anchor="middle" font-size="8.8" class="svg-ink2">激活 SATB 队列</text>
+
+            <text x="213" y="172" text-anchor="middle" font-size="8.8" class="svg-ink2">扫本轮新 Survivor 区</text>
+            <text x="213" y="186" text-anchor="middle" font-size="8.8" class="svg-ink2">（根区间）里指向</text>
+            <text x="213" y="200" text-anchor="middle" font-size="8.8" class="svg-ink2">老年代的引用并标记</text>
+
+            <text x="382" y="172" text-anchor="middle" font-size="8.8" class="svg-ink2">从已发现对象沿引用图</text>
+            <text x="382" y="186" text-anchor="middle" font-size="8.8" class="svg-ink2">推进（灰→黑）</text>
+            <text x="382" y="200" text-anchor="middle" font-size="8.8" class="svg-ink2">Preclean 提前消化引用</text>
+
+            <text x="511" y="172" text-anchor="middle" font-size="8.8" class="svg-ink2">排空 SATB·完成标记</text>
+            <text x="511" y="186" text-anchor="middle" font-size="8.8" class="svg-ink2">弱引用·类卸载</text>
+            <text x="511" y="200" text-anchor="middle" font-size="8.8" class="svg-ink2">统计存活·收空区</text>
+            <text x="511" y="214" text-anchor="middle" font-size="8.8" class="svg-ink2">选重建区·建候选</text>
+
+            <text x="621" y="172" text-anchor="middle" font-size="8.8" class="svg-ink2">只对选中的区重建 RSet</text>
+            <text x="621" y="186" text-anchor="middle" font-size="8.8" class="svg-ink2">死对象填成 filler</text>
+            <text x="621" y="200" text-anchor="middle" font-size="8.8" class="svg-ink2">让区重新可解析</text>
+
+            <text x="728" y="172" text-anchor="middle" font-size="8.8" class="svg-ink2">RSet 跟踪收尾</text>
+            <text x="728" y="186" text-anchor="middle" font-size="8.8" class="svg-ink2">决定是否进</text>
+            <text x="728" y="200" text-anchor="middle" font-size="8.8" class="svg-ink2">Mixed 阶段</text>
+
+            <text x="816" y="172" text-anchor="middle" font-size="8.8" class="svg-ink2">清 CLD 标记</text>
+            <text x="816" y="186" text-anchor="middle" font-size="8.8" class="svg-ink2">清标记位图</text>
+            <text x="816" y="200" text-anchor="middle" font-size="8.8" class="svg-ink2">为下一轮准备</text>
+
+            <!-- bottom panel -->
+            <rect x="30" y="232" width="840" height="76" rx="12" class="svg-panel"/>
+            <text x="46" y="252" font-size="10.4" class="svg-ink2">① 只有三处 STW：Concurrent Start（借道一次 Young GC）、Remark、Cleanup；其余阶段都尽量与业务线程并发。</text>
+            <text x="46" y="270" font-size="10.4" class="svg-ink2">② Remark 是标记的收尾与算账：排空 SATB → 弱引用与类卸载 → 关 SATB → 统计每区存活、回收全空区、选 RSet 重建区、建 Mixed 候选。</text>
+            <text x="46" y="288" font-size="10.4" class="svg-ink2">③ 标记若因栈溢出没完成：中止 Remark（跳过弱引用/类卸载），重跑并发标记——这就是日志里 Concurrent Mark Restart 的含义。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-3</span>
+          <span>并发标记周期的完整时间线：三处暂停夹着四段并发工作，Remark 负责收尾算账，Rebuild &amp; Scrub 只针对选中的高垃圾率区。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>逐步拆解</h3>
+
+      <ol>
+        <li><strong>Concurrent Start（暂停，日志 <code>Pause Young (Concurrent Start)</code>）</strong>：本质上是一次年轻代疏散暂停，只是顺便「点火」启动并发标记。暂停里做四件事：重置标记状态；给老年代 / Humongous 的每个区记录 <strong>TAMS</strong>；扫描强根时顺带把根直接指向的老年代对象标活；把本轮暂停中新复制出来的 Survivor 区登记为<strong>根区间（root regions）</strong>。暂停结束后激活 SATB 队列，唤醒并发标记线程。</li>
+        <li><strong>并发 Scan Root Regions（日志 <code>Concurrent Scan Root Regions</code>）</strong>：并发扫描<strong>根区间</strong>——也就是 Concurrent Start 暂停里刚复制出来的新 Survivor 区，找出它们引用到的老年代对象并标记。这一步<strong>必须在下一次 GC 暂停前完成</strong>（年轻代 GC 会等它），因为后续 young GC 会搬动这些区。</li>
+        <li><strong>并发 Mark From Roots（日志 <code>Concurrent Mark</code>）</strong>：标记线程（并发 worker 池）从已发现对象出发，沿着引用图一路推进标记位图：遇到白色对象就染灰入栈，扫完引用再染黑。<code>G1ConcMarkStepDurationMillis</code>（默认 10ms）限制单步时长，让标记线程能及时响应 safepoint。若标记栈溢出，会记录溢出状态并在后续重试；严重时触发重跑（见第 5 步）。</li>
+        <li><strong>并发 Preclean（可选，日志 <code>Concurrent Preclean</code>）</strong>：默认开启（<code>G1UseReferencePrecleaning</code>）。在等待 Remark 之前并发地预清洗软 / 弱 / 虚引用，并尝试消化剩余 SATB 缓冲，目的是把 Remark 的活提前干掉一部分、缩短 Remark 停顿。</li>
+        <li><strong>Remark（暂停，日志 <code>Pause Remark</code>）</strong>：本周期最重要的一次短停顿，做「收尾 + 算账」：
+          <ul>
+            <li><strong>Finalize Marking</strong>：所有 worker 排空各线程残留的 SATB 队列，把剩余的标记做完直到标记栈终止。</li>
+            <li><strong>弱引用处理</strong>（<code>weak_refs_work</code>）：处理软引用、弱引用、虚引用与 finalizer 队列。</li>
+            <li><strong>类卸载与代码清理</strong>：默认开启（<code>ClassUnloadingWithConcurrentMark</code>），卸载无用的类与代码缓存。</li>
+            <li><strong>关闭 SATB 激活</strong>，刷新标记任务统计缓存。</li>
+            <li><strong>统计存活与选重建区</strong>：更新每个 Region 的存活字节数；<strong>回收完全空的老年代 / Humongous 区</strong>；挑出需要重建 RSet 的 Old 区（存活率低、值得进入 Mixed 的）；构建 Mixed 候选并按 <code>G1HeapWastePercent</code> 预剪枝（第 6 章）。</li>
+            <li><strong>溢出分支</strong>：如果标记期间发生栈溢出导致没标完，Remark 直接中止——跳过弱引用与类卸载、保持 SATB 激活，等并发标记循环<strong>重新跑一遍</strong>（日志 <code>Concurrent Mark Restart for Mark Stack Overflow (iteration #2)</code>）。这是正常自愈路径，不是 bug。</li>
+          </ul>
+        </li>
+        <li><strong>并发 Rebuild Remembered Sets and Scrub Regions（日志 <code>Concurrent Rebuild Remembered Sets and Scrub Regions</code>）</strong>：对 Remark 里选中的区做两件事：<strong>重建 RSet</strong>（重扫对象图，把外部引用重新记账）与 <strong>Scrub</strong>（把死对象改写成 filler 对象，让整个区可以重新被线性解析）。为了减少工作量，只对「值得成为 Mixed 候选的区」（存活字节低于 Region × 85%）以及需要恢复跟踪的 Humongous 区做，不是全堆重扫。</li>
+        <li><strong>Cleanup（暂停，日志 <code>Pause Cleanup</code>）</strong>：很短。更新 Rebuild 后各区的 RSet 跟踪状态（从 updating 变为 complete）；根据候选列表与浪费阈值判断 <code>next_gc_should_be_mixed</code>，决定后续进入 <strong>Mixed 阶段</strong>还是退回 Young-only 阶段；记录统计。</li>
+        <li><strong>并发 Clear Claimed Marks + Clear Bitmap for Next Mark（日志 <code>Concurrent Clear Claimed Marks</code>、<code>Concurrent Cleanup for Next Mark</code>）</strong>：先清掉类加载器数据结构上的 claimed 标记，再并发清空全局标记位图，为下一轮标记准备好干净状态；之后系统回到正常的 Young/Mixed 回收节奏。</li>
+      </ol>
+
+      <div class="callout note">
+        <span class="c-label">版本口径：旧文章把「收空区、统计存活」写在 Cleanup 里？</span>
+        <p>在老版本（JDK 8/11 时代）的经典描述里，Cleanup 暂停确实负责「回收空 Region、更新 RSet、统计存活并决定 Mixed」。在 <strong>JDK 25 源码</strong>里，这些「算账」动作已经前移到 <strong>Remark</strong> 里并行的 <code>G1UpdateRegionLivenessAndSelectForRebuildTask</code>（全名就叫 Select For Rebuild and Reclaim Empty Regions），Cleanup 暂停主要做 RSet 跟踪状态收尾与「是否进入 Mixed」的决策。两者是同一周期里紧挨着的两个暂停，理解成「<strong>Remark=收尾算账，Cleanup=定型下一个阶段</strong>」就不会被旧资料绕晕。</p>
+      </div>
+
+      <p>还有一个值得单独拧出来的细节——<strong>Rebuild &amp; Scrub 为什么要两个指针</strong>。Remark 时每个待重建区记下两个位置：</p>
+
+      <ul>
+        <li><code>parsable_bottom</code>（可解析边界）：标记开始时的 TAMS 位置。它以下的对象可能已经死了——Rebuild 任务要把这些死对象逐个<strong>填充成 filler 对象</strong>（Scrub），这样整个区从头到尾都能被线性遍历，不会有「洞」让扫描器踩空。</li>
+        <li><code>top_at_rebuild_start</code>（tars，重建开始时的 top）：并发重建期间业务线程还在往区里分配新对象，重建只扫描到 <code>tars</code> 为止；<code>tars</code> 以上的对象默认活着，不用管。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 424" role="img" aria-label="Remark 与并发 Rebuild 阶段：左图列出 Remark 暂停的工作：排空 SATB 完成标记、处理弱引用、类卸载、关闭 SATB、统计存活并回收空区、挑选重建 RSet 的区域与生成 Mixed 候选；溢出则重启并发标记。右图展示 Rebuild 与 Scrub：Region 内从 bottom 到 parsable_bottom 的死对象被填成 filler，parsable_bottom 到 top_at_rebuild_start 的活对象被扫描重建 RSet，tars 以上的新对象不归本轮处理">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">Remark 与并发 Rebuild：收尾算账，以及「把死对象擦干净、把账本重建好」</text>
+
+            <!-- left panel -->
+            <rect x="30" y="42" width="430" height="330" rx="12" class="svg-panel"/>
+            <text x="46" y="66" font-size="11.8" font-weight="800" class="svg-red">① Remark 暂停（STW）：收尾 + 算账</text>
+
+            <rect x="46" y="80" width="398" height="34" rx="8" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="58" y="102" font-size="9.8" class="svg-ink2">① 排空所有线程 SATB 缓冲，完成剩余标记（Finalize Marking）</text>
+            <rect x="46" y="120" width="398" height="34" rx="8" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="58" y="142" font-size="9.8" class="svg-ink2">② 处理软 / 弱 / 虚引用与 finalizer（weak_refs_work）</text>
+            <rect x="46" y="160" width="398" height="34" rx="8" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="58" y="182" font-size="9.8" class="svg-ink2">③ 类卸载与代码缓存清理（默认开启）</text>
+            <rect x="46" y="200" width="398" height="34" rx="8" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".4"/>
+            <text x="58" y="222" font-size="9.8" class="svg-ink2">④ 关闭 SATB 激活，刷新任务缓存</text>
+            <rect x="46" y="240" width="398" height="52" rx="8" fill="#7c3aed" fill-opacity=".09" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="58" y="260" font-size="9.8" font-weight="700" class="svg-violet">⑤ 统计每个区的存活字节 → 回收全空区（含整组 Humongous）</text>
+            <text x="58" y="278" font-size="9.8" font-weight="700" class="svg-violet">　 → 挑出需要重建 RSet 的区 → 生成 Mixed 候选并预剪枝</text>
+            <rect x="46" y="302" width="398" height="52" rx="8" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="58" y="322" font-size="9.8" font-weight="700" class="svg-amber">溢出分支：标记没标完 → 中止 Remark，跳过 ②③</text>
+            <text x="58" y="340" font-size="9.6" class="svg-ink2">保持 SATB 激活，重跑并发标记（Concurrent Mark Restart）</text>
+
+            <!-- right panel -->
+            <rect x="480" y="42" width="390" height="330" rx="12" class="svg-panel"/>
+            <text x="496" y="66" font-size="11.8" font-weight="800" class="svg-teal">② 并发 Rebuild RSet &amp; Scrub：只处理选中的区</text>
+
+            <!-- region strip -->
+            <rect x="500" y="96" width="110" height="46" rx="5" fill="#94a3b8" fill-opacity=".20" stroke="#94a3b8" stroke-opacity=".6"/>
+            <text x="555" y="116" text-anchor="middle" font-size="9.2" class="svg-ink2">死对象填成</text>
+            <text x="555" y="131" text-anchor="middle" font-size="9.2" class="svg-ink2">filler（Scrub）</text>
+            <rect x="610" y="96" width="150" height="46" rx="0" fill="#2563eb" fill-opacity=".16" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="685" y="116" text-anchor="middle" font-size="9.2" class="svg-ink2">活对象已扫：</text>
+            <text x="685" y="131" text-anchor="middle" font-size="9.2" class="svg-ink2">重建 RSet 完成</text>
+            <rect x="760" y="96" width="90" height="46" rx="0" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="805" y="116" text-anchor="middle" font-size="9" class="svg-teal">新分配</text>
+            <text x="805" y="131" text-anchor="middle" font-size="9" class="svg-ink2">不归本轮</text>
+
+            <line x1="500" y1="86" x2="500" y2="160" class="svg-line" stroke-width="1.4"/>
+            <line x1="610" y1="86" x2="610" y2="160" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="4 3"/>
+            <line x1="760" y1="86" x2="760" y2="160" stroke="#0d9488" stroke-width="1.8" stroke-dasharray="4 3"/>
+            <line x1="850" y1="86" x2="850" y2="160" class="svg-line" stroke-width="1.4"/>
+            <text x="500" y="176" text-anchor="middle" font-size="8.8" class="svg-muted">bottom</text>
+            <text x="610" y="176" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-violet">parsable_bottom</text>
+            <text x="760" y="176" text-anchor="middle" font-size="8.8" font-weight="700" class="svg-teal">tars</text>
+            <text x="850" y="176" text-anchor="middle" font-size="8.8" class="svg-muted">top</text>
+
+            <text x="500" y="200" font-size="9.4" class="svg-ink2">· parsable_bottom：标记开始时的 TAMS，其下的死对象</text>
+            <text x="500" y="216" font-size="9.4" class="svg-ink2">  被改写为 filler 对象，使整个区能从头到尾线性解析。</text>
+            <text x="500" y="232" font-size="9.4" class="svg-ink2">· tars（top_at_rebuild_start）：重建开始时的 top；扫描到</text>
+            <text x="500" y="248" font-size="9.4" class="svg-ink2">  这里为止，重建 RSet。tars 以上的新对象默认存活。</text>
+
+            <rect x="496" y="264" width="358" height="66" rx="9" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="508" y="284" font-size="9.6" font-weight="700" class="svg-teal">重建范围不是全堆：</text>
+            <text x="508" y="300" font-size="9.4" class="svg-ink2">只对存活字节 &lt; 85% × Region 的 Old 候选区，以及需要</text>
+            <text x="508" y="316" font-size="9.4" class="svg-ink2">恢复跟踪的 Humongous 区做 Rebuild；其余区不动。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="378" width="840" height="42" rx="10" class="svg-panel"/>
+            <text x="46" y="396" font-size="10" class="svg-ink2">Cleanup 暂停（很短）：更新 Rebuild 后 RSet 的跟踪状态 → 决定接下来是否进入 Mixed 阶段；</text>
+            <text x="46" y="412" font-size="10" class="svg-ink2">随后并发清 CLD 标记与标记位图（日志 Concurrent Clear Claimed Marks → Concurrent Cleanup for Next Mark）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-4</span>
+          <span>Remark 的收尾清单与并发 Rebuild &amp; Scrub 的工作边界：parsable_bottom 以下擦成 filler、到 tars 为止重建 RSet，只针对被选中的区。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 5.4 ============ -->
+      <h2 id="s5-4"><span class="h-num">5.4</span><span class="h-text">谁在干活：并发标记线程、辅助标记与让位机制</span></h2>
+
+      <p>标记阶段看似「GC 在后台默默跑」，实际上是多方协作：</p>
+
+      <ul>
+        <li><strong>并发标记线程（G1ConcurrentMarkThread）</strong>：只有一条驱动线程，按第 5.3 节的顺序推进各阶段；真正干重活的「并发标记 worker 池」由它调度，数量默认大约是并行 GC 线程的 1/4 左右（<code>ConcGCThreads=0</code> 自动推导）。Remark / Cleanup 是 VM 操作，会切换到所有 GC worker 并行执行。</li>
+        <li><strong>单步时长与让位</strong>：并发标记任务按 <code>G1ConcMarkStepDurationMillis</code>（默认 10ms）切成小步，每步结束检查是否需要让出 CPU、响应 safepoint——所以并发标记不会把业务线程饿死，也会在长时间 safepoint 前及时停手。</li>
+        <li><strong>辅助标记（Mutator 帮忙）</strong>：并发标记从来不是「GC 线程单干」。当 SATB 缓冲满、全局标记队列积压或标记线程忙不过来时，业务线程在执行写屏障 / 分配路径上会被「征召」帮忙做过滤、排空缓冲与本地标记——所以业务线程的停顿尖刺有时来自这里，而不是 GC 暂停本身（第 10 章排障会再提）。</li>
+        <li><strong>与分配的关系</strong>：因为 TAMS 以上的新对象默认活着、不需要标记，标记工作量只与「开始标记前的老年代对象图」有关。但业务线程在标记期间<strong>照常晋升对象</strong>，老年代占用会在标记期间继续上涨——这就是为什么需要一个合适的触发阈值 IHOP（第 6 章），否则标记跑到一半堆就被填满了。</li>
+      </ul>
+
+      <!-- ============ 5.5 ============ -->
+      <h2 id="s5-5"><span class="h-num">5.5</span><span class="h-text">标记留下的「体检表」：每个 Region 的去向</span></h2>
+
+      <p>一轮并发标记的产出并不是「立刻把垃圾收走」，而是给每个 Region 算出一份<strong>存活账</strong>（<code>live_bytes</code>）。Remark 里统计完之后，每个区按存活情况被分流到不同去向——这一步直接决定了下一阶段是继续 Young-only 还是进入 Mixed：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 380" role="img" aria-label="标记后 Region 分诊：存活字节为 0 的区在 Remark 立刻回收为 Free；存活率低于 85% 的区重建 RSet 后进入 Mixed 候选池并按 GC 效率排序；存活率大于等于 85% 的区留在 Old 不再参与本轮回收">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">标记结束后的「分诊台」：每个 Old / Humongous 区按存活率去三个地方</text>
+
+            <!-- row 1 -->
+            <rect x="36" y="56" width="350" height="72" rx="10" class="svg-panel"/>
+            <text x="50" y="78" font-size="10.8" font-weight="800" class="svg-ink">① 存活字节 = 0（整区全空）</text>
+            <rect x="50" y="90" width="322" height="16" rx="4" fill="#94a3b8" fill-opacity=".30"/>
+            <text x="50" y="120" font-size="9.2" class="svg-muted">整区都是垃圾</text>
+            <line x1="390" y1="92" x2="430" y2="92" stroke="#94a3b8" stroke-width="2"/>
+            <polygon points="434,92 426,87 426,97" fill="#94a3b8"/>
+            <rect x="440" y="56" width="424" height="72" rx="10" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="456" y="82" font-size="10.8" font-weight="800" class="svg-ink">立刻变回 Free（Remark 统计时回收）</text>
+            <text x="456" y="102" font-size="9.4" class="svg-ink2">死亡的 Humongous 对象整组 Starts + Continues 区一起释放；</text>
+            <text x="456" y="118" font-size="9.4" class="svg-ink2">不需要等 Mixed GC，这是并发标记最直接的收益。</text>
+
+            <!-- row 2 -->
+            <rect x="36" y="146" width="350" height="72" rx="10" class="svg-panel"/>
+            <text x="50" y="168" font-size="10.8" font-weight="800" class="svg-ink">② 0 &lt; 存活率 &lt; 85% × Region</text>
+            <rect x="50" y="180" width="64" height="16" rx="4" fill="#2563eb" fill-opacity=".45"/>
+            <rect x="114" y="180" width="258" height="16" rx="0" fill="#94a3b8" fill-opacity=".30"/>
+            <text x="50" y="212" font-size="9.2" class="svg-muted">蓝色 = 存活（例约 20%），灰色 = 可回收垃圾（约 80%）</text>
+            <line x1="390" y1="182" x2="430" y2="182" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="434,182 426,177 426,187" fill="#7c3aed"/>
+            <rect x="440" y="146" width="424" height="72" rx="10" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="456" y="172" font-size="10.8" font-weight="800" class="svg-violet">重建 RSet → 进入 Mixed 候选池</text>
+            <text x="456" y="192" font-size="9.4" class="svg-ink2">按 GC 效率（可回收字节 ÷ 预测回收耗时）排序；按 5% 堆浪费</text>
+            <text x="456" y="208" font-size="9.4" class="svg-ink2">阈值剪枝后，分给后续几轮 Mixed GC 疏散（第 6 章）。</text>
+
+            <!-- row 3 -->
+            <rect x="36" y="236" width="350" height="72" rx="10" class="svg-panel"/>
+            <text x="50" y="258" font-size="10.8" font-weight="800" class="svg-ink">③ 存活率 ≥ 85% × Region</text>
+            <rect x="50" y="270" width="300" height="16" rx="4" fill="#2563eb" fill-opacity=".45"/>
+            <rect x="350" y="270" width="22" height="16" rx="0" fill="#94a3b8" fill-opacity=".30"/>
+            <text x="50" y="302" font-size="9.2" class="svg-muted">绝大部分都是活的（例约 93%），搬它不划算</text>
+            <line x1="390" y1="272" x2="430" y2="272" stroke="#94a3b8" stroke-width="2"/>
+            <polygon points="434,272 426,267 426,277" fill="#94a3b8"/>
+            <rect x="440" y="236" width="424" height="72" rx="10" class="svg-panel"/>
+            <text x="456" y="262" font-size="10.8" font-weight="800" class="svg-ink">留在 Old：不重建 RSet，不进 Mixed 候选</text>
+            <text x="456" y="282" font-size="9.4" class="svg-ink2">本轮当作「几乎全是活对象」放过，等后续某轮标记后存活率</text>
+            <text x="456" y="298" font-size="9.4" class="svg-ink2">降下来再收；85% 来自 G1MixedGCLiveThresholdPercent。</text>
+
+            <!-- bottom -->
+            <rect x="30" y="326" width="840" height="40" rx="10" class="svg-panel"/>
+            <text x="46" y="351" font-size="10.4" class="svg-ink2">年轻代 Eden / Survivor 区不参与这张分诊表：它们每轮 Young GC 都整体处理。只有 Old 与 Humongous 区走「标记 → 分诊 → Mixed」。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 5-5</span>
+          <span>标记之后每个区的去向：全空立刻回收；存活率低于 85% 的进 Mixed 候选池；高于等于 85% 的留在 Old 等待更晚的周期。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>把这张图和第 6 章连起来看就顺了：Remark 里不仅统计了存活，还顺手把「存活率低于 85% 且 RSet 已跟踪 / 待重建」的老年代区挑成了<strong>Mixed 候选</strong>，并在 Cleanup 里决定「是否进入 Mixed 阶段」。具体每一轮 Mixed GC 选哪些区、选多少个，是第 6 章停顿预测模型与收集集选择的事。</p>
+
+      <!-- ============ 5.6 ============ -->
+      <h2 id="s5-6"><span class="h-num">5.6</span><span class="h-text">五个常见误区</span></h2>
+
+      <div class="callout warn">
+        <span class="c-label">别被这些说法带偏</span>
+        <ul>
+          <li><strong>「SATB 保存了整个堆的快照」——不是。</strong>它只记录并发标记期间被覆盖的旧引用（经写前屏障进队列）；其余对象靠标记位图标记与 TAMS 兜底。</li>
+          <li><strong>「SATB 写在赋值之后」——错。</strong>SATB 是<strong>写前</strong>屏障：先读旧值、入队，再执行赋值。写后屏障是卡标记（第 4 章），两者不是一回事。</li>
+          <li><strong>「并发标记把老年代垃圾当场收走了」——不是。</strong>并发标记只负责「算账」（标记存活、统计每区存活字节、回收全空区）；真正腾出老年代空间靠后续的 1~8 轮 Mixed GC 疏散（第 6、7 章）。</li>
+          <li><strong>「并发标记全程不停顿」——不是。</strong>Concurrent Start、Remark、Cleanup 都是 STW；而且并发阶段业务线程会被征召帮忙做 SATB 过滤与辅助标记，这个开销发生在你们的业务线程上。</li>
+          <li><strong>「Remark 每次都能一次过」——不一定。</strong>标记栈溢出时 Remark 会中止并重跑并发标记（日志里会出现 Restart 与 iteration #2），这是设计好的自愈路径。</li>
+        </ul>
+      </div>
+
+      <!-- ============ 5.7 ============ -->
+      <h2 id="s5-7"><span class="h-num">5.7</span><span class="h-text">小结与判断力</span></h2>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>看到「为什么并发标记不会漏标」</strong>：抓住一句话——TAMS 之上的新对象默认活，快照可达的旧对象被 SATB 写前屏障保底；删路径有底可捡，插入路径的指纹来自快照可达图或新对象。</li>
+          <li><strong>看到日志里 <code>Concurrent Mark Restart for Mark Stack Overflow</code></strong>：不是致命错误，是标记栈溢出后 Remark 中止、并发标记重跑一轮的自愈；但如果反复出现，说明标记压力大（大对象图、CPU 不足），值得关注。</li>
+          <li><strong>看到「老年代怎么还没降」</strong>：并发标记只清全空区并产候选；老年代的回收要等 Cleanup 决定 Mixed 后、由后续几轮 Mixed GC 分批完成（第 6 章）。</li>
+        </ul>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>三色标记与两种危险：</strong>白（未访问）/ 灰（待扫引用）/ 黑（已扫完）；并发时危险 A = 删除路径，危险 B = 黑到白的插入。G1 用 SATB 处理 A；B 由「快照可达性 + TAMS 之上默认活」隐式覆盖。</li>
+          <li><strong>TAMS 与 SATB：</strong>Concurrent Start 暂停为老年代 / Humongous 区记 TAMS，之上新对象默认存活；SATB 队列在 Concurrent Start 后激活、Remark 关闭，线程本地缓冲默认 1K 项，满时过滤（保留超 60% 才入全局队列），旧引用在 Remark 前被排空标记。</li>
+          <li><strong>八个阶段：</strong>Concurrent Start（STW，借道 Young GC：重置状态、记 TAMS、根扫描标老对象、登记根区间）→ 并发 Scan Root Regions（扫新 Survivor 根区间）→ 并发 Mark From Roots（+ 可选 Preclean，单步 10ms）→ Remark（STW：排空 SATB 完成标记、弱引用、类卸载、关 SATB、统计存活、回收全空区、选 RSet 重建区、建 Mixed 候选；溢出则重启并发标记）→ 并发 Rebuild RSet &amp; Scrub（只对选中区：死对象填 filler、到 tars 为止重建 RSet）→ Cleanup（STW：更新 RSet 跟踪状态、决定是否进入 Mixed）→ 并发 Clear Claimed Marks + Clear Bitmap（清 CLD 标记与标记位图，为下一轮准备）。</li>
+          <li><strong>参与者：</strong>单条 G1ConcurrentMarkThread 驱动；并发 worker 池数量自动（约并行 GC 线程的 1/4）；业务线程在 SATB 缓冲满 / 队列积压时被征召辅助标记与过滤；标记期间业务线程照常晋升，需要 IHOP 提前触发（第 6 章）。</li>
+          <li><strong>分诊结果：</strong>全空 Old / Humongous 区在 Remark 立刻回 Free；存活字节 &lt; 85% × Region 的 Old 区重建 RSet 后进 Mixed 候选池；≥ 85% 的留在 Old 等后续周期。85% 来自 <code>G1MixedGCLiveThresholdPercent</code>。</li>
+          <li><strong>版本口径：</strong>JDK 25 中「回收空区、统计存活、选重建区、建候选」都在 Remark 的 <code>G1UpdateRegionLivenessAndSelectForRebuildTask</code> 里完成；Cleanup 做 RSet 跟踪收尾与 Mixed 决策。旧资料把前者写在 Cleanup 里，读的时候注意区分。</li>
+        </ol>
+      </section>
+
+      <h2 id="s5-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>并发标记期间，业务线程把 <code>b.f = w</code>（<code>b</code> 是黑色对象，<code>w</code> 是白色对象）写进去，SATB 写前屏障不做任何记录，为什么 <code>w</code> 不会漏标？</summary>
+          <div class="answer">
+            <p>SATB 保护的是「标记开始瞬间可达的对象」。业务线程能把 <code>w</code> 的引用写进 <code>b.f</code>，说明它手里已经拿到了 <code>w</code> 的指针；指针不会凭空产生——要么 <code>w</code> 在快照时刻就能从根或某个快照活对象到达（属于快照可达集合，沿路径必被标到），要么 <code>w</code> 是标记开始后才分配出来的（位于 TAMS 之上，默认视为存活）。因此「插入」不需要写屏障记录新值；只有「删除会切断快照可达路径」才必须由写前屏障把旧值捡回来。</p>
+          </div>
+        </details>
+        <details>
+          <summary>Remark 暂停里到底在做什么？如果日志里出现 <code>Concurrent Mark Restart for Mark Stack Overflow (iteration #2)</code>，说明发生了什么、该怎么办？</summary>
+          <div class="answer">
+            <p>Remark 是并发标记的收尾：排空各线程剩余 SATB 缓冲并完成最终标记、处理软 / 弱 / 虚引用与 finalizer、卸载无用类与代码、关闭 SATB、统计每个 Region 存活字节、回收完全空的老年代 / Humongous 区、挑选需要重建 RSet 的区并生成 Mixed 候选（按浪费阈值预剪枝）。如果并发标记阶段标记栈溢出导致没标完，Remark 会中止（跳过弱引用与类卸载、保持 SATB 激活），再由并发标记线程重跑一轮（iteration #2），完成后才进入正常的 Remark 收尾。偶发一次属于自愈设计；反复出现则说明标记压力大，可关注大对象图、CPU 余量与标记线程数。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一轮并发标记结束后，为什么老年代已用内存往往只降了一点点？</summary>
+          <div class="answer">
+            <p>因为并发标记本质是「算账」：Remark 只立刻回收<strong>完全空</strong>的 Old / Humongous 区；大部分有垃圾但未全空的 Old 区只是被统计出存活字节、进入 Mixed 候选池（存活率低于 85% 的才进），真正的腾空要靠 Cleanup 决定进入 Mixed 阶段之后、后续约 1–8 轮 Mixed GC 分批把候选区的活对象疏散走。此外 SATB 的浮动垃圾（标记期间死掉的对象）本轮也不会被收，要等下一轮周期。所以刚完成并发标记时看到老年代只降了一点是正常的，观察点应放在随后的 Mixed GC 是否把候选区逐步回收掉。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +652,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 5 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 2 篇 · 第 5 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 

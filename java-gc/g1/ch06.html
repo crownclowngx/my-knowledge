@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 6 章 停顿预测模型与收集集：MaxGCPauseMillis 如何兑现 · G1 知识梳理</title>
-<meta name="description" content="第 6 章（编写中）：停顿预测模型如何用历史代价估算每个 Region 的疏散成本；Collection Set 怎么挑；IHOP 与自适应 IHOP；预测失准会怎样。">
+<meta name="description" content="第 6 章：G1 如何用 MaxGCPauseMillis 软目标驱动决策——G1Analytics 衰减样本与 G1Predictions 预测公式；Eden 长度预测的 will_fit 三条件与 2.2 倍安全系数；自适应 IHOP 的阈值公式；老年代候选按 GC 效率排序、5% 浪费剪枝、收集组与 Mixed CSet；以及预测失准的原因。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,614 @@
     <header class="chapter-head">
       <div class="eyebrow">第 2 篇 · 原理</div>
       <h1>第 6 章　停顿预测模型与收集集：MaxGCPauseMillis 如何兑现</h1>
-      <p class="lead">停顿预测模型如何用历史代价估算每个 Region 的疏散成本；Collection Set 怎么挑；IHOP 与自适应 IHOP；预测失准会怎样。</p>
+      <p class="lead">
+        前两章讲了「怎么记账」「怎么算存活」。这一章回答 G1 最核心的工程问题：知道了每个区有多少垃圾，<strong>这一次 GC 该收多少</strong>？
+        <code>-XX:MaxGCPauseMillis=200</code> 是 G1 最出名的参数，但它只是软目标——兑现它靠的是三样东西：用历史数据给「下一次暂停」定价的<strong>停顿预测模型</strong>、按预算裁剪的 <strong>Eden 长度</strong>、以及从老年代候选人里挑「最划算的区」的<strong>收集集选择</strong>。
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 6 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：进阶</span>
+        <span class="chip">约 25 分钟</span>
+        <span class="chip">前置：第 5 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
+
+      <!-- ============ 6.1 ============ -->
+      <h2 id="s6-1"><span class="h-num">6.1</span><span class="h-text">MaxGCPauseMillis 是软目标：G1 的三条底线与决策回路</span></h2>
+
+      <p>先对齐口径：<strong><code>-XX:MaxGCPauseMillis</code>（默认 200 ms）是软目标，不是硬上限。</strong>它的意思是「G1 会尽最大努力让<strong>每次疏散暂停</strong>的预测时长不超过这个值」；如果堆里存活对象实在太多、对象太大或堆余量不足，预测模型做不到，G1 只能少收一点（把工作量推后），而不是保证 200 ms 内结束。Full GC 更是完全不受它约束。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>约束</th><th>对应参数（默认值）</th><th>它想守住什么</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>停顿目标（延迟）</td>
+              <td><code>MaxGCPauseMillis=200</code>；<code>GCPauseIntervalMillis</code> 默认自动设为 <code>MaxGCPauseMillis + 1</code>（约 201 ms）</td>
+              <td>每次疏散暂停尽量不超过 200 ms；MMU 时间窗内 GC 总时间也受约束，避免「停顿达标但 GC 太密」</td>
+            </tr>
+            <tr>
+              <td>吞吐底线（效率）</td>
+              <td><code>GCTimeRatio=12</code>（G1 启动时若未指定则设为 12）</td>
+              <td>GC 时间约不超过总时间的 1/13 ≈ 7.7%；停顿压太低导致 GC 过密、吞吐暴跌时，堆会倾向扩容而不是疯狂 GC</td>
+            </tr>
+            <tr>
+              <td>空间余量（安全）</td>
+              <td><code>G1ReservePercent=10</code>；<code>G1HeapWastePercent=5</code></td>
+              <td>留一部分区不分配（reserve）防晋升失败；允许 5% 堆的垃圾「不收」避免不划算的 Mixed；自适应 IHOP 的可占用上限因此是 100 − 10 − 5 = 85%</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <p>这三条线互相拉扯：停顿目标压低 → 每次 Eden 变小、Mixed 少收 → GC 更频繁（吃吞吐）；为了吞吐放大 Eden → 单次复制变多（超停顿）；为了安全多留空间 → 内存占用更高。G1 的工程解法是把「每次该干多少活」变成一个<strong>闭环反馈控制</strong>：每次 GC 结束都把实测成本回填样本，下一轮预测随之自动校准。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 360" role="img" aria-label="G1 停顿预测的闭环决策回路：历史样本序列（复制每字节耗时、卡扫描耗时、每区开销、晋升速率、标记时长）经预测公式 均值加 0.5 倍标准差 得到预测值；由此决策 Eden 长度、Mixed 收集哪些老区、IHOP 何时启动并发标记；执行本次疏散后回填实测数据，更新样本序列。中心是三条约束线：MaxGCPauseMillis、GCTimeRatio、G1ReservePercent">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">G1 的决策回路：用历史样本给「下一次暂停」定价，再把实测回填</text>
+
+            <!-- box A -->
+            <rect x="36" y="46" width="260" height="78" rx="10" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="50" y="68" font-size="10.8" font-weight="800" class="svg-blue">① 历史样本（G1Analytics）</text>
+            <text x="50" y="86" font-size="9.2" class="svg-ink2">复制每字节耗时 · 卡合并/扫描耗时</text>
+            <text x="50" y="100" font-size="9.2" class="svg-ink2">每区其他开销 · 卡与 RSet 长度</text>
+            <text x="50" y="114" font-size="9.2" class="svg-ink2">老年代晋升速率 · 标记/Remark 耗时</text>
+
+            <line x1="296" y1="85" x2="324" y2="85" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="328,85 320,80 320,90" fill="#2563eb"/>
+
+            <!-- box B -->
+            <rect x="332" y="46" width="240" height="78" rx="10" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="346" y="68" font-size="10.8" font-weight="800" class="svg-teal">② 预测（G1Predictions）</text>
+            <text x="346" y="88" font-size="9.6" class="svg-ink2">预测值 = 衰减均值 davg</text>
+            <text x="346" y="103" font-size="9.6" class="svg-ink2">　　　+ 0.5 × 衰减标准差 dsd</text>
+            <text x="346" y="117" font-size="8.8" class="svg-muted">（0.5 = (100 − G1ConfidencePercent)/100）</text>
+
+            <line x1="572" y1="85" x2="600" y2="85" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="604,85 596,80 596,90" fill="#0d9488"/>
+
+            <!-- box C -->
+            <rect x="612" y="46" width="252" height="78" rx="10" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="626" y="68" font-size="10.8" font-weight="800" class="svg-violet">③ 决策：每次 GC 收多少、什么时候收</text>
+            <text x="626" y="86" font-size="9.2" class="svg-ink2">Eden 长度：5%–60% 堆内取最大可行值</text>
+            <text x="626" y="100" font-size="9.2" class="svg-ink2">Mixed：按效率选老区 + 选多少</text>
+            <text x="626" y="114" font-size="9.2" class="svg-ink2">IHOP：什么时候启动并发标记</text>
+
+            <!-- center constraints -->
+            <rect x="300" y="152" width="300" height="58" rx="10" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="450" y="174" text-anchor="middle" font-size="10.4" font-weight="800" class="svg-amber">三条约束线同时生效</text>
+            <text x="450" y="191" text-anchor="middle" font-size="9.2" class="svg-ink2">停顿预算 MaxGCPauseMillis=200 · 吞吐 GCTimeRatio=12</text>
+            <text x="450" y="204" text-anchor="middle" font-size="9.2" class="svg-ink2">空间余量 G1ReservePercent=10 + G1HeapWastePercent=5</text>
+
+            <!-- box D -->
+            <rect x="612" y="236" width="252" height="66" rx="10" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="626" y="258" font-size="10.8" font-weight="800" class="svg-teal">④ 执行本轮疏散</text>
+            <text x="626" y="276" font-size="9.2" class="svg-ink2">Young GC / Mixed GC：复制对象、扫卡、</text>
+            <text x="626" y="290" font-size="9.2" class="svg-ink2">更新引用与 RSet（第 7 章）</text>
+
+            <line x1="738" y1="124" x2="738" y2="232" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="738,236 733,227 743,227" fill="#0d9488"/>
+
+            <!-- box E -->
+            <rect x="332" y="236" width="240" height="66" rx="10" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="346" y="258" font-size="10.8" font-weight="800" class="svg-blue">⑤ 观测实测值</text>
+            <text x="346" y="276" font-size="9.2" class="svg-ink2">暂停耗时、复制字节、处理卡数、</text>
+            <text x="346" y="290" font-size="9.2" class="svg-ink2">晋升字节、两次 GC 间分配速率…</text>
+
+            <line x1="612" y1="269" x2="576" y2="269" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="572,269 580,264 580,274" fill="#2563eb"/>
+
+            <!-- box F -->
+            <rect x="36" y="236" width="260" height="66" rx="10" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="50" y="258" font-size="10.8" font-weight="800" class="svg-violet">⑥ 回填样本，旧数据衰减</text>
+            <text x="50" y="276" font-size="9.2" class="svg-ink2">新样本加入序列；旧样本权重 ×(1 − 0.3)</text>
+            <text x="50" y="290" font-size="9.2" class="svg-ink2">下一轮预测自动校准——预测失准会自愈</text>
+
+            <line x1="332" y1="269" x2="300" y2="269" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="296,269 304,264 304,274" fill="#7c3aed"/>
+
+            <line x1="166" y1="236" x2="166" y2="128" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="166,124 161,133 171,133" fill="#7c3aed"/>
+
+            <!-- bottom -->
+            <rect x="30" y="314" width="840" height="34" rx="10" class="svg-panel"/>
+            <text x="46" y="335" font-size="10.2" class="svg-ink2">注：MaxGCPauseMillis 未显式指定时由 G1 在启动阶段设为 200；GCPauseIntervalMillis 未指定时设为 MaxGCPauseMillis + 1，构成 MMU 观察窗口。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-1</span>
+          <span>G1 的闭环决策回路：样本 → 预测 → 决策（Eden / Mixed / IHOP）→ 执行 → 回填，三条约束线贯穿每一环。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.2 ============ -->
+      <h2 id="s6-2"><span class="h-num">6.2</span><span class="h-text">预测模型：用衰减平均 + 标准差给「下一次」定价</span></h2>
+
+      <p>预测模型不搞复杂机器学习，就是两件统计学小工具的组合，思想非常「工程」：<strong>最近发生的事更可信；预测值要比均值再保守半个波动范围</strong>。</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">样本序列 · TruncatedSeq</span>
+          <h4>容量 10、衰减因子 α = 0.3</h4>
+          <p>每类成本一条序列（<code>G1Analytics</code> 里十几条）。新样本进来时按指数衰减计算均值与标准差：<code>davg ← davg + α × (新值 − davg)</code>。直观理解：最新样本权重 1，往前依次按 <code>(1−α)</code> 即 0.7 倍递减，十轮前的样本只剩约 2.8% 的权重。市场（负载）变了，几轮之后预测就能跟上。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">预测值 · G1Predictions</span>
+          <h4>davg + 0.5 × dsd</h4>
+          <p><code>predict = davg + stddev_scale × stddev_estimate</code>，其中 <code>stddev_scale = (100 − G1ConfidencePercent) / 100</code>，默认置信度 50 → 系数 <strong>0.5</strong>，即「均值 + 半个标准差」作为保守估计。样本少于 5 个时标准差不可靠，改用 <code>平均值 × (5 − 样本数) / 2</code> 估算，起步阶段更保守。置信度调低（系数变大）→ 预测更保守 → G1 更早收手。</p>
+        </div>
+      </div>
+
+      <p>预测的对象是一张<strong>成本清单</strong>，几乎涵盖了暂停的每个零件：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>预测对象（样本序列）</th><th>用来预测什么</th><th>典型用途</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>cost_per_byte_copied</code>（按年轻代 / 非年轻代分开）</td>
+              <td>复制 1 字节存活对象要花多少毫秒</td>
+              <td>Eden 选多大、Mixed 选多少个老区；初始种子随并行线程数增多而降低</td>
+            </tr>
+            <tr>
+              <td><code>cost_per_card_scan</code> / <code>cost_per_card_merge</code> / <code>card_rs_length</code> / <code>pending_cards</code></td>
+              <td>每张脏卡扫描、RSet 合并耗时与待处理卡数量</td>
+              <td>预估基础时间（根与卡处理部分），并反推并发细化目标（第 4 章）</td>
+            </tr>
+            <tr>
+              <td><code>young_other_cost_per_region</code> / <code>non_young_other_cost_per_region</code></td>
+              <td>每个区除复制外的固定开销</td>
+              <td>Eden 长度、候选老区每区代价</td>
+            </tr>
+            <tr>
+              <td><code>alloc_rate</code>（老年代分配速率）与 <code>concurrent_mark_remark_times</code> / cleanup 时间</td>
+              <td>每秒老年代增长多少、并发标记收尾要多久</td>
+              <td>自适应 IHOP 阈值计算（第 6.4 节）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>这些种子值并非从 0 学起：JVM 启动时会按 <code>ParallelGCThreads</code> 选一档经验初值（线程越多，单字节复制越便宜），再随每次 GC 的真实测量更新。比如 1 个并行线程时初始复制成本约 0.00006 ms/字节，8 个以上线程降到约 0.000009 ms/字节——这解释了为什么「多给 CPU，G1 的预测就乐观一些、能一次收更多」。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 380" role="img" aria-label="预测模型两要素：左图为衰减平均，样本权重随年龄按 0.7 的幂递减（1、0.7、0.49、0.34、0.24、0.17、0.12、0.08）；右图为预测取 衰减均值加 0.5 倍标准差，即均值线右移半个标准差做保守估计，样本少于 5 时用均值乘 (5-n)/2 估计标准差">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">预测公式：均值 + 半个标准差（G1Predictions 与 TruncatedSeq）</text>
+
+            <!-- left panel: decay bars -->
+            <rect x="30" y="42" width="420" height="262" rx="12" class="svg-panel"/>
+            <text x="46" y="66" font-size="11.8" font-weight="800" class="svg-ink">① 衰减平均：越新的样本权重越大（α = 0.3）</text>
+            <line x1="52" y1="244" x2="432" y2="244" class="svg-line" stroke-width="1.4"/>
+            <rect x="60" y="104" width="34" height="140" rx="4" fill="#2563eb" fill-opacity=".45"/>
+            <rect x="106" y="146" width="34" height="98" rx="4" fill="#2563eb" fill-opacity=".38"/>
+            <rect x="152" y="175" width="34" height="69" rx="4" fill="#2563eb" fill-opacity=".32"/>
+            <rect x="198" y="197" width="34" height="47" rx="4" fill="#2563eb" fill-opacity=".27"/>
+            <rect x="244" y="211" width="34" height="33" rx="4" fill="#2563eb" fill-opacity=".22"/>
+            <rect x="290" y="221" width="34" height="23" rx="4" fill="#2563eb" fill-opacity=".18"/>
+            <rect x="336" y="227" width="34" height="17" rx="4" fill="#2563eb" fill-opacity=".14"/>
+            <rect x="382" y="233" width="34" height="11" rx="4" fill="#2563eb" fill-opacity=".11"/>
+            <text x="77" y="98" text-anchor="middle" font-size="8.8" class="svg-ink2">1.0</text>
+            <text x="123" y="140" text-anchor="middle" font-size="8.8" class="svg-ink2">0.7</text>
+            <text x="169" y="169" text-anchor="middle" font-size="8.8" class="svg-ink2">0.49</text>
+            <text x="215" y="191" text-anchor="middle" font-size="8.8" class="svg-ink2">0.34</text>
+            <text x="261" y="205" text-anchor="middle" font-size="8.8" class="svg-ink2">0.24</text>
+            <text x="307" y="215" text-anchor="middle" font-size="8.8" class="svg-ink2">0.17</text>
+            <text x="353" y="221" text-anchor="middle" font-size="8.8" class="svg-ink2">0.12</text>
+            <text x="399" y="227" text-anchor="middle" font-size="8.8" class="svg-ink2">0.08</text>
+            <text x="77" y="262" text-anchor="middle" font-size="9" class="svg-muted">最新</text>
+            <text x="399" y="262" text-anchor="middle" font-size="9" class="svg-muted">更早</text>
+            <text x="46" y="284" font-size="9.4" class="svg-ink2">· 序列容量 10；每来一个新样本：davg ← davg + 0.3 × (新值 − davg)</text>
+            <text x="46" y="299" font-size="9.4" class="svg-ink2">· 负载突变后几轮就能追上；不会像简单平均那样「记仇」十轮</text>
+
+            <!-- right panel: prediction shift -->
+            <rect x="450" y="42" width="420" height="262" rx="12" class="svg-panel"/>
+            <text x="466" y="66" font-size="11.8" font-weight="800" class="svg-ink">② 预测值 = davg + 0.5 × dsd（默认置信度 50）</text>
+
+            <!-- distribution dots -->
+            <line x1="480" y1="200" x2="840" y2="200" class="svg-line" stroke-width="1.2"/>
+            <circle cx="540" cy="168" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <circle cx="576" cy="182" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <circle cx="606" cy="160" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <circle cx="632" cy="186" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <circle cx="662" cy="172" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <circle cx="694" cy="180" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <circle cx="724" cy="166" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <circle cx="758" cy="184" r="4" fill="#94a3b8" fill-opacity=".7"/>
+            <text x="600" y="218" text-anchor="middle" font-size="9" class="svg-muted">历史实测样本（同一种成本，波动散布）</text>
+
+            <line x1="644" y1="110" x2="644" y2="240" stroke="#2563eb" stroke-width="2"/>
+            <text x="644" y="102" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-blue">均值 davg</text>
+
+            <line x1="726" y1="110" x2="726" y2="240" stroke="#d97706" stroke-width="2"/>
+            <polygon points="726,106 721,115 731,115" fill="#d97706"/>
+            <text x="726" y="98" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-amber">预测值（保守垫片）</text>
+            <text x="685" y="252" text-anchor="middle" font-size="8.6" class="svg-muted">+0.5 × dsd</text>
+
+            <text x="466" y="276" font-size="9.4" class="svg-ink2">· 缺口 = (100 − G1ConfidencePercent) / 100；默认 50 → 0.5</text>
+            <text x="466" y="292" font-size="9.4" class="svg-ink2">· 样本 &lt; 5 个时 dsd 改用 均值 × (5 − n) / 2，起步更保守</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="318" width="840" height="44" rx="10" class="svg-panel"/>
+            <text x="46" y="337" font-size="10.2" class="svg-ink2">预测不是算命：每次暂停后 G1Policy 把「实际复制字节、实际扫描/合并卡数、实际耗时」分摊回各条序列，下一轮预测自动贴近当前负载。</text>
+            <text x="46" y="353" font-size="10.2" class="svg-ink2">这也是为什么负载突变的最初几轮暂停可能「超目标」——模型还在学，样本衰减让它几轮内追上。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-2</span>
+          <span>预测模型的两个动作：指数衰减让新样本说话；在均值上再加半个标准差当安全垫，默认置信度 50 对应系数 0.5。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.3 ============ -->
+      <h2 id="s6-3"><span class="h-num">6.3</span><span class="h-text">Eden 长度怎么定：这一次 Young GC 会不会超预算</span></h2>
+
+      <p>年轻代大小在 G1 里不是固定参数，而是<strong>每次 Young GC 前现算的</strong>：G1 在 [<code>G1NewSizePercent</code>(默认 5%) × 堆, <code>G1MaxNewSizePercent</code>(默认 60%) × 堆] 区间里挑一个 Eden 区数 <code>L</code>，目标是「在不超过 <code>MaxGCPauseMillis</code> 的前提下，尽量多收一点、让 GC 别太频繁」。怎么判断某个 <code>L</code> 行不行？G1 的 <code>G1YoungLengthPredictor::will_fit(L)</code> 用一条公式和三个条件做判定：</p>
+
+      <div class="codeblock"><code>// 简化自 G1Policy::G1YoungLengthPredictor（仅示意格式）
+predicted_pause(L) = base_time                     // 脏卡合并/扫描、代码根、常量开销
+                   + eden_copy_bytes(L) * cost_per_byte   // 复制预测（Eden 各区存活率预测 × Region 大小）
+                   + L * young_other_cost_per_region      // 每个 Eden 区固定开销
+
+// will_fit(L) 必须同时满足三条：
+//   ① 空间够：L &lt; base_free_regions（可用空闲区数）
+//   ② 时间够：predicted_pause(L) &lt;= MaxGCPauseMillis（默认 200）
+//   ③ 复制放得下：eden_copy_bytes(L) * safety_factor &lt;= free_bytes
+//      safety_factor = (100 / G1ConfidencePercent) * (100 + TargetPLABWastePct) / 100
+//                     = 2.0 * 1.1 = 2.2（默认 50% 置信度、10% PLAB 浪费）</code></div>
+
+      <p>三条各有各的道理，但第 ③ 条最容易被忽略：<strong>「要复制的字节」不能只看预测均值，还要乘 2.2 倍安全系数</strong>——其中 <code>100 / G1ConfidencePercent = 2.0</code> 是给预测误差留的余量，<code>(100 + TargetPLABWastePct) / 100 = 1.1</code> 是给 PLAB 复制时的空间浪费留的余量（第 7 章会看到 PLAB 尾部的浪费是怎么产生的）。这个系数保证了「即使预测偏低、即使 PLAB 有浪费，目标空间也装得下」，是防疏散失败的第一道保险。</p>
+
+      <p>实际求解时，G1 在最小与最大 Eden 长度之间做迭代 / 二分搜索，找出<strong>满足条件的最长 Eden</strong>（最长 = 本次暂停收到最多 = GC 间隔最长）。另外还有一个 MMU 追踪器（<code>G1MMUTracker</code>）在旁边看门：在 <code>GCPauseIntervalMillis</code>（默认约 201 ms）的滑动时间窗里，GC 总时间不能超过 <code>MaxGCPauseMillis</code>，如果 GC 太密集，会反过来收紧 Eden 长度、拉开 GC 间隔。如果堆里空闲区不够，G1 会先「吃」一点 reserve 区（最多吃一半 reserve 或最小年轻代需求）来满足 Eden，而不是一上来就缩到干瘪。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 404" role="img" aria-label="Eden 长度预测：预测停顿等于基础时间加复制时间加每区其他开销；三个条件为空间够、预测停顿不超过 MaxGCPauseMillis、预测复制字节乘安全系数 2.2 不超过空闲字节；在 5% 到 60% 堆的区间里寻找满足三条件的最大 Eden 长度，并受 MMU 时间窗约束">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">Eden 长度：三条判定挑「预算内最长的 Eden」</text>
+
+            <!-- formula panel -->
+            <rect x="30" y="42" width="840" height="72" rx="12" class="svg-panel"/>
+            <text x="46" y="66" font-size="11.4" font-weight="800" class="svg-ink">预测停顿(L) = 基础时间 + 预测复制字节(L) × 每字节复制耗时 + L × 每区其他时间</text>
+            <text x="46" y="86" font-size="9.8" class="svg-ink2">基础时间：待处理脏卡合并 / 扫描、代码根扫描、常量开销　·　预测复制字节(L) = Σ（Eden 各区存活率预测 × Region 大小）</text>
+            <text x="46" y="102" font-size="9.8" class="svg-ink2">存活率预测来自每个区所属的存活率年龄组（G1SurvRateGroup）的历史序列——越老练的区，G1 越知道它大概能活下来多少</text>
+
+            <!-- three conditions -->
+            <rect x="30" y="128" width="272" height="88" rx="10" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="44" y="150" font-size="10.8" font-weight="800" class="svg-blue">条件 ① 空间够</text>
+            <text x="44" y="170" font-size="10" class="svg-ink2">L &lt; 可用空闲区数</text>
+            <text x="44" y="188" font-size="9.2" class="svg-ink2">Eden 本身也得有地方放；</text>
+            <text x="44" y="203" font-size="9.2" class="svg-ink2">空闲不够先吃 reserve（至多一半）。</text>
+
+            <rect x="314" y="128" width="272" height="88" rx="10" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="328" y="150" font-size="10.8" font-weight="800" class="svg-teal">条件 ② 时间够</text>
+            <text x="328" y="170" font-size="10" class="svg-ink2">预测停顿(L) ≤ MaxGCPauseMillis</text>
+            <text x="328" y="188" font-size="9.2" class="svg-ink2">默认 200 ms；预测已含 0.5 个标准差</text>
+            <text x="328" y="203" font-size="9.2" class="svg-ink2">的保守垫片（第 6.2 节）。</text>
+
+            <rect x="598" y="128" width="272" height="88" rx="10" fill="#d97706" fill-opacity=".09" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="612" y="150" font-size="10.8" font-weight="800" class="svg-amber">条件 ③ 复制放得下</text>
+            <text x="612" y="170" font-size="10" class="svg-ink2">预测复制字节 × 2.2 ≤ 空闲字节</text>
+            <text x="610" y="188" font-size="8.8" class="svg-ink2">安全系数 = (100/置信度) × (100+PLAB浪费%)/100</text>
+            <text x="610" y="203" font-size="8.8" class="svg-ink2">= 2.0 × 1.1 = 2.2：防预测偏低 + PLAB 尾部浪费。</text>
+
+            <!-- search range -->
+            <rect x="30" y="232" width="840" height="102" rx="12" class="svg-panel"/>
+            <text x="46" y="256" font-size="10.8" font-weight="800" class="svg-ink">在合法区间里找「满足三条的最大 L」</text>
+            <rect x="60" y="272" width="780" height="20" rx="6" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".4"/>
+            <rect x="60" y="272" width="210" height="20" rx="6" fill="#2563eb" fill-opacity=".32"/>
+            <rect x="270" y="272" width="360" height="20" rx="0" fill="#0d9488" fill-opacity=".32"/>
+            <line x1="630" y1="264" x2="630" y2="300" stroke="#d97706" stroke-width="2.4"/>
+            <text x="60" y="310" font-size="9.4" class="svg-ink2">下限：G1NewSizePercent=5% × 堆（且满足最小进展）</text>
+            <text x="450" y="310" text-anchor="middle" font-size="9.4" class="svg-teal">绿色区间：三条都满足的候选 Eden 长度</text>
+            <text x="630" y="310" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-amber">取最大可行 L</text>
+            <text x="840" y="310" text-anchor="end" font-size="9.4" class="svg-ink2">上限：G1MaxNewSizePercent=60% × 堆</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="348" width="840" height="44" rx="10" class="svg-panel"/>
+            <text x="46" y="366" font-size="10.2" class="svg-ink2">MMU 看门：G1MMUTracker 在 GCPauseIntervalMillis（默认约 201 ms）窗口里限制 GC 总时间 ≤ MaxGCPauseMillis，GC 太密会反手收紧 Eden。</text>
+            <text x="46" y="383" font-size="10.2" class="svg-ink2">副作用提示：手动设 -Xmn / -XX:NewSize 会把 Eden 钉死，等于废掉这套预测——调 G1 时通常不该同时写死年轻代大小。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-3</span>
+          <span>Eden 长度的判定与求解：预测停顿不进预算、复制量乘 2.2 安全系数仍放得下、空间与 MMU 窗口都允许，才取区间内最大的 Eden。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.4 ============ -->
+      <h2 id="s6-4"><span class="h-num">6.4</span><span class="h-text">IHOP：什么时候启动下一轮并发标记</span></h2>
+
+      <p>Eden 决定「每次 Young GC 收多少」，而「什么时候开始一轮并发标记」由另一个阈值控制——<strong>IHOP（Initiating Heap Occupancy，触发堆占用阈值）</strong>。触发检测发生在分配路径和 Young GC 决策里：当<strong>老年代 + Humongous 的已用字节 + 本次分配请求量</strong>超过阈值时，下一次 Young GC 就升级为 <code>Concurrent Start</code>，点火启动并发标记（第 5 章）。</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">静态 IHOP（关闭自适应时）</span>
+          <h4>固定百分比：InitiatingHeapOccupancyPercent = 45%</h4>
+          <p><code>-XX:InitiatingHeapOccupancyPercent</code> 默认 45，含义是「整个堆的已用占比达到 45% 就开始并发标记」。简单粗暴，但 45% 是拍脑袋值：晋升慢的服务一直被过早触发（白做标记浪费 CPU），晋升快的服务又可能标到一半就满了。可以用 <code>-XX:-G1UseAdaptiveIHOP</code> 回到这种静态模式。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">自适应 IHOP（默认开启）</span>
+          <h4>倒推：在「写满之前」留够标记时间</h4>
+          <p><code>G1UseAdaptiveIHOP</code> 默认 true。思路：先算出老年代最多能涨到哪（目标阈值，默认 85% 堆），再减去「预测标记期间会新增的占用」，剩下的就是「应该在水位涨到多少时开始标记」。样本不足 <code>G1AdaptiveIHOPNumInitialSamples</code>（默认 3，实验参数）时退回初始 45%。</p>
+        </div>
+      </div>
+
+      <div class="codeblock"><code>// 自适应 IHOP 的两个式子（简化自 JDK 25 G1IHOPControl / G1AdaptiveIHOPControl）
+actual_target_threshold = min( 最大堆 × (100 − G1ReservePercent − G1HeapWastePercent) / 100,
+                              目标容量 × (100 − G1HeapWastePercent) / 100 )
+                       // 默认 ≈ 最大堆 × 85%（留 10% 疏散余量 + 5% 浪费空间）
+
+预测标记期间新增占用 = 预测标记时长 × 预测老年代晋升速率
+                    + 最近一次不受限的年轻代大小（保守估计的年轻代缓冲）
+
+触发阈值 = actual_target_threshold − 预测标记期间新增占用    // 结果小于 0 则取 0</code></div>
+
+      <p>两个极端场景一对比就懂它为什么比 45% 聪明：</p>
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong>老年代增长慢、标记又很快</strong>：预测「标记期间新增占用」很小 → 阈值被推到很高（比如 75% 甚至更高）→ 更晚才开始标记，少做无用的并发标记，省 CPU。</li>
+        <li><strong>老年代增长很快、标记很慢</strong>：预测占用很大 → 阈值被压低（比如 35%）→ 更早启动标记，给并发标记留足时间，避免「还没标完老年代就满了」导致疏散失败或 Full GC。</li>
       </ul>
+
+      <p>这里也解释了 <code>G1ReservePercent</code>（默认 10%）的真实作用：它让 G1 的「可分配上限」停在 85% 附近，给疏散阶段留出空闲 Region 作为 to-space，降低「晋升失败」概率；同时 <code>G1HeapWastePercent</code>（5%）作为「不值得收」的容忍度参与阈值计算。两者一起构成自适应 IHOP 公式里的 85%。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 404" role="img" aria-label="自适应 IHOP 原理：堆容量条 0 到 100%，其中 85% 以上是 10% 疏散余量与 5% 浪费空间，可用上限 85%；在可用区内，阈值等于目标阈值减去预测标记期间新增占用（预测标记时长乘预测晋升速率加年轻代缓冲）；初始 IHOP 45% 在样本不足时使用；晋升慢标记快时阈值更高更晚标，晋升快标记慢时阈值更低更早标">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">自适应 IHOP：从「85% 上限」往回倒推开始标记的水位线</text>
+
+            <!-- heap bar 0..100% => x 50..850 (8px per %) -->
+            <text x="50" y="58" font-size="10" class="svg-muted">堆容量 0% → 100%（例：max heap 16 GB）</text>
+            <rect x="50" y="68" width="680" height="46" rx="6" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".45"/>
+            <rect x="730" y="68" width="80" height="46" rx="0" fill="#d97706" fill-opacity=".16" stroke="#d97706" stroke-opacity=".55"/>
+            <rect x="810" y="68" width="40" height="46" rx="5" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8" stroke-opacity=".55"/>
+
+            <!-- predicted growth region inside usable -->
+            <rect x="482" y="68" width="248" height="46" rx="0" fill="#7c3aed" fill-opacity=".16" stroke="#7c3aed" stroke-opacity=".55"/>
+            <line x1="482" y1="58" x2="482" y2="124" stroke="#7c3aed" stroke-width="2.4"/>
+            <line x1="730" y1="58" x2="730" y2="124" stroke="#7c3aed" stroke-width="2" stroke-dasharray="4 3"/>
+
+            <text x="730" y="58" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-amber">85% 可用上限</text>
+            <text x="770" y="88" text-anchor="middle" font-size="8.8" class="svg-ink2">疏散余量</text>
+            <text x="770" y="101" text-anchor="middle" font-size="8.8" class="svg-ink2">10%</text>
+            <text x="830" y="88" text-anchor="middle" font-size="8.8" class="svg-ink2">浪费</text>
+            <text x="830" y="101" text-anchor="middle" font-size="8.8" class="svg-ink2">5%</text>
+
+            <text x="606" y="88" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-violet">预测标记期间新增占用</text>
+            <text x="606" y="103" text-anchor="middle" font-size="8.6" class="svg-ink2">标记时长 × 晋升速率 + 年轻代缓冲</text>
+
+            <text x="488" y="140" text-anchor="start" font-size="9.4" font-weight="700" class="svg-violet">← 自适应阈值（示例 54%）= 85% − 预测新增占用</text>
+            <text x="398" y="140" text-anchor="end" font-size="9.4" class="svg-muted">↑ 初始 IHOP 45%</text>
+            <line x1="410" y1="118" x2="410" y2="128" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="3 3"/>
+
+            <!-- formula panel -->
+            <rect x="30" y="152" width="840" height="106" rx="12" class="svg-panel"/>
+            <text x="46" y="174" font-size="10.8" font-weight="800" class="svg-ink">阈值 = actual_target_threshold −（预测标记时长 × 预测老年代晋升速率 + 最近一次不受限年轻代大小）</text>
+            <text x="46" y="196" font-size="9.8" class="svg-ink2">· actual_target_threshold = min(最大堆 × 85%, 当前目标容量 × 95%)，由 G1ReservePercent=10 与 G1HeapWastePercent=5 决定</text>
+            <text x="46" y="214" font-size="9.8" class="svg-ink2">· 预测值来自第 6.2 节的衰减样本：标记耗时序列 × 老年代分配速率序列，同样加标准差保守垫片</text>
+            <text x="46" y="232" font-size="9.8" class="svg-ink2">· 样本不足 G1AdaptiveIHOPNumInitialSamples（默认 3）时，退回 InitiatingHeapOccupancyPercent=45% 的初始线</text>
+            <text x="46" y="250" font-size="9.8" class="svg-ink2">· 触发时机：分配请求 / Young GC 决策时检查「老年代+Humongous 已用 + 本次分配 &gt; 阈值」→ 下一次 Young GC 变成 Concurrent Start</text>
+
+            <!-- scenarios -->
+            <rect x="30" y="272" width="410" height="76" rx="10" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="44" y="294" font-size="10.4" font-weight="800" class="svg-teal">场景 A · 晋升慢、标记快</text>
+            <text x="44" y="312" font-size="9.4" class="svg-ink2">预测占用小 → 阈值被推高（如 75%）→ 更晚启动标记，</text>
+            <text x="44" y="328" font-size="9.4" class="svg-ink2">少做几轮无用的并发标记，把 CPU 留给业务。</text>
+
+            <rect x="460" y="272" width="410" height="76" rx="10" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".5"/>
+            <text x="474" y="294" font-size="10.4" font-weight="800" class="svg-red">场景 B · 晋升快、标记慢</text>
+            <text x="474" y="312" font-size="9.4" class="svg-ink2">预测占用大 → 阈值被压低（如 35%）→ 更早启动标记，</text>
+            <text x="474" y="328" font-size="9.4" class="svg-ink2">给并发标记留足时间，避免标到一半老年代就满了。</text>
+
+            <text x="46" y="382" font-size="10" class="svg-muted">注：标记期间业务线程照常晋升对象（TAMS 以上默认活，但内存照占）；阈值算的就是这段「边标边涨」的空间。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-4</span>
+          <span>自适应 IHOP 的推导：堆顶 15% 是余量与浪费红线，从 85% 往回减去「预测标记期间的新增占用」得到阈值；初始 45% 只是样本不足时的退路。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.5 ============ -->
+      <h2 id="s6-5"><span class="h-num">6.5</span><span class="h-text">老年代候选与 Mixed GC：把「最划算」的区挑进收集集</span></h2>
+
+      <p>并发标记结束后，老年代里哪些区有资格被 Mixed GC 回收？第 5 章已经说了 Remark 里会挑出候选（存活字节 &lt; 85% × Region、RSet 已跟踪、非当前 old 分配区）。这一节讲清「候选怎么排序、怎么裁剪、每轮 Mixed 选多少」。</p>
+
+      <h3>排序：按 GC 效率，而不是按垃圾最多</h3>
+
+      <p>G1 给每个候选 Old 区算一个 <strong>GC 效率</strong>：</p>
+
+      <div class="callout key">
+        <span class="c-label">GC 效率公式（简化自 G1Policy::predict_gc_efficiency）</span>
+        <p><strong>GC 效率 = 可回收字节 ÷ 预测回收耗时</strong>。预测回收耗时 = 合并 / 扫描指向该区的 RSet 卡片的耗时（用该区的「入向引用数 / 来源卡数」预测）+ 复制存活对象的耗时（存活字节 × 每字节复制成本）+ 每区其他固定开销。也就是说：<strong>垃圾多、来源卡少、活对象少的区排前面</strong>；哪怕另一个区垃圾绝对量更多，只要它 RSet 巨大、活对象多，排队就会靠后。</p>
+      </div>
+
+      <h3>预剪枝：允许「不收」5% 的垃圾</h3>
+
+      <p>排序之后，G1 会把效率最低的那一端<strong>直接砍掉一部分</strong>，条件有两个：砍掉的区累计「可回收字节」不能超过 <code>G1HeapWastePercent</code>（默认 5%）× 堆容量；同时至少要留下 <code>ceil(候选总数 ÷ max(G1MixedGCCountTarget, 1))</code> 个候选区（默认除以 8），保证只要有候选，后续最多 8 轮左右 Mixed GC 就能把候选基本过一遍。换句话说：<strong>宁可少收一点垃圾，也不为效率太低的区花昂贵的停顿</strong>；浪费换时间。</p>
+
+      <h3>每轮 Mixed 选多少：在预算里打包「收集组」</h3>
+
+      <ul>
+        <li><strong>候选上限：</strong>每轮 Mixed CSet 里的 Old 区数量有上限 <code>ceil(当前已提交 Region 数 × G1OldCSetRegionThresholdPercent(10%) / 100)</code>，防止一轮塞进太多老区把停顿拉爆。</li>
+        <li><strong>保底下限：</strong>每次 Mixed GC 至少选 <code>ceil(最初候选数 ÷ G1MixedGCCountTarget(8))</code> 个 Old 区，保证回收进度不会停滞。</li>
+        <li><strong>按收集组打包（JDK 25 实现）：</strong>候选 Old 区不是逐个挑，而是按「收集组（collection group）」组织——默认每组最多 <code>G1OldCSetGroupSize=5</code> 个 Old 区（标记后第一组按 <code>G1MixedGCCountTarget</code> 计算、可以更大，以凑够保底区数）。<strong>同组所有区共用一份 RSet 卡集合</strong>，省内存、也省掉组内跨区引用的记账；组是一个整体，要么一起进 CSet，要么都不进。</li>
+        <li><strong>按预算装填：</strong>从效率最高的组开始，用第 6.2 节的耗时预测累加，直到下一组会超出停顿预算（剩余时间）或达到 Old 区上限为止；如果预算还有余，会再放一些「可选组」——时间允许就顺带疏散，不够就留给后面（可中止 Mixed 的翻版），不硬撑超目标。</li>
+        <li><strong>阶段何时结束：</strong>候选被消耗得差不多，或剩余可回收量低于浪费阈值（5% 堆），或达到本轮目标 → 回到 Young-only；等 IHOP 再次触发下一轮标记。</li>
+      </ul>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>参数</th><th>默认值</th><th>作用</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>MaxGCPauseMillis</code></td><td>200</td><td>停顿软目标；Eden 与 Mixed 选量的上限依据</td></tr>
+            <tr><td><code>G1NewSizePercent</code> / <code>G1MaxNewSizePercent</code></td><td>5 / 60</td><td>年轻代占堆比例的下限 / 上限（实验参数）</td></tr>
+            <tr><td><code>G1ReservePercent</code></td><td>10</td><td>为疏散留的堆余量；参与自适应 IHOP 的 85% 上限</td></tr>
+            <tr><td><code>G1MixedGCLiveThresholdPercent</code></td><td>85</td><td>Old 区存活字节低于 Region 的该比例才可作为候选</td></tr>
+            <tr><td><code>G1HeapWastePercent</code></td><td>5</td><td>可容忍「不收」的垃圾占堆比例；候选预剪枝与 Mixed 结束判据</td></tr>
+            <tr><td><code>G1MixedGCCountTarget</code></td><td>8</td><td>一轮标记后目标用多少次 Mixed GC 消化候选；决定保底每轮旧区数</td></tr>
+            <tr><td><code>G1OldCSetRegionThresholdPercent</code></td><td>10</td><td>每轮 Mixed 可加入的 Old 区数上限（占已提交 Region 数比例）</td></tr>
+            <tr><td><code>G1OldCSetGroupSize</code></td><td>5</td><td>JDK 25：每个收集组最多含几个 Old 区（同组共用一份 RSet）</td></tr>
+            <tr><td><code>G1ConfidencePercent</code></td><td>50</td><td>预测置信度；越低预测越保守（安全垫 0.5 → 更大）</td></tr>
+            <tr><td><code>InitiatingHeapOccupancyPercent</code> / <code>G1UseAdaptiveIHOP</code> / <code>G1AdaptiveIHOPNumInitialSamples</code></td><td>45 / true / 3</td><td>IHOP 初始线与自适应开关、启动样本数</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 414" role="img" aria-label="老年代候选到 Mixed 收集集的选择流水线：标记后的 Old 区经候选过滤（RSet 已跟踪、非当前分配区、存活低于 85% Region）、按 GC 效率排序、按 5% 堆浪费阈值剪枝、打包成最多 5 个区且共享 RSet 的收集组、每轮 Mixed GC 在停顿预算内按效率取组并保证保底区数，最终进入 CSet 疏散回收">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">老年代候选 → Mixed 收集集：过滤、排序、剪枝、打包、按预算装填</text>
+
+            <!-- row 1 -->
+            <rect x="32" y="56" width="150" height="76" rx="10" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="107" y="82" text-anchor="middle" font-size="10.4" font-weight="800" class="svg-ink">标记后的 Old 区</text>
+            <text x="107" y="100" text-anchor="middle" font-size="9.2" class="svg-ink2">Remark 统计出每区</text>
+            <text x="107" y="114" text-anchor="middle" font-size="9.2" class="svg-ink2">live_bytes 与 RSet 状态</text>
+
+            <line x1="182" y1="94" x2="200" y2="94" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="204,94 196,89 196,99" fill="#7c3aed"/>
+
+            <rect x="208" y="56" width="246" height="76" rx="10" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="222" y="78" font-size="10.4" font-weight="800" class="svg-violet">① 候选过滤</text>
+            <text x="222" y="96" font-size="9.2" class="svg-ink2">· RSet 已跟踪 / 已重建</text>
+            <text x="222" y="110" font-size="9.2" class="svg-ink2">· 不是当前 old 分配区</text>
+            <text x="222" y="124" font-size="9.2" class="svg-ink2">· live_bytes &lt; 85% × Region</text>
+
+            <line x1="454" y1="94" x2="472" y2="94" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="476,94 468,89 468,99" fill="#7c3aed"/>
+
+            <rect x="480" y="56" width="182" height="76" rx="10" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="494" y="78" font-size="10.4" font-weight="800" class="svg-blue">② 按 GC 效率排序</text>
+            <text x="494" y="96" font-size="9.2" class="svg-ink2">效率 = 可回收字节 ÷</text>
+            <text x="494" y="110" font-size="9.2" class="svg-ink2">预测回收耗时</text>
+            <text x="494" y="124" font-size="8.8" class="svg-muted">（RSet 合并扫描 + 复制 + 固定开销）</text>
+
+            <line x1="662" y1="94" x2="680" y2="94" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="684,94 676,89 676,99" fill="#2563eb"/>
+
+            <rect x="688" y="56" width="182" height="76" rx="10" fill="#d97706" fill-opacity=".09" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="702" y="78" font-size="10.4" font-weight="800" class="svg-amber">③ 5% 浪费预剪枝</text>
+            <text x="702" y="96" font-size="9.2" class="svg-ink2">从效率最低端砍掉，直到</text>
+            <text x="702" y="110" font-size="9.2" class="svg-ink2">累计可回收 ≤ 5% × 堆</text>
+            <text x="702" y="124" font-size="9.2" class="svg-ink2">至少留 ceil(候选数 / 8) 个</text>
+
+            <!-- row 2 (right to left) -->
+            <line x1="779" y1="132" x2="779" y2="188" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="779,192 774,183 784,183" fill="#0d9488"/>
+
+            <rect x="510" y="196" width="360" height="82" rx="10" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="524" y="218" font-size="10.4" font-weight="800" class="svg-teal">④ 打包成收集组（JDK 25）</text>
+            <text x="524" y="236" font-size="9.2" class="svg-ink2">· 每组 ≤ G1OldCSetGroupSize=5 个 Old 区</text>
+            <text x="524" y="250" font-size="9.2" class="svg-ink2">· 同组共用一份 RSet 卡集合，组内互引不记账</text>
+            <text x="524" y="264" font-size="9.2" class="svg-ink2">· 首组可更大，按目标凑够保底区数；整组同进同出</text>
+
+            <line x1="510" y1="236" x2="492" y2="236" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="488,236 496,231 496,241" fill="#0d9488"/>
+
+            <rect x="222" y="196" width="258" height="82" rx="10" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="236" y="218" font-size="10.4" font-weight="800" class="svg-violet">⑤ 每轮 Mixed 按预算装填</text>
+            <text x="236" y="236" font-size="9.2" class="svg-ink2">· 保底：≥ ceil(初始候选数 ÷ G1MixedGCCountTarget=8)</text>
+            <text x="236" y="250" font-size="9.2" class="svg-ink2">· 上限：10% × 已提交区数（参数见下方表格）</text>
+            <text x="236" y="264" font-size="9.2" class="svg-ink2">· 从高效组起累加预测耗时 ≤ 剩余预算；余力可加可选组</text>
+
+            <line x1="222" y1="236" x2="204" y2="236" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="200,236 208,231 208,241" fill="#7c3aed"/>
+
+            <rect x="32" y="196" width="160" height="82" rx="10" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="112" y="222" text-anchor="middle" font-size="10.4" font-weight="800" class="svg-blue">⑥ 进入 CSet</text>
+            <text x="112" y="240" text-anchor="middle" font-size="9.2" class="svg-ink2">与年轻代一起被疏散</text>
+            <text x="112" y="256" text-anchor="middle" font-size="9.2" class="svg-ink2">活对象搬走 → 整区回 Free</text>
+            <text x="112" y="271" text-anchor="middle" font-size="8.8" class="svg-muted">（第 7 章）</text>
+
+            <!-- bottom panel -->
+            <rect x="30" y="296" width="840" height="92" rx="12" class="svg-panel"/>
+            <text x="46" y="318" font-size="10.2" class="svg-ink2">· 为什么按「可回收字节 ÷ 预测耗时」而不是纯垃圾量？同为 10 MB 垃圾，来源卡少、活对象少的区扫得少、复制得少，</text>
+            <text x="46" y="334" font-size="10.2" class="svg-ink2">  同样的停顿预算里能多收几个区——效率优先让每毫秒停顿的回收收益最大化。</text>
+            <text x="46" y="356" font-size="10.2" class="svg-ink2">· 剪掉或这轮装不下的候选 Old 区留着，进入下一轮 Mixed；若剩余可回收低于 5% 堆，Mixed 阶段结束回到 Young-only。</text>
+            <text x="46" y="372" font-size="10.2" class="svg-ink2">· 参数对应的开关与默认值见上方表格；大多为实验 / 可调参数，不建议在不看日志的情况下随意改动（第 10 章）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 6-5</span>
+          <span>老年代候选的完整流水线：85% 存活门槛过滤 → GC 效率排序 → 5% 浪费剪枝 → 收集组打包 → 预算内装填，最后与年轻代一起进 CSet。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 6.6 ============ -->
+      <h2 id="s6-6"><span class="h-num">6.6</span><span class="h-text">预测失准的时候：为什么「预算 200ms」偶尔会被打脸</span></h2>
+
+      <p>理解了模型就知道它什么时候会失灵。下面这些场景，日志里经常能看到暂停「超出目标」：</p>
+
+      <ul>
+        <li><strong>负载 / 对象图突变：</strong>刚启动、刚扩容、大促流量进来或某类缓存突然爆发——过去十轮的样本不代表这一轮。衰减平均会几轮后追上，但最初一两次可能超。</li>
+        <li><strong>存活率预测偏低：</strong>Eden 里的区历史存活率很低，本轮突然大量对象活下来 → 实际复制量远超预测 → 复制时间和目标空间都不够，重则触发疏散失败（第 7 章）。</li>
+        <li><strong>RSet / 脏卡暴涨：</strong>基础时间里「合并扫描卡」的占比被低估，或者并发细化没跟上，暂停里现场处理的卡变多。</li>
+        <li><strong>CPU 竞争 / 容器配额：</strong>GC 线程抢不到 CPU 时，同样的字节复制耗时会变长，而样本是按「过去的 CPU 供给」学的。</li>
+        <li><strong>特殊暂停不在预测范围内：</strong>Concurrent Start（借道 Young GC 并启动标记）、Remark、Cleanup、Full GC 都有各自的开销与影响因素，并不都用这 200 ms 的疏散预算模型。</li>
+      </ul>
+
+      <p>排查时打开 <code>-Xlog:gc+ergo=debug</code>（以及 <code>gc+ergo+cset</code>、<code>gc+ihop</code>）能看到 G1 每次的预测值与决策依据——不是靠猜（第 8、10 章会结合真实日志讲）。这里先记住一个结论：<strong>预测模型是「基于最近历史的保守估计」，不是保证</strong>；看到偶尔超目标先看是不是上述突变，再决定要不要调参数或排查代码。</p>
+
+      <!-- ============ 6.7 ============ -->
+      <h2 id="s6-7"><span class="h-num">6.7</span><span class="h-text">小结与判断力</span></h2>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>看到「G1 停顿没到 200ms 以下，是不是没调好」</strong>：先分清软目标与硬保证；再看超目标的是疏散暂停还是 Remark / Cleanup / Full GC；最后看 <code>gc+ergo=debug</code> 里预测与实际差在哪。</li>
+          <li><strong>看到有人把 <code>-Xmn</code> / <code>-XX:NewSize</code> 和 <code>-XX:MaxGCPauseMillis</code> 一起配</strong>：提醒他固定年轻代会架空 Eden 预测模型；G1 调优通常不写死年轻代，把预算留给模型。</li>
+          <li><strong>看到老年代回收很慢或 Mixed GC 只收一点点</strong>：查候选是不是被 85% 存活门槛挡掉、是不是被 5% 浪费阈值剪掉、还是每轮 Old 区被 10% 上限 / 预算卡住——这是「效率优先、分批回收」的正常取舍。</li>
+        </ul>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>MaxGCPauseMillis 是软目标：</strong>默认 200 ms（G1 未显式指定时设）；GCPauseIntervalMillis 默认 = 200 + 1 = 201 ms 构成 MMU 窗口；与 GCTimeRatio=12（GC 约 ≤ 7.7%）、G1ReservePercent=10%、G1HeapWastePercent=5% 三条线共同约束决策。</li>
+          <li><strong>预测模型：</strong>G1Analytics 用容量 10、α=0.3 的衰减序列记录各类成本（复制每字节耗时、卡扫描/合并、每区开销、晋升速率、标记时长等）；G1Predictions 预测 = davg + ((100 − G1ConfidencePercent)/100) × dsd，默认置信度 50 → 均值 + 0.5σ；样本 &lt; 5 时 dsd 用 均值×(5−n)/2；每次 GC 后回填实测。</li>
+          <li><strong>Eden 长度：</strong>在 5%–60% 堆（G1NewSizePercent / G1MaxNewSizePercent）内找满足 <code>will_fit</code> 三条件的最大 L：① L &lt; 可用空闲区数；② 预测停顿 = base + 复制字节×每字节耗时 + L×每区其他 ≤ 200ms；③ 预测复制字节 × 2.2（(100/置信度)×(100+PLAB浪费%)/100）≤ 空闲字节；MMU 窗口防 GC 过密；空闲不足先吃 reserve（至多一半）。</li>
+          <li><strong>IHOP：</strong>老年代 + Humongous 已用 + 本次分配 &gt; 阈值 → 下次 Young GC 变 Concurrent Start。自适应阈值 = actual_target_threshold（默认 min(最大堆×85%, 目标容量×95%)）−（预测标记时长 × 预测晋升速率 + 最近不受限年轻代大小）；样本不足 3 次退回初始 45%（InitiatingHeapOccupancyPercent）。</li>
+          <li><strong>Mixed 候选与选择：</strong>候选 = 存活字节 &lt; 85% × Region 且 RSet 可跟踪的 Old 区；按 GC 效率（可回收字节 ÷ 预测耗时：RSet 扫描 + 复制 + 固定开销）排序；按 G1HeapWastePercent=5% 堆容量从低效端剪枝，保底 ceil(候选/8)；JDK 25 按收集组打包（≤ G1OldCSetGroupSize=5 区/组，同组共用 RSet，首组可更大）；每轮选量保底 ceil(初始候选/G1MixedGCCountTarget=8)、上限 G1OldCSetRegionThresholdPercent=10% × 区数，按预算装填，余力加可选组；剩余可回收 &lt; 5% 堆则回 Young-only。</li>
+        </ol>
+      </section>
+
+      <h2 id="s6-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么 G1 的 Eden 预测里，复制字节要乘一个约 2.2 的安全系数？这两个因子分别防什么？</summary>
+          <div class="answer">
+            <p>安全系数 = <code>(100 / G1ConfidencePercent) × (100 + TargetPLABWastePct) / 100</code>，默认 <code>2.0 × 1.1 = 2.2</code>。<strong>2.0</strong> 来自置信度 50%：预测值本身已经是均值加半个标准差，再乘 100/置信度 = 2 倍，是给「预测可能偏低、实际存活比均值高」留的误差余量，配合条件 ③「期望复制字节 ≤ 空闲字节」避免复制到一半没地方放（疏散失败）。<strong>1.1</strong> 来自 TargetPLABWastePct=10%：疏散复制时每个 GC 线程用 PLAB（第 7 章）批量申请空间，PLAB 尾部会有未用完的浪费，需要多预留 10% 的空间。两个因子合起来保证「即使预测不准、即使 PLAB 浪费，目标空间仍装得下」。</p>
+          </div>
+        </details>
+        <details>
+          <summary>某服务老年代晋升很快、并发标记耗时也不短，但 <code>InitiatingHeapOccupancyPercent</code> 保持默认 45% 也没出问题。开启自适应 IHOP 后阈值反而可能降到 40% 以下，为什么？</summary>
+          <div class="answer">
+            <p>自适应 IHOP 的目标是「在可占用上限（默认 85%）之前标完」。它用衰减样本预测：标记期间老年代还会新增「预测标记时长 × 预测老年代分配速率 + 年轻代缓冲」的占用。晋升快（分配速率高）+ 标记慢（时长长）→ 这个新增占用很大 → 从 85% 往回倒推的阈值就会被压得比 45% 更低（例如 35%–40%），让并发标记更早启动，给边标边涨留出足够空间，避免标记还没结束老年代就逼近上限而触发疏散失败或 Full GC。相反，如果晋升慢、标记快，预测占用小，阈值会被推高到 45% 以上，更晚标记、省掉无用的并发标记 CPU。</p>
+          </div>
+        </details>
+        <details>
+          <summary>老年代有两个候选区：A 可回收 60 MB、入向引用很多（RSet 条目上万），B 可回收 30 MB、几乎没人引用它。G1 会优先收哪个？这体现了什么取舍？</summary>
+          <div class="answer">
+            <p>大概率优先收 <strong>B</strong>。G1 按「GC 效率 = 可回收字节 ÷ 预测回收耗时」排序：A 虽然垃圾绝对量更大，但它的来源卡很多，回收前要合并扫描大量 RSet 卡，预测耗时很高；B 垃圾少一些但几乎无需扫卡、复制量也小，单位停顿时间的回收收益（效率）更高。这体现了 G1 的核心取舍：<strong>不是按垃圾总量贪心，而是按「每毫秒暂停预算换回多少空间」来挑区</strong>；而且剪枝允许放弃 ≤ 5% 堆容量的低效垃圾（G1HeapWastePercent），换更短、更可控的停顿。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +701,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 6 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 2 篇 · 第 6 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 

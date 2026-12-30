@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 4 章 记忆集与写屏障：跨 Region 引用怎么被记住 · G1 知识梳理</title>
-<meta name="description" content="第 4 章（编写中）：卡表、脏卡、Refine 线程与 RSet 如何记录「谁引用了我」；写前屏障与写后屏障的伪代码；JDK 24 晚屏障扩展（JEP 475）改了什么。">
+<meta name="description" content="第 4 章：卡表、脏卡与并发细化线程如何把跨 Region 引用翻译进 RSet；写前屏障（SATB）与写后屏障（卡标记）的伪代码；RSet 的容器粗化链（InlinePtr / ArrayOfCards / Howl / Full）；JDK 24 晚屏障扩展（JEP 475）改了什么。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,722 @@
     <header class="chapter-head">
       <div class="eyebrow">第 2 篇 · 原理</div>
       <h1>第 4 章　记忆集与写屏障：跨 Region 引用怎么被记住</h1>
-      <p class="lead">卡表、脏卡、Refine 线程与 RSet 如何记录「谁引用了我」；写前屏障与写后屏障的伪代码；JDK 24 晚屏障扩展（JEP 475）改了什么。</p>
+      <p class="lead">
+        上一章把堆切成了一堆 Region。可回收一旦只收「一部分区」，立刻冒出一个难题：区外那些指向区内的引用，怎么找出来？
+        总不可能每次都把整个堆扫一遍。这一章拆开 G1 的记账系统——<strong>写屏障</strong>负责什么时候记，<strong>卡表</strong>负责哪张卡脏了，<strong>记忆集（RSet）</strong>负责按目标 Region 归档来源卡。
+        这三个词贯穿后面所有章节，务必在这一章打牢。
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 4 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：进阶</span>
+        <span class="chip">约 22 分钟</span>
+        <span class="chip">前置：第 3 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
-      </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <!-- ============ 4.1 ============ -->
+      <h2 id="s4-1"><span class="h-num">4.1</span><span class="h-text">只回收一部分堆，怎么找「区外指向区内」的引用？</span></h2>
+
+      <p>假设这一次 GC 的收集集（CSet）只包含 20 个 Region。G1 要把这 20 个区里的存活对象复制到新区，然后<strong>把所有指向它们的引用改成新地址</strong>。引用可能来自两个地方：</p>
+
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong>根</strong>（线程栈、静态字段、JNI 句柄等）——暂停时直接扫描根就行，代价可控。</li>
+        <li><strong>堆里其它没有被回收的 Region</strong>——它们随时可能偷偷藏着一两条指向 CSet 的引用。逐区扫描整个堆？那和 Full GC 没区别了。</li>
       </ul>
+
+      <p>关键在于：<strong>没有写过的引用不可能凭空出现</strong>。只要一个对象里的引用从「指向别处」变成「指向 CSet 里的对象」，就必然发生过一次引用赋值。于是 G1 用三板斧解决：</p>
+
+      <div class="grid-3">
+        <div class="mini-card">
+          <span class="card-k">第一板斧 · 写屏障</span>
+          <h4>改引用时顺手通知 GC</h4>
+          <p>在「写对象字段 / 写数组元素」的前后插入一小段代码：把被弄脏的区域记下来。它回答<strong>「什么时候记账」</strong>。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">第二板斧 · 卡表</span>
+          <h4>以 512 字节为单位记「脏」</h4>
+          <p>堆像格子本一样按 512 字节切成一张张<strong>卡（Card）</strong>，卡表每卡 1 字节。写屏障把被改字段所在的卡标成 dirty。它回答<strong>「哪张卡变脏了」</strong>，但还不区分目标是谁。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">第三板斧 · 记忆集 RSet</span>
+          <h4>每个区一本「谁引用我」的账本</h4>
+          <p>细化线程扫描脏卡里的对象，把「可能指向某目标 Region 的源卡」记进目标区的 RSet。回收某区时只翻它的账本，<strong>只扫账本里的卡</strong>。它回答<strong>「谁可能引用我」</strong>。</p>
+        </div>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 424" role="img" aria-label="三角色总览：堆被切成许多 Region，其中只有少数进入收集集；源区 S1、S2、S3 中各有对象引用目标 Region R。S2 内一张 512 字节的卡被写脏，写屏障在卡表里把它标成 dirty；细化后把源卡记入 R 的 RSet，回收 R 时只扫描 RSet 里的这些源卡">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">只回收一小部分 Region 时：写屏障 + 卡表 + RSet 如何协作</text>
+
+            <!-- left panel: heap grid -->
+            <rect x="30" y="42" width="510" height="300" rx="12" class="svg-panel"/>
+            <text x="46" y="66" font-size="11.8" font-weight="800" class="svg-ink">① 堆：大量 Region，本轮只回收其中一小部分（CSet）</text>
+
+            <!-- empty grid 8 x 4 -->
+            <g fill="none" stroke="#94a3b8" stroke-opacity=".35">
+              <rect x="48" y="84" width="44" height="32" rx="5"/><rect x="100" y="84" width="44" height="32" rx="5"/><rect x="152" y="84" width="44" height="32" rx="5"/><rect x="204" y="84" width="44" height="32" rx="5"/><rect x="256" y="84" width="44" height="32" rx="5"/><rect x="308" y="84" width="44" height="32" rx="5"/><rect x="360" y="84" width="44" height="32" rx="5"/><rect x="412" y="84" width="44" height="32" rx="5"/>
+              <rect x="48" y="124" width="44" height="32" rx="5"/><rect x="100" y="124" width="44" height="32" rx="5"/><rect x="152" y="124" width="44" height="32" rx="5"/><rect x="204" y="124" width="44" height="32" rx="5"/><rect x="256" y="124" width="44" height="32" rx="5"/><rect x="360" y="124" width="44" height="32" rx="5"/><rect x="412" y="124" width="44" height="32" rx="5"/>
+              <rect x="48" y="164" width="44" height="32" rx="5"/><rect x="100" y="164" width="44" height="32" rx="5"/><rect x="152" y="164" width="44" height="32" rx="5"/><rect x="256" y="164" width="44" height="32" rx="5"/><rect x="308" y="164" width="44" height="32" rx="5"/><rect x="360" y="164" width="44" height="32" rx="5"/><rect x="412" y="164" width="44" height="32" rx="5"/>
+              <rect x="48" y="204" width="44" height="32" rx="5"/><rect x="100" y="204" width="44" height="32" rx="5"/><rect x="152" y="204" width="44" height="32" rx="5"/><rect x="204" y="204" width="44" height="32" rx="5"/><rect x="256" y="204" width="44" height="32" rx="5"/><rect x="308" y="204" width="44" height="32" rx="5"/><rect x="360" y="204" width="44" height="32" rx="5"/><rect x="412" y="204" width="44" height="32" rx="5"/>
+            </g>
+
+            <!-- highlighted regions -->
+            <rect x="100" y="84" width="44" height="32" rx="5" fill="#2563eb" fill-opacity=".20" stroke="#2563eb" stroke-opacity=".6"/>
+            <text x="122" y="104" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-blue">S1</text>
+            <rect x="204" y="164" width="44" height="32" rx="5" fill="#2563eb" fill-opacity=".20" stroke="#2563eb" stroke-opacity=".6"/>
+            <text x="226" y="184" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-blue">S2</text>
+            <rect x="412" y="164" width="44" height="32" rx="5" fill="#2563eb" fill-opacity=".20" stroke="#2563eb" stroke-opacity=".6"/>
+            <text x="434" y="184" text-anchor="middle" font-size="10.5" font-weight="800" class="svg-blue">S3</text>
+            <rect x="308" y="124" width="44" height="32" rx="5" fill="#7c3aed" fill-opacity=".24" stroke="#7c3aed" stroke-opacity=".85"/>
+            <text x="330" y="144" text-anchor="middle" font-size="11" font-weight="800" class="svg-violet">R</text>
+
+            <!-- reference arrows -->
+            <line x1="146" y1="102" x2="302" y2="134" stroke="#7c3aed" stroke-width="1.6"/>
+            <polygon points="306,136 298,133 299,140" fill="#7c3aed"/>
+            <line x1="250" y1="180" x2="301" y2="153" stroke="#7c3aed" stroke-width="1.6"/>
+            <polygon points="305,150 297,151 301,158" fill="#7c3aed"/>
+            <line x1="410" y1="180" x2="358" y2="152" stroke="#7c3aed" stroke-width="1.6"/>
+            <polygon points="353,149 359,156 361,148" fill="#7c3aed"/>
+            <text x="330" y="176" text-anchor="middle" font-size="9.5" class="svg-muted">指向 R 的引用</text>
+
+            <!-- card strip of S2 -->
+            <text x="48" y="262" font-size="10.5" class="svg-ink2">把源区 S2 放大：每 512 字节切一张卡</text>
+            <rect x="48" y="272" width="30" height="26" rx="3" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8" stroke-opacity=".5"/>
+            <rect x="82" y="272" width="30" height="26" rx="3" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8" stroke-opacity=".5"/>
+            <rect x="116" y="272" width="30" height="26" rx="3" fill="#ef4444" fill-opacity=".32" stroke="#ef4444" stroke-opacity=".7"/>
+            <rect x="150" y="272" width="30" height="26" rx="3" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8" stroke-opacity=".5"/>
+            <rect x="184" y="272" width="30" height="26" rx="3" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8" stroke-opacity=".5"/>
+            <rect x="218" y="272" width="30" height="26" rx="3" fill="#94a3b8" fill-opacity=".18" stroke="#94a3b8" stroke-opacity=".5"/>
+            <text x="131" y="289" text-anchor="middle" font-size="9" font-weight="700" class="svg-red">脏</text>
+            <text x="262" y="284" font-size="10" class="svg-ink2">写后屏障把这一张卡标脏 →</text>
+            <text x="262" y="299" font-size="10" class="svg-ink2">卡表[字段地址 &gt;&gt; 9] = dirty</text>
+            <text x="48" y="326" font-size="10" class="svg-muted">卡表是全局的一字节数组：每张 512B 卡对应 1 字节；4 MB 的 Region 有 8192 张卡。</text>
+
+            <!-- right panel: RSet -->
+            <rect x="560" y="42" width="310" height="300" rx="12" class="svg-panel"/>
+            <text x="576" y="66" font-size="11.8" font-weight="800" class="svg-ink">② 目标区 R 的 RSet（账本）</text>
+            <text x="576" y="86" font-size="9.8" class="svg-muted">「堆里哪些卡可能含有指向我的引用」</text>
+
+            <rect x="576" y="98" width="278" height="46" rx="8" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="590" y="118" font-size="10.8" font-weight="700" class="svg-ink">来源 S1 · 卡 #37</text>
+            <text x="590" y="134" font-size="9.4" class="svg-ink2">回收 R 时扫这张卡，就能找到指向 R 的字段</text>
+
+            <rect x="576" y="152" width="278" height="42" rx="8" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="590" y="178" font-size="10.8" font-weight="700" class="svg-ink">来源 S2 · 卡 #4（就是左边那张脏卡）</text>
+
+            <rect x="576" y="202" width="278" height="42" rx="8" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="590" y="228" font-size="10.8" font-weight="700" class="svg-ink">来源 S3 · 卡 #118</text>
+
+            <rect x="576" y="252" width="278" height="36" rx="8" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="590" y="275" font-size="10" class="svg-ink2">只记「源卡」，不记具体字段，也不记对象</text>
+
+            <text x="576" y="312" font-size="10" class="svg-ink2">回收 R 时：只扫 RSet 里的这几张卡，</text>
+            <text x="576" y="328" font-size="10" class="svg-ink2">而不是把全堆几百上千个区都翻一遍。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="356" width="840" height="50" rx="10" class="svg-panel"/>
+            <text x="46" y="376" font-size="10.8" class="svg-ink2"><tspan font-weight="800">写屏障</tspan>负责「何时记账」：字段被写时触发　·　<tspan font-weight="800">卡表</tspan>负责「哪张卡脏了」：512B 粒度、1 字节状态</text>
+            <text x="46" y="395" font-size="10.8" class="svg-ink2"><tspan font-weight="800">RSet</tspan>负责「谁可能引用我」：按目标 Region 归档来源卡；三者串联 = 写屏障弄脏卡 → 细化线程翻译进 RSet → GC 只扫账本。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-1</span>
+          <span>写屏障、卡表、记忆集三者的分工：一次引用写入先弄脏一张卡，细化后变成目标区 RSet 里的一条来源卡记录。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 4.2 ============ -->
+      <h2 id="s4-2"><span class="h-num">4.2</span><span class="h-text">卡表：把堆切成 512 字节的卡片</span></h2>
+
+      <p><strong>卡表（Card Table）</strong>是 HotSpot 里很古老的一套设施，G1 也沿用了它，只是用法更精细。机制的三个数字先记住：<strong>卡大小 = 512 字节，每张卡 1 字节状态，卡表是一张覆盖整个堆的全局字节数组</strong>。</p>
+
+      <ul>
+        <li><strong>地址 → 卡下标</strong>：卡下标 = 对象地址（堆内偏移）右移 9 位（<code>addr &gt;&gt; 9</code>，即除以 512）。按位算账，极快。</li>
+        <li><strong>卡表大小</strong>：16 GB 堆对应 <code>16 GB ÷ 512 = 32 MB</code> 卡表。G1 用按 Region 映射的方式管理卡表，已提交的堆区才有对应卡表页，不是启动就全部占满物理内存。</li>
+        <li><strong>按 Region 对齐</strong>：Region 是 2 的幂且 ≥ 1 MB，所以每个 Region 内的卡恰好是连续的 <code>Region大小 ÷ 512</code> 张（4 MB → 8192 张）。</li>
+      </ul>
+
+      <p>卡表里的一个字节在不同时刻有不同取值。JDK 25 的 G1 卡表实际用到这几种状态：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>状态</th><th>值（示意）</th><th>含义</th><th>谁设置 / 何时恢复</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>clean（干净）</td>
+              <td><code>0xFF</code>（全 1）</td>
+              <td>这张卡里没有待处理的跨区引用</td>
+              <td>初始值；暂停结束后整片恢复</td>
+            </tr>
+            <tr>
+              <td>dirty（脏）</td>
+              <td><code>0x00</code>（全 0）</td>
+              <td>卡内有引用被改写；<strong>本次疏散需要扫描这张卡</strong></td>
+              <td>写后屏障慢路径置位 + 入队；合并 RSet 时也会把相关卡置脏</td>
+            </tr>
+            <tr>
+              <td>already scanned（已扫）</td>
+              <td><code>0x01</code></td>
+              <td>本次暂停里这张卡已经扫过，避免重复扫</td>
+              <td>疏散阶段扫描完成后设置；下次暂停前恢复 clean</td>
+            </tr>
+            <tr>
+              <td>young card（年轻卡）</td>
+              <td><code>g1_young_gen</code>（专用保留值）</td>
+              <td>这张卡属于<strong>年轻代 Region</strong>；写后屏障看到它<strong>直接跳过</strong>，无需记账</td>
+              <td>区域被分配为 Eden / Survivor 时整区卡批量置为 young card</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">为什么「年轻卡」可以直接跳过？</span>
+        <p>因为年轻代 Region 每次 Young GC <strong>都会整体进 CSet</strong>：要么被复制搬走，要么整区回收，里面的引用反正都会被扫到，所以根本不需要为来自年轻代的引用记 RSet。这是 G1 写后屏障最重要的省事优化：从年轻代对象写到别处、或年轻代内部互写，屏障快路径看到 young card 就结束；只有写进<strong>老年代 / Humongous 区</strong>的卡，才需要真正弄脏并交给细化线程。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 400" role="img" aria-label="卡表映射与卡状态：对象地址右移 9 位得到卡下标，每张 512 字节卡对应卡表一个字节；卡有 clean(0xFF)、dirty(0x00)、already scanned(0x01) 三种常规状态，以及年轻代区专用的 young card。写后屏障把 clean 置为 dirty 并入队，细化或疏散扫描后置为 already scanned，暂停结束恢复 clean">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">卡表：地址 → 512B 卡 → 1 字节状态</text>
+
+            <text x="44" y="60" font-size="10.5" font-weight="700" class="svg-muted">堆内存（按 512 字节切卡）</text>
+            <g>
+              <rect x="44" y="68" width="96" height="36" rx="6" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".5"/>
+              <rect x="144" y="68" width="96" height="36" rx="6" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".5"/>
+              <rect x="244" y="68" width="96" height="36" rx="6" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".5"/>
+              <rect x="344" y="68" width="96" height="36" rx="6" fill="#ef4444" fill-opacity=".22" stroke="#ef4444" stroke-opacity=".7"/>
+              <rect x="444" y="68" width="96" height="36" rx="6" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".5"/>
+              <rect x="544" y="68" width="96" height="36" rx="6" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".5"/>
+              <rect x="644" y="68" width="96" height="36" rx="6" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".6"/>
+              <rect x="744" y="68" width="96" height="36" rx="6" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".5"/>
+              <text x="92" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">卡 0</text>
+              <text x="192" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">卡 1</text>
+              <text x="292" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">卡 2</text>
+              <text x="392" y="91" text-anchor="middle" font-size="10.5" font-weight="700" class="svg-red">卡 3（被写）</text>
+              <text x="492" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">卡 4</text>
+              <text x="592" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">卡 5</text>
+              <text x="692" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">卡 6（年轻区的卡）</text>
+              <text x="792" y="91" text-anchor="middle" font-size="10.5" class="svg-ink2">卡 7</text>
+            </g>
+
+            <line x1="392" y1="106" x2="392" y2="128" stroke="#ef4444" stroke-width="1.8"/>
+            <polygon points="392,133 387,125 397,125" fill="#ef4444"/>
+            <text x="402" y="124" font-size="9.8" class="svg-red">卡下标 = 地址 &gt;&gt; 9（÷ 512）</text>
+
+            <text x="44" y="152" font-size="10.5" font-weight="700" class="svg-muted">卡表（每卡 1 字节，全局一张）</text>
+            <g>
+              <rect x="44" y="160" width="96" height="32" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45"/>
+              <rect x="144" y="160" width="96" height="32" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45"/>
+              <rect x="244" y="160" width="96" height="32" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45"/>
+              <rect x="344" y="160" width="96" height="32" rx="6" fill="#ef4444" fill-opacity=".22" stroke="#ef4444" stroke-opacity=".7"/>
+              <rect x="444" y="160" width="96" height="32" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45"/>
+              <rect x="544" y="160" width="96" height="32" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45"/>
+              <rect x="644" y="160" width="96" height="32" rx="6" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".6"/>
+              <rect x="744" y="160" width="96" height="32" rx="6" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".45"/>
+              <text x="92" y="180" text-anchor="middle" font-size="9.8" class="svg-ink2">0xFF clean</text>
+              <text x="192" y="180" text-anchor="middle" font-size="9.8" class="svg-ink2">0xFF clean</text>
+              <text x="292" y="180" text-anchor="middle" font-size="9.8" class="svg-ink2">0xFF clean</text>
+              <text x="392" y="180" text-anchor="middle" font-size="9.8" font-weight="700" class="svg-red">0x00 dirty</text>
+              <text x="492" y="180" text-anchor="middle" font-size="9.8" class="svg-ink2">0xFF clean</text>
+              <text x="592" y="180" text-anchor="middle" font-size="9.8" class="svg-ink2">0xFF clean</text>
+              <text x="692" y="180" text-anchor="middle" font-size="9.8" class="svg-teal">young card</text>
+              <text x="792" y="180" text-anchor="middle" font-size="9.8" class="svg-ink2">0xFF clean</text>
+            </g>
+            <text x="44" y="216" font-size="10.2" class="svg-muted">4 MB 的 Region = 8192 张卡 = 卡表里连续 8 KB；卡表随堆区提交按需映射，不会一上来就占满。</text>
+
+            <!-- state machine panel -->
+            <rect x="30" y="232" width="840" height="152" rx="12" class="svg-panel"/>
+            <text x="46" y="256" font-size="11.8" font-weight="800" class="svg-ink">一张普通卡的三种常规状态（young card 是特例，独立于状态机）</text>
+
+            <rect x="50" y="278" width="140" height="48" rx="10" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="120" y="299" text-anchor="middle" font-size="11.2" font-weight="800" class="svg-ink">CLEAN</text>
+            <text x="120" y="315" text-anchor="middle" font-size="9.6" class="svg-ink2">0xFF · 不扫</text>
+
+            <line x1="194" y1="302" x2="252" y2="302" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="256,302 248,297 248,307" fill="#ef4444"/>
+            <text x="225" y="292" text-anchor="middle" font-size="9.4" class="svg-muted">写后屏障</text>
+            <text x="225" y="322" text-anchor="middle" font-size="9.4" class="svg-muted">弄脏 + 入队</text>
+
+            <rect x="260" y="278" width="140" height="48" rx="10" fill="#ef4444" fill-opacity=".12" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="330" y="299" text-anchor="middle" font-size="11.2" font-weight="800" class="svg-red">DIRTY</text>
+            <text x="330" y="315" text-anchor="middle" font-size="9.6" class="svg-ink2">0x00 · 本轮回扫</text>
+
+            <line x1="404" y1="302" x2="462" y2="302" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="466,302 458,297 458,307" fill="#0d9488"/>
+            <text x="435" y="292" text-anchor="middle" font-size="9.4" class="svg-muted">细化 / 暂停</text>
+            <text x="435" y="322" text-anchor="middle" font-size="9.4" class="svg-muted">扫描这张卡</text>
+
+            <rect x="470" y="278" width="150" height="48" rx="10" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="545" y="299" text-anchor="middle" font-size="11.2" font-weight="800" class="svg-violet">SCANNED</text>
+            <text x="545" y="315" text-anchor="middle" font-size="9.6" class="svg-ink2">0x01 · 本轮不重扫</text>
+
+            <path d="M 545 326 L 545 356 L 120 356 L 120 330" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5 4"/>
+            <polygon points="120,326 115,335 125,335" fill="#94a3b8"/>
+            <text x="332" y="350" text-anchor="middle" font-size="9.6" class="svg-muted">疏散暂停结束：卡表恢复 CLEAN（young 区仍由 GC 统一重置）</text>
+
+            <rect x="644" y="270" width="212" height="60" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="658" y="290" font-size="10.6" font-weight="800" class="svg-teal">YOUNG CARD 特例</text>
+            <text x="658" y="306" font-size="9.4" class="svg-ink2">属于年轻代区的卡：写后屏障看到</text>
+            <text x="658" y="320" font-size="9.4" class="svg-ink2">它直接跳过——年轻代每次 GC 都整体扫。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-2</span>
+          <span>堆地址到卡表字节的映射，以及一张卡在「干净 / 脏 / 已扫描」之间的流转；年轻代区的卡用专用值让写后屏障直接绕道。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 4.3 ============ -->
+      <h2 id="s4-3"><span class="h-num">4.3</span><span class="h-text">写屏障：一次引用赋值，前后各记一笔账</span></h2>
+
+      <p><strong>写屏障（Write Barrier）</strong>不是「阻止写入」的屏障，而是 JIT 编译器在对象引用写操作前后自动插入的一小段记账代码。G1 的写屏障有两道，职责完全不同，千万别混：</p>
+
+      <ul>
+        <li><strong>写前屏障（Pre-Barrier，SATB 用）</strong>：在赋值<strong>之前</strong>读出将被覆盖的旧值；只有当「并发标记正在运行」（SATB 队列被激活）且旧值非空时，才把旧值放进线程本地的 SATB 队列。它的意义第 5 章细讲，这里只需要知道：<strong>它保存旧值，为并发标记服务</strong>。</li>
+        <li><strong>写后屏障（Post-Barrier，卡标记用）</strong>：在赋值<strong>之后</strong>，把字段所在的那张卡标脏并交给脏卡队列。它<strong>不关心新值是谁</strong>，只管「这个位置变了，下次回收相关区时要来扫一眼」。</li>
+      </ul>
+
+      <div class="codeblock"><code>// 源码里只写了一行：
+//     obj.field = newValue;
+// JIT 实际生成的等效逻辑如下（依据 JDK 25 G1BarrierSet）：
+
+// ① 写前屏障（pre barrier）：在赋值之前执行，并发标记激活时保存被覆盖的旧值
+old = obj.field;                       // 读的是「旧值」
+if (satb_queue_set.is_active() &amp;&amp; old != null) {
+    enqueue_satb(old);                 // 放进当前线程的 SATB 队列（第 5 章）
+}
+
+// ② 真正赋值（只有这一步在改对象内存）
+obj.field = newValue;
+
+// ③ 写后屏障（post barrier）：赋值之后关卡标记
+card = card_table[field_addr &gt;&gt; 9];    // 字段地址右移 9 位 = 卡表下标
+if (card == YOUNG_CARD) {
+    return;                            // 年轻代区的卡：直接跳过，无需记账
+}
+if (card != DIRTY) {
+    card = DIRTY;                      // 置脏
+    dirty_card_queue.enqueue(card);    // 放入线程本地队列（满则整批交全局）
+}</code></div>
+
+      <p>这里有三个容易被忽略但很重要的细节：</p>
+
+      <ul>
+        <li><strong>写后屏障在真实代码里是「赋值之后」执行的</strong>：源码里 <code>card_mark_must_follow_store()</code> 返回 true，卡必须先标记、后让其他线程看到新值，避免并发细化线程在赋值可见前扫到不完整的一对引用。上面的伪代码把赋值单独拿出来写，是为了看清「前 / 后」的时序。</li>
+        <li><strong>数组批量写也走同一套账</strong>：<code>System.arraycopy</code>、数组拷贝等批量引用写入用 <code>write_ref_array_pre</code> / <code>write_region</code>，一次把整段范围涉及的卡处理掉，而不是逐元素走慢路径；写前批量操作同样会按需把旧值灌进 SATB 缓冲。</li>
+        <li><strong>SATB 队列也不是每写必进</strong>：每个线程的 SATB 缓冲（默认 1K 项）满之前不会打扰其他人；缓冲满时线程会先过滤掉本轮已经标记过的对象，只有保留比例超过阈值（<code>G1SATBBufferEnqueueingThresholdPercent</code>，默认 60%）才整批交给全局队列。</li>
+      </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 424" role="img" aria-label="一次引用赋值 obj.field = newValue 的完整路径：写前屏障先读旧值，只在并发标记激活且旧值非空时入 SATB 队列；然后真正赋值；写后屏障计算字段所在卡，若是年轻卡直接结束，不是脏卡则置脏并入 DirtyCardQueue（慢路径），已脏则结束">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">一次 obj.field = newValue：写前一笔，写后一笔</text>
+
+            <!-- step 1 -->
+            <rect x="30" y="60" width="206" height="90" rx="10" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="44" y="82" font-size="11.5" font-weight="800" class="svg-violet">① 写前屏障（SATB）</text>
+            <text x="44" y="102" font-size="9.8" class="svg-ink2">old = obj.field（先取旧值）</text>
+            <text x="44" y="118" font-size="9.8" class="svg-ink2">仅当并发标记激活且 old ≠ null</text>
+            <text x="44" y="134" font-size="9.8" class="svg-ink2">→ old 放入线程本地 SATB 队列</text>
+
+            <line x1="236" y1="105" x2="254" y2="105" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="258,105 250,100 250,110" fill="#2563eb"/>
+
+            <!-- step 2 -->
+            <rect x="262" y="60" width="150" height="90" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="276" y="82" font-size="11.5" font-weight="800" class="svg-blue">② 真正赋值</text>
+            <text x="337" y="110" text-anchor="middle" font-size="10.5" font-weight="700" class="svg-ink">obj.field</text>
+            <text x="337" y="126" text-anchor="middle" font-size="10.5" font-weight="700" class="svg-ink">= newValue</text>
+            <text x="337" y="143" text-anchor="middle" font-size="9.2" class="svg-muted">只有这一步改内存</text>
+
+            <line x1="412" y1="105" x2="430" y2="105" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="434,105 426,100 426,110" fill="#0d9488"/>
+
+            <!-- step 3 -->
+            <rect x="438" y="52" width="236" height="106" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="452" y="74" font-size="11.5" font-weight="800" class="svg-teal">③ 写后屏障（卡标记）</text>
+            <text x="452" y="94" font-size="9.8" class="svg-ink2">card = 卡表[字段地址 &gt;&gt; 9]</text>
+            <text x="452" y="110" font-size="9.8" class="svg-ink2">若 card == YOUNG_CARD → 直接返回</text>
+            <text x="452" y="126" font-size="9.8" class="svg-ink2">若 card != DIRTY → 置 DIRTY，</text>
+            <text x="452" y="141" font-size="9.8" class="svg-ink2">并把卡放入线程本地 DirtyCardQueue</text>
+
+            <!-- outcomes -->
+            <line x1="674" y1="86" x2="700" y2="86" stroke="#0d9488" stroke-width="1.8"/>
+            <polygon points="704,86 696,81 696,91" fill="#0d9488"/>
+            <rect x="708" y="64" width="162" height="44" rx="9" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="720" y="82" font-size="10" font-weight="700" class="svg-teal">快路径：结束</text>
+            <text x="720" y="97" font-size="9.2" class="svg-ink2">年轻卡 / 已经是脏卡</text>
+
+            <line x1="592" y1="158" x2="592" y2="176" stroke="#d97706" stroke-width="1.8"/>
+            <polygon points="592,180 587,172 597,172" fill="#d97706"/>
+            <rect x="470" y="184" width="240" height="44" rx="9" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="484" y="202" font-size="10" font-weight="700" class="svg-amber">慢路径：入队，交给细化线程（4.4）</text>
+            <text x="484" y="218" font-size="9.2" class="svg-ink2">线程本地缓冲 256 项，满了整批交全局队列</text>
+
+            <!-- bottom comparison panel -->
+            <rect x="30" y="244" width="840" height="140" rx="12" class="svg-panel"/>
+            <text x="46" y="268" font-size="11.8" font-weight="800" class="svg-ink">两道屏障，各管一件事，互不替代</text>
+
+            <rect x="46" y="280" width="392" height="88" rx="10" fill="#7c3aed" fill-opacity=".07" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="60" y="300" font-size="10.8" font-weight="800" class="svg-violet">写前屏障（SATB）</text>
+            <text x="60" y="318" font-size="9.8" class="svg-ink2">服务对象：并发标记（第 5 章）</text>
+            <text x="60" y="334" font-size="9.8" class="svg-ink2">触发条件：SATB 队列激活（仅在并发标记期间）</text>
+            <text x="60" y="350" font-size="9.8" class="svg-ink2">记录内容：被覆盖的「旧引用值」；不看字段在哪个区</text>
+
+            <rect x="462" y="280" width="392" height="88" rx="10" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="476" y="300" font-size="10.8" font-weight="800" class="svg-teal">写后屏障（卡标记）</text>
+            <text x="476" y="318" font-size="9.8" class="svg-ink2">服务对象：记忆集 RSet / 下一次疏散（本章 4.4）</text>
+            <text x="476" y="334" font-size="9.8" class="svg-ink2">触发条件：写入发生在非年轻代区的卡上</text>
+            <text x="476" y="350" font-size="9.8" class="svg-ink2">记录内容：字段所在的「卡」（512B）；不看旧值是谁</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-3</span>
+          <span>一次引用赋值的三步时序与两道屏障各自记录的「账」：一个存旧值（给并发标记），一个标脏卡（给记忆集）。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout note">
+        <span class="c-label">JDK 24 的变化：晚屏障扩展（JEP 475）</span>
+        <p>写屏障语义没变，变的是 C2 把它「展开」成机器码的时机。以前 C2 在<strong>解析字节码</strong>时就把 G1 屏障展开进 IR——一个屏障在 C2 IR 里超过 100 个节点，最终约 50 条 x64 指令，初步实验显示这会让 C2 编译开销增加约 10–20%，还带来不少调度与顺序 bug。JDK 24 的 <strong>JEP 475（Late Barrier Expansion for G1）</strong>把屏障展开推迟到<strong>代码生成阶段</strong>：C2 只保留「这里有一个屏障」的抽象，后半段再展开；屏障里「不常走」的部分（慢路径调用）放进汇编 stub，主路径保持紧凑。收益是降低 JIT 编译开销、解耦 GC 与 C2，让 GC 团队以后能更自由地优化屏障；对应用运行时行为而言，快慢路径的判断逻辑与之前一致。</p>
+      </div>
+
+      <!-- ============ 4.4 ============ -->
+      <h2 id="s4-4"><span class="h-num">4.4</span><span class="h-text">从脏卡到 RSet：脏卡队列与并发细化（Refine）</span></h2>
+
+      <p>写后屏障只做到「把卡标脏 + 扔进队列」，真正把脏卡翻译成目标区 RSet 记录的，是<strong>并发细化（Concurrent Refinement）</strong>这条流水线：</p>
+
+      <ol>
+        <li><strong>线程本地 DirtyCardQueue</strong>：每个 Java 线程有一个脏卡队列，缓冲默认 256 项（<code>G1UpdateBufferSize</code>）。写后屏障只往这里塞，不直接抢全局锁。</li>
+        <li><strong>全局 DirtyCardQueueSet</strong>：缓冲满了，线程把整块缓冲挂到全局队列（completed buffers）上；全局队列是所有细化线程与暂停期 worker 共享的工作池。</li>
+        <li><strong>并发细化线程（G1RefineThread）</strong>：数量上限由 <code>G1ConcRefinementThreads</code> 决定，默认 0 表示自动推导为并行 GC 线程数（<code>ParallelGCThreads</code>）；实际运行中由主线程周期性地评估「待处理卡量 × 每张卡耗时 vs 距下次 GC 的预测时间」，按需唤醒或停用辅助线程；如果线程帮不过来，还会让业务线程在自己队列满时顺手做过滤 / 处理。</li>
+        <li><strong>细化一张脏卡做什么</strong>：找到卡所在 Region → 逐个遍历卡内对象（扫描上界是该区当前 <code>top</code>）→ 对每个引用找到它指向的目标 Region，把<strong>源卡</strong>记入目标 Region 的 RSet（仅当目标区在跟踪记忆集）→ 把这张卡清回 clean。如果扫到一半发现卡又被重新弄脏，则保留 dirty 留待下一次处理。</li>
+      </ol>
+
+      <p>这里要分清<strong>「RSet 是持久账本，卡表是本轮待扫描清单」</strong>：细化线程一边往后追加账本（RSet 只增，直到某区回收或 Rebuild 清空），一边把处理过的卡在卡表上擦干净（卡表状态循环使用）。到了 GC 暂停开始时，G1 做一次<strong>合并（merge）</strong>：把 CSet 内各区的 RSet 条目、还没处理完的脏卡队列全部倒进卡表（相关卡置 dirty），于是卡表就成了本轮「需要扫描哪些卡」的统一工作单；worker 扫过一张就置 <code>SCANNED</code> 防止重复扫；暂停结束恢复 clean。</p>
+
+      <div class="callout note">
+        <span class="c-label">暂停预算里的「卡处理配额」</span>
+        <p>细化线程干得够不够勤，直接影响 GC 暂停里还剩多少脏卡要现场处理。G1 用一个比例控制它：<code>G1RSetUpdatingPauseTimePercent</code>（默认 10）。每次 GC 后，策略计算「本轮暂停里卡处理的目标耗时 = 停顿目标 × 10%」，与实测的卡处理耗时比较，再调用细化器调整待处理卡的目标量（<code>adjust_after_gc</code>）：超了就让下一次并发细化更积极，宽裕就放宽。所以<strong>写屏障带来的大部分成本，是被刻意挪到暂停外、由细化线程在后台付掉的</strong>——这也是为什么 G1 的暂停时间能压住，但 CPU 使用率会高一些。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 440" role="img" aria-label="从写引用到 GC 扫描的数据流：业务线程写引用把卡标脏放入线程本地 DirtyCardQueue（256 项），满了整批交到全局 DirtyCardQueueSet，并发细化线程逐卡扫描，把跨区引用的源卡记入目标区 RSet 并把卡清回 clean。GC 暂停时把 CSet 各区 RSet 与剩余脏卡队列合并进卡表置 dirty，worker 只扫 dirty 卡找出指向 CSet 的引用，扫完置 SCANNED，暂停结束恢复 CLEAN/young">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">从一次写引用到一次 GC：脏卡 → RSet → 本轮待扫描清单</text>
+
+            <!-- lane A -->
+            <rect x="30" y="54" width="176" height="62" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="118" y="78" text-anchor="middle" font-size="10.8" font-weight="800" class="svg-ink">业务线程写引用</text>
+            <text x="118" y="96" text-anchor="middle" font-size="9.4" class="svg-ink2">写后屏障：关卡标记</text>
+
+            <line x1="206" y1="85" x2="224" y2="85" stroke="#2563eb" stroke-width="2"/>
+            <polygon points="228,85 220,80 220,90" fill="#2563eb"/>
+
+            <rect x="232" y="54" width="192" height="62" rx="10" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="328" y="78" text-anchor="middle" font-size="10.8" font-weight="800" class="svg-ink">线程本地 DirtyCardQueue</text>
+            <text x="328" y="96" text-anchor="middle" font-size="9.4" class="svg-ink2">缓冲 256 项（G1UpdateBufferSize）</text>
+
+            <line x1="424" y1="85" x2="442" y2="85" stroke="#d97706" stroke-width="2"/>
+            <polygon points="446,85 438,80 438,90" fill="#d97706"/>
+            <text x="435" y="46" text-anchor="middle" font-size="9.2" class="svg-muted">满了整批交出</text>
+
+            <rect x="450" y="54" width="180" height="62" rx="10" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="540" y="78" text-anchor="middle" font-size="10.8" font-weight="800" class="svg-ink">全局 DirtyCardQueueSet</text>
+            <text x="540" y="96" text-anchor="middle" font-size="9.4" class="svg-ink2">汇总各线程缓冲的 completed buffers</text>
+
+            <line x1="630" y1="85" x2="648" y2="85" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="652,85 644,80 644,90" fill="#0d9488"/>
+
+            <rect x="656" y="54" width="214" height="62" rx="10" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="763" y="78" text-anchor="middle" font-size="10.8" font-weight="800" class="svg-teal">并发细化线程（Refine）</text>
+            <text x="763" y="96" text-anchor="middle" font-size="9.4" class="svg-ink2">主 + 辅助线程，数量随负载自动调整</text>
+
+            <!-- refine detail -->
+            <line x1="763" y1="116" x2="763" y2="140" stroke="#0d9488" stroke-width="1.8"/>
+            <polygon points="763,146 758,137 768,137" fill="#0d9488"/>
+
+            <rect x="470" y="148" width="400" height="62" rx="10" fill="#0d9488" fill-opacity=".07" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="484" y="168" font-size="10.2" font-weight="800" class="svg-teal">细化一张脏卡做什么</text>
+            <text x="484" y="184" font-size="9.4" class="svg-ink2">扫卡内对象 → 每个跨区引用：把「源卡」记入目标区的 RSet</text>
+            <text x="484" y="199" font-size="9.4" class="svg-ink2">→ 卡清回 clean；若期间又被弄脏则保留 dirty 稍后重试</text>
+
+            <rect x="30" y="148" width="410" height="62" rx="10" class="svg-panel"/>
+            <text x="44" y="168" font-size="10.2" font-weight="800" class="svg-ink">细化线程的「燃料」从哪来？</text>
+            <text x="44" y="184" font-size="9.4" class="svg-ink2">主线程按预测的「下次 GC 前剩余时间」唤醒辅助线程；忙不过来时，</text>
+            <text x="44" y="199" font-size="9.4" class="svg-ink2">业务线程也会在自己的队列满时被征召做一点过滤与处理。</text>
+
+            <!-- lane C: pause merge -->
+            <rect x="30" y="228" width="840" height="182" rx="12" class="svg-panel"/>
+            <text x="46" y="252" font-size="11.8" font-weight="800" class="svg-ink">GC 暂停期间：RSet + 剩余脏卡 → 合并进卡表 → 只扫与 CSet 有关的 dirty 卡</text>
+
+            <rect x="44" y="268" width="150" height="24" rx="6" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="119" y="284" text-anchor="middle" font-size="9.2" class="svg-ink2">CSet 各区的 RSet</text>
+            <rect x="44" y="298" width="150" height="24" rx="6" fill="#d97706" fill-opacity=".10" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="119" y="314" text-anchor="middle" font-size="9.2" class="svg-ink2">剩余脏卡队列</text>
+            <line x1="194" y1="280" x2="260" y2="298" stroke="#94a3b8" stroke-width="1.4"/>
+            <line x1="194" y1="310" x2="260" y2="304" stroke="#94a3b8" stroke-width="1.4"/>
+
+            <rect x="262" y="274" width="170" height="52" rx="9" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="347" y="296" text-anchor="middle" font-size="10" font-weight="800" class="svg-violet">合并进卡表置 dirty</text>
+            <text x="347" y="313" text-anchor="middle" font-size="9.2" class="svg-ink2">形成本轮「待扫描清单」</text>
+
+            <line x1="432" y1="300" x2="452" y2="300" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="456,300 448,295 448,305" fill="#7c3aed"/>
+
+            <rect x="460" y="274" width="180" height="52" rx="9" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="550" y="296" text-anchor="middle" font-size="10" font-weight="800" class="svg-teal">worker 扫 dirty 卡</text>
+            <text x="550" y="313" text-anchor="middle" font-size="9.2" class="svg-ink2">找出指向 CSet 的引用（第 7 章）</text>
+
+            <line x1="640" y1="300" x2="660" y2="300" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="664,300 656,295 656,305" fill="#0d9488"/>
+
+            <rect x="668" y="274" width="186" height="52" rx="9" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".5"/>
+            <text x="761" y="296" text-anchor="middle" font-size="10" font-weight="800" class="svg-ink">扫完置 SCANNED（0x01）</text>
+            <text x="761" y="313" text-anchor="middle" font-size="9.2" class="svg-ink2">同一轮暂停内不重复扫</text>
+
+            <text x="46" y="352" font-size="10" class="svg-ink2">· RSet 是持久账本（只增，随区回收 / Rebuild 清空）；卡表是本轮临时工作单（暂停结束恢复 CLEAN / young）。</text>
+            <text x="46" y="370" font-size="10" class="svg-ink2">· 反馈调节：G1RSetUpdatingPauseTimePercent（默认 10）把「暂停里卡处理耗时」压在停顿目标的 10% 以内，</text>
+            <text x="46" y="386" font-size="10" class="svg-ink2">  超了就加大并发细化力度——让写屏障的账尽量在暂停外算完。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-4</span>
+          <span>脏卡队列 → 并发细化 → RSet 的日常流水线，以及 GC 暂停时 RSet 与剩余脏卡合并进卡表、只扫相关卡的机制。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 4.5 ============ -->
+      <h2 id="s4-5"><span class="h-num">4.5</span><span class="h-text">记忆集（RSet）：每个 Region 的「谁引用我」账本</span></h2>
+
+      <p><strong>记忆集（Remembered Set，简称 RSet）</strong>挂在每个 Region 上，内容是一组<strong>源卡索引</strong>：告诉 GC「堆里这些卡中，可能含有指向本 Region 的引用」。它有两个直接用途：回收某区时，只扫它的 RSet 里的卡就能找全区外引用；并发标记后，按 RSet 大小（来源越分散，回收越贵）参与老年代候选的性价比估算（第 6 章）。</p>
+
+      <h3>谁有 RSet：不是每个区都记完整账</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>区域类型</th><th>默认 RSet 状态</th><th>原因</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Eden / Survivor 区</td>
+              <td><strong>完整跟踪</strong>（complete）</td>
+              <td>年轻代区随时可能被回收，必须有完整账本才能找齐指向它的外部引用</td>
+            </tr>
+            <tr>
+              <td>Humongous 区</td>
+              <td><strong>完整跟踪</strong>（complete）</td>
+              <td>为「急切回收」判断是否还有引用指向它（第 3 章）</td>
+            </tr>
+            <tr>
+              <td>Old 区（新晋升 / 既有）</td>
+              <td>默认<strong>不跟踪</strong>（untracked，不维护卡集合）</td>
+              <td>老年代区可能几十年不回收，维护 RSet 是纯开销；先不记账，等它「值得收」时再补</td>
+            </tr>
+            <tr>
+              <td>值得回收的 Old 区</td>
+              <td>并发标记后<strong>重建</strong>并转为完整跟踪（tracked）</td>
+              <td>标记后存活字节小于 Region × <code>G1MixedGCLiveThresholdPercent</code>（默认 85%）才作为 Mixed 候选，顺便重建 RSet（第 5 章的并发 Rebuild 阶段）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>RSet 长什么样：一张会「粗化」的卡集合</h3>
+
+      <p>一个目标区可能有几十张、几千张甚至整个堆范围的来源卡。如果一律用数组存，稀疏时太浪费；如果一律用位图，最坏情况每个区一张 8 KB 位图也还好，但如何平衡？JDK 25 的 <code>G1CardSet</code> 用<strong>并发哈希表 + 逐级粗化的容器</strong>来存，记录越少越省内存，记录越多越紧凑：</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>容器</th><th>长什么样</th><th>适合的规模</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>InlinePtr（内联指针）</td>
+              <td>把少量卡索引直接编码进一个指针的剩余位里</td>
+              <td>只有几张来源卡（最常见，零额外内存）</td>
+            </tr>
+            <tr>
+              <td>ArrayOfCards（卡片数组）</td>
+              <td>一段连续数组存卡索引</td>
+              <td>几十到几百张来源卡</td>
+            </tr>
+            <tr>
+              <td>Howl（子区容器数组）</td>
+              <td>把一个区的卡范围切成至多 8 个子块，每块各自是一个小容器（内联 / 数组 / 位图 / Full）</td>
+              <td>来源卡很多且分散在区内各处</td>
+            </tr>
+            <tr>
+              <td>BitMap（位图）</td>
+              <td>子块内用一个位图标记「哪些卡在集合里」</td>
+              <td>子块内中等密度</td>
+            </tr>
+            <tr>
+              <td>Full（全满）</td>
+              <td>不再记具体卡，直接标记「整片都可能有引用」</td>
+              <td>东西多到接近全满：省记录空间，扫描时整片扫</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">看到旧文章里的「稀疏 PRT / 细粒度 PRT / 粗粒度 PRT」怎么办？</span>
+        <p>那是 JDK 18/19 之前 G1 记忆集的三级 Per-Region Table 实现，现在已经被上面这套 <code>G1CardSet</code> 容器族取代（JDK 25 源码里是 <code>g1CardSet*.hpp</code>）。原理思想一样——「稀疏用列表、稠密用位图、极满用粗粒度」，但具体名词与数据结构不同。读新源码或 JDK 25 日志时请按容器族的名字理解；两者的<strong>语义也有一处差别</strong>：新实现不再有独立的「粗粒度 map」外部字典，Full / Howl 的粗粒度语义被折进容器层级里。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 400" role="img" aria-label="RSet 的容器粗化链：内联指针编码少量卡，卡片数组存几十到几百张卡，Howl 把区切成子块各自用小容器（内联、数组或位图），满了以后升级为 Full（整片视为全脏）；右侧示意一个 Old 区的 RSet 内容，包括来自不同源区的卡记录和代码根">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">RSet 的存储：同一本账，记多了就逐级「粗化」</text>
+
+            <!-- left panel -->
+            <rect x="30" y="42" width="510" height="302" rx="12" class="svg-panel"/>
+            <text x="46" y="66" font-size="11.8" font-weight="800" class="svg-ink">① G1CardSet 容器链（JDK 25）：一个区一个卡集合</text>
+
+            <rect x="46" y="78" width="478" height="44" rx="9" fill="#7c3aed" fill-opacity=".09" stroke="#7c3aed" stroke-opacity=".5"/>
+            <text x="60" y="97" font-size="10.6" font-weight="800" class="svg-violet">InlinePtr · 内联指针</text>
+            <text x="60" y="113" font-size="9.4" class="svg-ink2">指针剩余的位里直接编码几张卡索引——最常见的起点，不额外占内存</text>
+            <line x1="285" y1="122" x2="285" y2="136" stroke="#94a3b8" stroke-width="1.8"/>
+            <polygon points="285,140 280,132 290,132" fill="#94a3b8"/>
+
+            <rect x="46" y="142" width="478" height="44" rx="9" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="60" y="161" font-size="10.6" font-weight="800" class="svg-blue">ArrayOfCards · 卡片数组</text>
+            <text x="60" y="177" font-size="9.4" class="svg-ink2">放不下了就升级：一段连续数组存几十到几百个卡索引</text>
+            <line x1="285" y1="186" x2="285" y2="200" stroke="#94a3b8" stroke-width="1.8"/>
+            <polygon points="285,204 280,196 290,196" fill="#94a3b8"/>
+
+            <rect x="46" y="206" width="478" height="58" rx="9" fill="#0d9488" fill-opacity=".08" stroke="#0d9488" stroke-opacity=".5"/>
+            <text x="60" y="225" font-size="10.6" font-weight="800" class="svg-teal">Howl · 子区容器数组</text>
+            <text x="60" y="241" font-size="9.4" class="svg-ink2">把一个区的卡范围切成至多 8 个子块；每个子块可以是：内联 / 数组 / 位图 / Full</text>
+            <text x="60" y="256" font-size="9.2" class="svg-muted">（同属一组的多个候选 Old 区还会共用一份卡集合，见第 6 章收集组）</text>
+            <line x1="285" y1="264" x2="285" y2="278" stroke="#94a3b8" stroke-width="1.8"/>
+            <polygon points="285,282 280,274 290,274" fill="#94a3b8"/>
+
+            <rect x="46" y="284" width="478" height="44" rx="9" fill="#d97706" fill-opacity=".09" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="60" y="303" font-size="10.6" font-weight="800" class="svg-amber">Full · 整片全满</text>
+            <text x="60" y="319" font-size="9.4" class="svg-ink2">不再记具体卡，扫描时把整片当成脏区扫——记录最省，扫描最贵</text>
+
+            <!-- right panel -->
+            <rect x="560" y="42" width="310" height="302" rx="12" class="svg-panel"/>
+            <text x="576" y="66" font-size="11.8" font-weight="800" class="svg-ink">② 某个 Old 区 R 的 RSet 示例</text>
+
+            <rect x="576" y="82" width="278" height="42" rx="8" fill="#7c3aed" fill-opacity=".08" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="590" y="100" font-size="10" font-weight="700" class="svg-ink">源区 12 → 卡 40, 41, 42, 88</text>
+            <text x="590" y="115" font-size="9.2" class="svg-muted">只有 4 张卡 → 内联编码即可</text>
+
+            <rect x="576" y="132" width="278" height="42" rx="8" fill="#2563eb" fill-opacity=".07" stroke="#2563eb" stroke-opacity=".45"/>
+            <text x="590" y="150" font-size="10" font-weight="700" class="svg-ink">源区 37 → 卡 3, 9, 17, 25, …</text>
+            <text x="590" y="165" font-size="9.2" class="svg-muted">卡多且分散 → 卡片数组</text>
+
+            <rect x="576" y="182" width="278" height="42" rx="8" fill="#d97706" fill-opacity=".08" stroke="#d97706" stroke-opacity=".45"/>
+            <text x="590" y="200" font-size="10" font-weight="700" class="svg-ink">源区 91 → Full</text>
+            <text x="590" y="215" font-size="9.2" class="svg-muted">几乎整个源区都引用 R → 整片扫</text>
+
+            <rect x="576" y="232" width="278" height="42" rx="8" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".5"/>
+            <text x="590" y="250" font-size="10" font-weight="700" class="svg-ink">代码根：3 个 nmethod 引用 R</text>
+            <text x="590" y="265" font-size="9.2" class="svg-muted">编译代码里的引用单独记在代码根集合（G1CodeRootSet）</text>
+
+            <text x="576" y="300" font-size="9.8" class="svg-ink2">记录粒度是「源区 + 卡」：不记字段地址、不记对象。</text>
+            <text x="576" y="318" font-size="9.8" class="svg-ink2">旧区默认不记账（untracked）；存活率低于 85%</text>
+            <text x="576" y="334" font-size="9.8" class="svg-ink2">有回收价值时，才在并发标记后重建 RSet（第 5 章）。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="356" width="840" height="36" rx="10" class="svg-panel"/>
+            <text x="46" y="379" font-size="10.8" class="svg-ink2">日常维护只有两个入口：写后屏障弄脏卡 → 细化线程记入 RSet；Rebuild 只对「将要成为 Mixed 候选」的 Old 区做一次全量重扫建账。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 4-5</span>
+          <span>RSet 的容器粗化链（内联 → 数组 → Howl → Full）与一个 Old 区账本的具体内容：记录的是源区里的卡，不是字段。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <p>另外还有两个和 RSet 相关的工程常识：</p>
+      <ul>
+        <li><strong>RSet 的内存开销通常不小</strong>：它是 G1 主要的 native 内存开销之一，引用密集的服务里几十到几百 MB 很常见。可以用 <code>-Xlog:gc+remset=debug</code>（配合 <code>-XX:+UnlockDiagnosticVMOptions</code> 的统计开关 <code>G1SummarizeRSetStatsPeriod</code>）或 <code>-Xlog:gc+remset+tracking=debug</code> 观察各区的 RSet 变化。</li>
+        <li><strong>代码根也记账</strong>：JIT 编译出的 nmethod 里内嵌的引用对象如果指向某区，也会记录到该区的代码根集合里；GC 时由专门的代码根扫描处理——它们是 RSet 之外的另一类「外部来源」，不能漏。</li>
+      </ul>
+
+      <!-- ============ 4.6 ============ -->
+      <h2 id="s4-6"><span class="h-num">4.6</span><span class="h-text">串起来看：一次写引用到一次 GC 的完整旅程</span></h2>
+
+      <p>把这一章压成一条线：</p>
+
+      <div class="callout key">
+        <span class="c-label">因果链</span>
+        <p>业务线程执行 <code>obj.field = newValue</code> → <strong>写前屏障</strong>在并发标记期间顺手把旧值记进 SATB 队列（第 5 章）→ 赋值 → <strong>写后屏障</strong>检查字段所在卡：年轻卡直接跳过；老区卡第一次变脏则置 dirty 并放进线程本地 DirtyCardQueue → 队列满后汇入全局队列 → <strong>并发细化线程</strong>扫脏卡，把源卡记进目标区的 RSet 并清卡 → <strong>下一次 GC</strong> 开始时，把 CSet 各区的 RSet 与剩余脏卡合并进卡表形成待扫描清单 → worker 只扫清单里的卡，找出指向 CSet 的外部引用并修正（第 7 章）→ 暂停结束卡表恢复干净。</p>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">三个最常见的混淆</span>
+        <ul>
+          <li><strong>「RSet 就是卡表」——错。</strong>卡表是全局每卡 1 字节的状态表，回答「哪些位置被写过」；RSet 是按目标 Region 归档的源卡索引集合，回答「谁可能引用我」。RSet 的条目来源是卡表对应的脏卡经过细化翻译出来的，但两者生命周期、结构、用途都不同。</li>
+          <li><strong>「写屏障是读屏障」——错。</strong>G1 没有 ZGC 那种读屏障（读引用时自愈）；G1 的写屏障只在<strong>改写引用</strong>时触发（写前 SATB + 写后卡标记）。这也是 G1 读对象不需要额外开销、而写引用有开销的原因。</li>
+          <li><strong>「每次写引用都要进慢路径」——错。</strong>写年轻代区的卡直接跳过；卡已经是 dirty 的再次写也跳过；SATB 队列不在并发标记期间也不入队。真正进慢路径（置脏 + 入队）只发生在「老区卡第一次被弄脏」的那一下，随后的细化在后台完成。</li>
+        </ul>
+      </div>
+
+      <!-- ============ 4.7 ============ -->
+      <h2 id="s4-7"><span class="h-num">4.7</span><span class="h-text">小结与判断力</span></h2>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>看到「G1 写屏障慢」的说法</strong>：先区分是哪一道。写前 SATB 只保存旧值；写后卡标记在年轻卡 / 已脏卡上直接跳过。真正贵的是<strong>脏卡细化</strong>与 RSet 维护，它们被并发细化线程挪到了暂停外。</li>
+          <li><strong>看到堆监控里「RSet 占了几百 MB」</strong>：正常现象，尤其引用密集、老区分散的服务。留意 <code>gc+remset</code> 日志与各区 RSet 条目数是否异常膨胀，而不是只盯着堆内存。</li>
+          <li><strong>看到「卡表 32 MB」「一张卡 512 字节」这类数字</strong>：可以直接用 堆 ÷ 512 估算卡表大小；用 Region ÷ 512 估算每区卡数（4 MB → 8192 张）。</li>
+        </ul>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>为什么需要记账</strong>：回收部分 Region 时不能全堆扫描；只需知道「谁可能引用我」，RSet 把外部引用定位到源卡粒度。</li>
+          <li><strong>卡表</strong>：堆按 512 字节切卡，全局每卡 1 字节；卡下标 = 地址 &gt;&gt; 9；4 MB Region = 8192 张卡 = 8 KB 卡表。状态：<code>CLEAN(0xFF)</code> → 写后屏障 → <code>DIRTY(0x00)</code> → 细化 / 扫描 → <code>SCANNED(0x01)</code> → 暂停结束恢复；属于年轻代的卡标为 <code>YOUNG_CARD</code>，写后屏障直接跳过。</li>
+          <li><strong>两道写屏障</strong>：写前屏障（SATB）只在并发标记激活时把被覆盖的旧值放进线程本地 SATB 队列（默认 1K 项、过滤阈值 60%）；写后屏障在赋值后把非年轻卡标脏并放进线程本地 DirtyCardQueue（默认 256 项），只记录「卡」不记录值。</li>
+          <li><strong>并发细化（Refine）</strong>：队列满后进全局 DirtyCardQueueSet，细化线程（数量自适应）逐卡扫描：跨区引用 → 源卡写入目标区 RSet → 卡清回 clean；暂停时剩余脏卡与 RSet 合并进卡表统一扫描。<code>G1RSetUpdatingPauseTimePercent=10</code> 把暂停内卡处理耗时压到停顿目标的约 10%，超了就加大并发细化。</li>
+          <li><strong>RSet</strong>：每区一张「谁引用我」的来源卡集合；年轻代区与 Humongous 区默认完整跟踪，Old 区默认不跟踪、存活字节低于 85% 才有价值并在并发标记后重建。JDK 25 的 <code>G1CardSet</code> 容器链：InlinePtr → ArrayOfCards → Howl（子块内：内联 / 数组 / 位图 / Full）→ Full；旧资料中的「稀疏 / 细 / 粗粒度 PRT」是过时名词。</li>
+          <li><strong>JEP 475（JDK 24）</strong>：把 G1 屏障在 C2 的展开从字节码解析阶段推迟到代码生成阶段，冷路径放进汇编 stub，降低编译开销（初步实验约 10–20%）；屏障语义与运行时快慢路径不变。</li>
+        </ol>
+      </section>
+
+      <h2 id="s4-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么来自年轻代 Region 的引用不需要在写后屏障里记账（young card 直接跳过），而老年代 Region 的引用要记？</summary>
+          <div class="answer">
+            <p>因为年轻代 Region 每次 Young GC 都会<strong>整体</strong>进入收集集：要么被疏散复制，要么整区回收，扫描对象图时本来就会遍历里面的全部引用，不需要额外记 RSet 才知道「哪些年轻代对象引用了别人」。而老年代 Region 不会每轮都收，且回收可能只挑其中一小部分（Mixed GC）：如果没有 RSet / 卡表记账，G1 就不知道老年代里哪个 512 字节的位置写入了指向待回收区的引用，只能全堆扫描。所以写后屏障对年轻卡直接放行、对老区卡才置脏入队——这是 G1 节省写屏障开销的关键点。</p>
+          </div>
+        </details>
+        <details>
+          <summary>「把一次引用赋值记为脏，卡表里写着 dirty，那是不是这个字段已经进了某个 RSet 了？」</summary>
+          <div class="answer">
+            <p>不是。写后屏障只做两件事：把卡表对应字节改为 dirty，并把卡地址放入 DirtyCardQueue。此时还没有任何 RSet 被更新。要等<strong>并发细化线程</strong>（或暂停期 worker）取到这张脏卡、扫描卡内对象并确认引用目标所在 Region 后，才会把「源卡」写进目标区的 RSet，然后把卡清回 clean。所以 dirty 只代表「待处理」，RSet 里的记录才代表「已翻译好的线索」。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一个服务里大量对象在 Old 区之间互相引用，GC 日志显示停顿没怎么涨，但 native 内存和 CPU 却偏高，可能和本章哪套机制有关？</summary>
+          <div class="answer">
+            <p>很可能是<strong>记忆集（RSet）与并发细化</strong>的开销：Old 区之间频繁写入会持续产生脏卡，细化线程需要扫描脏卡并把跨区引用的源卡记入目标区的 RSet——这部分 CPU 消耗不在 GC 暂停时间里（所以停顿看起来不涨），却实实在在占 CPU；RSet 本身（内联 / 数组 / Howl / 位图 / Full 容器）会占不少 native 内存，来源越分散开销越大。可以结合 <code>-Xlog:gc+remset=debug</code>、<code>gc+remset+tracking=debug</code> 与 JFR 的 GC 相关事件观察，并检查是否有不必要的老区间引用或超大对象。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +809,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 4 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 2 篇 · 第 4 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 

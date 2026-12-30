@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 7 章 疏散：对象搬家、PLAB 与失败处理 · G1 知识梳理</title>
-<meta name="description" content="第 7 章（编写中）：Evacuation 完整流程、PLAB 与转发指针；Evacuation Failure（to-space exhausted）的成因与后果；为什么多数 Full GC 都能追到一次失败的疏散。">
+<meta name="description" content="第 7 章：G1 疏散（Evacuation）全流程——CSet 里对象如何复制到 Survivor 或 Old、转发指针与引用修正、PLAB 线程本地搬家缓冲与自适应大小、Evacuation Failure（Allocation 与 Pinned）的自转发与恢复、以及 Full GC 标记-压缩兜底。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,531 @@
     <header class="chapter-head">
       <div class="eyebrow">第 2 篇 · 原理</div>
       <h1>第 7 章　疏散：对象搬家、PLAB 与失败处理</h1>
-      <p class="lead">Evacuation 完整流程、PLAB 与转发指针；Evacuation Failure（to-space exhausted）的成因与后果；为什么多数 Full GC 都能追到一次失败的疏散。</p>
+      <p class="lead">
+        Young GC 和 Mixed GC 在 G1 代码里其实是同一种东西——<strong>疏散暂停（Evacuation Pause）</strong>：把收集集里的存活对象复制到空闲 Region，然后把搬空的区整块归还。
+        这一章拆开这场「暂停内的大搬家」：对象怎么复制、转发指针怎么让引用安全改道、每个 GC 线程手里的 PLAB 是什么，以及 G1 最不想遇到的意外——<strong>疏散失败</strong>（Evacuation Failure）和它背后的 Full GC 兜底。
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 7 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：进阶</span>
+        <span class="chip">约 22 分钟</span>
+        <span class="chip">前置：第 6 章</span>
+        <span class="chip chip-teal">配图 5 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
+
+      <!-- ============ 7.1 ============ -->
+      <h2 id="s7-1"><span class="h-num">7.1</span><span class="h-text">疏散是什么：G1 的复制式回收</span></h2>
+
+      <p>前两章一直在说「把存活对象复制到新区、把旧区整块还回去」，现在把它正式化：</p>
+
+      <div class="callout key">
+        <span class="c-label">疏散（Evacuation）= 复制 + 整区释放</span>
+        <p>一次疏散暂停的收集集（CSet）包括：<strong>全部 Eden 区 + 全部 Survivor 区</strong>（Young GC 与 Mixed GC 都有），若是 <strong>Mixed GC</strong> 再加上第 6 章选出的 <strong>Old 收集组</strong>。G1 在 STW 暂停内并行地遍历 CSet 的存活对象，把它们复制到从 Free 池领取的新区（存活对象去新 Survivor，年龄达标 / 老对象去新 Old 区），同时把所有指向它们的引用改到新地址；搬空后，<strong>CSet 里的区整个还给 Free 池</strong>——旧区里残留的垃圾不需要逐个清理。</p>
       </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <p>因为有「整区归还」这一步，G1 的局部回收天然没有碎片：只要一个区被选中回收，它要么被全部搬空变 Free，要么一个对象都不动。一次疏散暂停内部大致分三段：</p>
+
+      <ol>
+        <li><strong>准备（Pre-Evacuate）</strong>：确定本轮 CSet 与区属性；为疏散准备卡表（把 CSet 各区的 RSet 与剩余脏卡队列合并成「待扫描清单」，第 4 章）；筛选 Humongous 急切回收候选（第 3 章）；初始化 PLAB 与疏散统计。</li>
+        <li><strong>疏散（Evacuate，并行）</strong>：各 GC worker 扫描根与脏卡，发现指向 CSet 的引用就复制对象、修正引用；每个线程在自己的 PLAB 里分配目标空间（7.3）；遇到已转发的对象直接改指新地址（7.2）。</li>
+        <li><strong>收尾（Post-Evacuate）</strong>：处理引用对象（软 / 弱 / 虚 / finalizer）与代码根收尾；<strong>恢复疏散失败的区</strong>（7.4）；释放 CSet 里的区、更新存活统计与 RSet；处理「重脏」的卡与急切回收 Humongous；向预测模型回填本轮数据（第 6 章）。</li>
+      </ol>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 400" role="img" aria-label="一次疏散暂停的收集集与复制流向：收集集包含全部 Eden 区、全部 Survivor 区，Mixed GC 还包含选中的 Old 区；存活年轻对象复制到新 Survivor 区，晋升对象和 Old 区存活对象复制到新 Old 区，死亡对象不复制随整区释放；目标区从 Free 池领取，搬空的收集集区立即回到 Free 池">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">一次疏散暂停：CSet 的活对象去哪儿，空出来的区回哪儿</text>
+
+            <!-- col 1: CSet -->
+            <rect x="30" y="44" width="220" height="272" rx="12" class="svg-panel"/>
+            <text x="46" y="68" font-size="11.6" font-weight="800" class="svg-ink">① CSet：本轮要回收的区</text>
+            <rect x="44" y="80" width="192" height="50" rx="9" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="58" y="101" font-size="10.6" font-weight="800" class="svg-blue">Eden 区（全部）</text>
+            <text x="58" y="117" font-size="9.2" class="svg-ink2">存活 → 新 Survivor 或升 Old</text>
+            <rect x="44" y="142" width="192" height="50" rx="9" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="58" y="163" font-size="10.6" font-weight="800" class="svg-teal">Survivor 区（全部）</text>
+            <text x="58" y="179" font-size="9.2" class="svg-ink2">存活 → 新 Survivor 或升 Old</text>
+            <rect x="44" y="204" width="192" height="50" rx="9" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="58" y="225" font-size="10.6" font-weight="800" class="svg-violet">选中的 Old 区（仅 Mixed）</text>
+            <text x="58" y="241" font-size="9.2" class="svg-ink2">存活 → 新 Old；死亡随区释放</text>
+            <text x="48" y="282" font-size="9.2" class="svg-muted">搬空的区整块归还，</text>
+            <text x="48" y="297" font-size="9.2" class="svg-muted">未存活对象无需逐个清理。</text>
+
+            <!-- col1 -> col2 arrow -->
+            <line x1="252" y1="180" x2="274" y2="180" stroke="#7c3aed" stroke-width="2.2"/>
+            <polygon points="278,180 270,175 270,185" fill="#7c3aed"/>
+            <text x="264" y="166" text-anchor="middle" font-size="8.8" class="svg-muted">逐个</text>
+            <text x="264" y="200" text-anchor="middle" font-size="8.8" class="svg-muted">判定</text>
+
+            <!-- col 2: destinations -->
+            <rect x="282" y="44" width="300" height="272" rx="12" class="svg-panel"/>
+            <text x="298" y="68" font-size="11.6" font-weight="800" class="svg-ink">② 对象去向：按年龄与空间判定</text>
+            <rect x="296" y="80" width="272" height="50" rx="9" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="310" y="101" font-size="10.6" font-weight="800" class="svg-teal">复制到新 Survivor 区（年龄 +1）</text>
+            <text x="310" y="117" font-size="9.2" class="svg-ink2">未达晋升年龄、且 Survivor 放得下</text>
+            <rect x="296" y="142" width="272" height="50" rx="9" fill="#7c3aed" fill-opacity=".10" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="310" y="163" font-size="10.6" font-weight="800" class="svg-violet">复制到新 Old 区（晋升 / 老对象疏散）</text>
+            <text x="310" y="179" font-size="9.2" class="svg-ink2">年龄 ≥ MaxTenuringThreshold(15) / Survivor 装不下 / Old 候选</text>
+            <rect x="296" y="204" width="272" height="50" rx="9" fill="#94a3b8" fill-opacity=".12" stroke="#94a3b8" stroke-opacity=".5"/>
+            <text x="310" y="225" font-size="10.6" font-weight="800" class="svg-ink">死亡对象：不复制</text>
+            <text x="310" y="241" font-size="9.2" class="svg-ink2">原地留在 CSet 区里，随整区一起变 Free</text>
+            <text x="298" y="282" font-size="9.2" class="svg-muted">复制是「按需」的：标记为活的对象才搬；</text>
+            <text x="298" y="297" font-size="9.2" class="svg-muted">引用来自根 + RSet 合并后的脏卡（第 4 章）。</text>
+
+            <!-- col2 -> col3 arrow -->
+            <line x1="584" y1="180" x2="606" y2="180" stroke="#0d9488" stroke-width="2.2"/>
+            <polygon points="610,180 602,175 602,185" fill="#0d9488"/>
+
+            <!-- col 3: free pool cycle -->
+            <rect x="620" y="44" width="250" height="272" rx="12" class="svg-panel"/>
+            <text x="636" y="68" font-size="11.6" font-weight="800" class="svg-ink">③ to-space 从 Free 池来，再回 Free 池</text>
+            <rect x="636" y="82" width="218" height="46" rx="9" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="745" y="102" text-anchor="middle" font-size="10.6" font-weight="800" class="svg-ink">Free 池（空闲 Region）</text>
+            <text x="745" y="118" text-anchor="middle" font-size="9" class="svg-muted">目标空间的唯一来源</text>
+            <line x1="745" y1="128" x2="745" y2="148" stroke="#0d9488" stroke-width="1.8"/>
+            <polygon points="745,152 740,144 750,144" fill="#0d9488"/>
+            <text x="755" y="145" font-size="8.8" class="svg-teal">领区</text>
+            <rect x="636" y="154" width="218" height="46" rx="9" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="745" y="174" text-anchor="middle" font-size="10.4" font-weight="800" class="svg-blue">新 Survivor / 新 Old 区</text>
+            <text x="745" y="190" text-anchor="middle" font-size="9" class="svg-ink2">接受复制（见 7.3 的 PLAB）</text>
+            <rect x="636" y="224" width="218" height="46" rx="9" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".5"/>
+            <text x="745" y="244" text-anchor="middle" font-size="10.4" font-weight="800" class="svg-ink">搬空的 CSet 区</text>
+            <text x="745" y="260" text-anchor="middle" font-size="9" class="svg-ink2">立即归还 Free 池</text>
+            <path d="M 636 247 L 622 247 L 622 105 L 632 105" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5 4"/>
+            <polygon points="636,105 628,100 628,110" fill="#94a3b8"/>
+            <text x="636" y="294" font-size="8.8" class="svg-muted">Humongous 通常不搬：不在 CSet 里，</text>
+            <text x="636" y="308" font-size="8.8" class="svg-muted">靠急切回收 / 标记清理 / Full GC 处理。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="330" width="840" height="56" rx="10" class="svg-panel"/>
+            <text x="46" y="350" font-size="10.4" class="svg-ink2">· 为什么「局部回收」不会碎片化：每次只选一部分区，但所选区要么被搬空整区归还，要么不动——活对象总是被紧凑地复制到新区。</text>
+            <text x="46" y="368" font-size="10.4" class="svg-ink2">· 整个复制发生在同一次 STW 暂停内：暂停里找齐并修正所有指向 CSet 的引用，所以 G1 不需要跨暂停的转发结构（对比第 9 章的 ZGC）。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-1</span>
+          <span>疏散暂停的输入、去向与空间闭环：CSet 的活对象被复制到从 Free 池领取的新区，搬空的旧区立即回 Free；死亡对象不复制、随区释放。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.2 ============ -->
+      <h2 id="s7-2"><span class="h-num">7.2</span><span class="h-text">复制一个对象：转发指针、年龄与引用修正</span></h2>
+
+      <p>暂停里可能有几十个 GC 线程同时在复制、在扫描引用。当某个线程顺着一条引用 <code>R → obj</code> 找过去时，<code>obj</code> 有四种可能：不在 CSet 里（不搬，最多顺手改个地址）；在 CSet 里且<strong>已经复制过</strong>（旧对象头上已写转发指针）；在 CSet 里且<strong>还没复制</strong>；复制失败（7.4）。真正执行复制的那次，做的是下面这一串动作：</p>
+
+      <ol>
+        <li><strong>算年龄与去向</strong>：对象年龄存在对象头（mark word）里。复制前先 <code>age + 1</code>：若 <code>age</code> 达到 <code>MaxTenuringThreshold</code>（默认 15），或所属 Survivor 空间 / 存活预测判断放不下，目标就是 <strong>Old</strong>；否则目标是 <strong>Survivor</strong>。来自 Old 候选区的对象天然去 <strong>Old</strong>（它已经是老对象）。</li>
+        <li><strong>在目标 PLAB 里划空间</strong>：向自己线程的 PLAB 要一块 <code>对象大小</code> 的空间（7.3）。</li>
+        <li><strong>拷贝字节</strong>：把对象头（不含 forwarding 状态的新 mark word）与所有字段原样拷贝到新地址——对象图里的引用字段此时仍指向旧位置，稍后由其他线程 / 后续扫描逐个修正。</li>
+        <li><strong>安装转发指针（forwarding pointer）</strong>：把<strong>旧对象</strong>的 mark word 改写成「转发状态 + 新地址」，指向新对象。这一步用原子 CAS（<code>forward_to_atomic</code>）：如果两个线程同时撞上同一个未复制对象，只有一个 CAS 成功当「复制者」，另一个拿到已安装的转发指针，直接返回新地址——<strong>不会重复复制</strong>。</li>
+        <li><strong>改写引用字段</strong>：把当前扫描到的那条引用改成新地址；如果发现目标区是已跟踪 RSet 的区（例如复制进了 Old），还要为新位置的入向引用补充记账（更新 RSet，确保以后别人能通过 RSet 找到它）。</li>
+      </ol>
+
+      <div class="callout key">
+        <span class="c-label">为什么「旧对象头上留转发指针」就够了？</span>
+        <p>因为 G1 的复制全程在 <strong>STW 暂停</strong>里进行。暂停期间还可能有一些引用暂时没被改成新地址（比如还没扫到的那张卡里的字段），它们仍指向旧对象——一旦被扫描到，看到旧对象 mark word 的转发指针，就能立刻找到新位置（不会再复制一遍），然后把引用改正。等到暂停结束，<strong>所有</strong>指向 CSet 的引用（根 + 所有相关脏卡 + 被复制对象自身的字段）都已经修正完毕；CSet 整区释放，转发指针也随之作废。<strong>G1 不需要跨 GC 的转发表，也不需要读屏障自愈</strong>——这是它和 ZGC 并发重定位最本质的区别。</p>
+      </div>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 396" role="img" aria-label="转发指针与引用修正示意图：复制前两条引用 R 与 R2 指向 CSet 里的旧对象，旧对象 mark word 记录年龄 age=3；复制后新对象位于 to 区、年龄加为 4，旧对象的 mark word 被改写为转发指针指向新对象，指向旧对象的引用被改为指向新对象，尚未改写的引用也能通过转发指针找到新地址而不会重复复制">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">复制一个对象：先在新家安顿好，再把旧家的门牌改成「搬去这儿」</text>
+
+            <!-- panel 1 before -->
+            <rect x="30" y="42" width="840" height="128" rx="12" class="svg-panel"/>
+            <text x="46" y="64" font-size="11.2" font-weight="800" class="svg-ink">① 复制前：引用 R、R2 指向 CSet 里的旧对象 @ from 区</text>
+
+            <rect x="52" y="82" width="96" height="34" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="100" y="103" text-anchor="middle" font-size="9.6" class="svg-ink2">引用字段 R</text>
+            <rect x="52" y="124" width="96" height="30" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="100" y="143" text-anchor="middle" font-size="9.6" class="svg-ink2">引用字段 R2</text>
+
+            <line x1="148" y1="99" x2="224" y2="106" stroke="#7c3aed" stroke-width="1.8"/>
+            <polygon points="228,107 220,102 221,110" fill="#7c3aed"/>
+            <line x1="148" y1="139" x2="224" y2="124" stroke="#7c3aed" stroke-width="1.8"/>
+            <polygon points="228,122 221,119 219,127" fill="#7c3aed"/>
+
+            <rect x="234" y="78" width="250" height="80" rx="10" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".55"/>
+            <text x="248" y="98" font-size="10.6" font-weight="800" class="svg-blue">旧对象 @ from 区（CSet 中）</text>
+            <text x="248" y="116" font-size="9.4" class="svg-ink2">mark word：age = 3 · 正常对象头</text>
+            <text x="248" y="132" font-size="9.4" class="svg-ink2">字段：f → …；g → …（引用图继续）</text>
+            <text x="248" y="148" font-size="9.4" class="svg-ink2">大小 size = 48 B</text>
+
+            <rect x="560" y="90" width="290" height="56" rx="10" fill="#f7f9fd" stroke="#dfe6f1"/>
+            <text x="574" y="112" font-size="9.6" class="svg-ink2">线程扫描到 R → 旧对象：</text>
+            <text x="574" y="130" font-size="9.6" class="svg-ink2">尚未转发 → 由本线程执行复制（步骤 1–5）</text>
+
+            <!-- panel 2 after -->
+            <rect x="30" y="184" width="840" height="148" rx="12" class="svg-panel"/>
+            <text x="46" y="206" font-size="11.2" font-weight="800" class="svg-ink">② 复制后：旧对象 mark word = 转发指针 → 新对象；引用被改写</text>
+
+            <rect x="48" y="220" width="236" height="94" rx="10" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="62" y="240" font-size="10.4" font-weight="800" class="svg-red">旧对象 @ from 区（已转发）</text>
+            <text x="62" y="258" font-size="9.2" class="svg-ink2">mark word = forwarding ptr →</text>
+            <text x="62" y="274" font-size="9.2" class="svg-ink2">对象体不再被读取；</text>
+            <text x="62" y="290" font-size="9.2" class="svg-ink2">暂停结束随整区释放，转发指针作废</text>
+
+            <rect x="304" y="226" width="96" height="34" rx="7" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".55"/>
+            <text x="352" y="247" text-anchor="middle" font-size="9.2" class="svg-ink2">R（已改写）</text>
+            <line x1="400" y1="243" x2="411" y2="243" stroke="#0d9488" stroke-width="1.8"/>
+            <polygon points="416,243 408,238 408,248" fill="#0d9488"/>
+
+            <line x1="284" y1="282" x2="409" y2="282" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="416,282 407,277 407,287" fill="#7c3aed"/>
+            <text x="350" y="274" text-anchor="middle" font-size="8.8" class="svg-violet">转发指针</text>
+
+            <rect x="420" y="220" width="250" height="94" rx="10" fill="#0d9488" fill-opacity=".12" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="434" y="240" font-size="10.4" font-weight="800" class="svg-teal">新对象 @ to 区（Survivor / Old）</text>
+            <text x="434" y="258" font-size="9.2" class="svg-ink2">mark word：age = 4 · 正常对象头</text>
+            <text x="434" y="274" font-size="9.2" class="svg-ink2">字段 f、g 原样拷贝（随后逐个修正）</text>
+            <text x="434" y="290" font-size="9.2" class="svg-ink2">在目标 PLAB 中分配（7.3）；进了 Old 要更新 RSet</text>
+
+            <rect x="686" y="220" width="170" height="94" rx="10" fill="#7c3aed" fill-opacity=".07" stroke="#7c3aed" stroke-opacity=".45"/>
+            <text x="698" y="240" font-size="9.6" font-weight="800" class="svg-violet">并发撞车？</text>
+            <text x="698" y="258" font-size="9" class="svg-ink2">forward_to_atomic</text>
+            <text x="698" y="274" font-size="9" class="svg-ink2">CAS 只有一个线程成功：</text>
+            <text x="698" y="290" font-size="9" class="svg-ink2">复制者干活，</text>
+            <text x="698" y="304" font-size="9" class="svg-ink2">其他人直接拿新地址。</text>
+
+            <text x="46" y="327" font-size="9.2" class="svg-ink2">还没扫到的引用（如 R2）被扫到时：发现旧对象已转发 → 直接改指新对象，不再复制。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="344" width="840" height="38" rx="10" class="svg-panel"/>
+            <text x="46" y="368" font-size="10.2" class="svg-ink2">对比：ZGC 并发搬移 → 需要页侧转发表与读屏障按需自愈；G1 暂停内搬完并改齐所有引用 → 对象头里的转发指针只活在这一次暂停里。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-2</span>
+          <span>复制与转发指针：旧对象 mark word 记录新地址，已改写的引用直接指向新家，未扫到的引用经转发指针也只会改指、不会重复复制。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.3 ============ -->
+      <h2 id="s7-3"><span class="h-num">7.3</span><span class="h-text">PLAB：每个 GC 线程发一块「搬家专用缓冲区」</span></h2>
+
+      <p>复制对象时目标空间从哪来？如果所有 GC worker 每复制一个对象都去抢同一个区的分配指针，锁竞争会把并行疏散拖垮——这正是 TLAB 在业务分配侧要解决的问题，G1 在疏散侧的同款答案是 <strong>PLAB（Promotion Local Allocation Buffer，晋升本地分配缓冲）</strong>。</p>
+
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong>是什么</strong>：GC 期间，G1 从 Free 池领取专门的分配区（Survivor 分配区 / Old 分配区），再切成一块块 PLAB 发给各个 GC worker。worker 在自己的 PLAB 里用指针前移（bump-pointer）连续复制对象，<strong>全程无锁</strong>。</li>
+        <li><strong>按目的地分开</strong>：<code>G1PLABAllocator</code> 为每个线程按「目标类型（Survivor / Old）」管理不同的 PLAB 缓冲——因为存活对象和晋升对象落在不同的区里，不能混用。按 NUMA 架构还会结合来源节点（node index）选择缓冲，减少跨节点访问（JEP 345）。</li>
+        <li><strong>PLAB 用完或放不下当前对象时</strong>：当前 PLAB 剩余空间不够对象大小时，线程会「退休」这块 PLAB，向 G1 申请一块新 PLAB（或由分配区直接分配）；如果目标类型的分配区 / 空闲区彻底拿不到空间，这次复制就失败，进入<strong>疏散失败</strong>（7.4）。</li>
+        <li><strong>已申请但没用掉的空间就是浪费</strong>：每个 PLAB 尾部没塞满的部分叫 <strong>waste</strong>；对象分配后又因故回退的（如并发撞车发现别人已经复制了该对象，把刚划的空间 <code>undo_allocation</code> 还回去）叫 <strong>undo waste</strong>；整个分配区末尾剩余的叫 <strong>region end waste</strong>。这些都是「安全系数 2.2」里的 <code>+10% PLAB 浪费</code> 所预留的代价（第 6 章）。</li>
+        <li><strong>PLAB 大小自适应</strong>（<code>ResizePLAB</code> 默认开）：每轮 GC 后，<code>G1EvacStats</code> 用上轮的 waste / undo waste / 实际复制量计算「下一个理想 PLAB 大小」，目标是把浪费控制在 <code>TargetPLABWastePct</code>（默认 10%）以内；计算假设最后一个 PLAB 平均半满（<code>G1LastPLABAverageOccupancy=50%</code>），再按 <code>PLABWeight=75</code>（指数衰减平均）平滑更新——既不过大导致浪费，也不过小导致频繁换 PLAB。</li>
       </ul>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 404" role="img" aria-label="PLAB 示意图：GC 期间从 Free 池领取的 Old 分配区被切给多个 GC 线程作为 PLAB，每个线程在自己的 PLAB 里连续复制对象，PLAB 尾部有未用完的 waste；对象放不下时退休当前 PLAB 换新的或直接分配；分配失败触发疏散失败">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">PLAB：GC 线程的「搬家缓冲区」，用完一块再领一块</text>
+
+            <!-- region bar -->
+            <text x="40" y="56" font-size="10" class="svg-muted">本轮从 Free 池领来的 Old 分配区（一个 Region，供疏散复制用）</text>
+            <rect x="40" y="66" width="820" height="64" rx="8" fill="#94a3b8" fill-opacity=".10" stroke="#94a3b8" stroke-opacity=".5"/>
+
+            <!-- PLAB A -->
+            <rect x="48" y="74" width="252" height="48" rx="5" fill="#2563eb" fill-opacity=".10" stroke="#2563eb" stroke-opacity=".55"/>
+            <rect x="56" y="82" width="58" height="32" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="118" y="82" width="42" height="32" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="164" y="82" width="68" height="32" rx="3" fill="#2563eb" fill-opacity=".35"/>
+            <rect x="236" y="82" width="56" height="32" rx="3" fill="#ef4444" fill-opacity=".22" stroke="#ef4444" stroke-opacity=".55" stroke-dasharray="3 2"/>
+            <text x="174" y="138" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-blue">Worker A 的 PLAB</text>
+            <text x="264" y="112" text-anchor="middle" font-size="8.4" class="svg-red">waste</text>
+
+            <!-- PLAB B -->
+            <rect x="308" y="74" width="252" height="48" rx="5" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".55"/>
+            <rect x="316" y="82" width="70" height="32" rx="3" fill="#0d9488" fill-opacity=".35"/>
+            <rect x="390" y="82" width="50" height="32" rx="3" fill="#0d9488" fill-opacity=".35"/>
+            <rect x="444" y="82" width="48" height="32" rx="3" fill="#0d9488" fill-opacity=".35"/>
+            <rect x="496" y="82" width="56" height="32" rx="3" fill="#ef4444" fill-opacity=".22" stroke="#ef4444" stroke-opacity=".55" stroke-dasharray="3 2"/>
+            <text x="434" y="138" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-teal">Worker B 的 PLAB</text>
+            <text x="524" y="112" text-anchor="middle" font-size="8.4" class="svg-red">waste</text>
+
+            <!-- PLAB C -->
+            <rect x="568" y="74" width="180" height="48" rx="5" fill="#7c3aed" fill-opacity=".09" stroke="#7c3aed" stroke-opacity=".55"/>
+            <rect x="576" y="82" width="60" height="32" rx="3" fill="#7c3aed" fill-opacity=".30"/>
+            <rect x="640" y="82" width="44" height="32" rx="3" fill="#7c3aed" fill-opacity=".30"/>
+            <rect x="688" y="82" width="52" height="32" rx="3" fill="#ef4444" fill-opacity=".22" stroke="#ef4444" stroke-opacity=".55" stroke-dasharray="3 2"/>
+            <text x="658" y="138" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-violet">Worker C 的 PLAB</text>
+
+            <!-- remaining -->
+            <rect x="756" y="74" width="94" height="48" rx="5" fill="#94a3b8" fill-opacity=".14" stroke="#94a3b8" stroke-opacity=".45" stroke-dasharray="4 3"/>
+            <text x="803" y="96" text-anchor="middle" font-size="8.8" class="svg-muted">分配区剩余</text>
+            <text x="803" y="110" text-anchor="middle" font-size="8.8" class="svg-muted">切给下一个 PLAB</text>
+            <line x1="756" y1="62" x2="756" y2="138" stroke="#0d9488" stroke-width="1.8"/>
+            <polygon points="756,66 751,74 761,74" fill="#0d9488"/>
+            <text x="752" y="158" text-anchor="end" font-size="8.8" class="svg-teal">分配指针 top：每切一块 PLAB 往右走</text>
+            <text x="174" y="212" text-anchor="middle" font-size="8.6" class="svg-muted">各块内的矩形 = 连续复制进来的对象</text>
+
+            <!-- three explanation cards -->
+            <rect x="36" y="230" width="270" height="82" rx="10" class="svg-panel"/>
+            <text x="50" y="252" font-size="10.2" font-weight="800" class="svg-red">① PLAB 尾部 waste</text>
+            <text x="50" y="270" font-size="9.2" class="svg-ink2">对象放不下剩余空间时的碎片；G1 每轮</text>
+            <text x="50" y="285" font-size="9.2" class="svg-ink2">按 TargetPLABWastePct=10% 的目标调</text>
+            <text x="50" y="300" font-size="9.2" class="svg-ink2">PLAB 大小（ResizePLAB 默认开启）。</text>
+
+            <rect x="318" y="230" width="270" height="82" rx="10" class="svg-panel"/>
+            <text x="332" y="252" font-size="10.2" font-weight="800" class="svg-amber">② undo waste 与放不下</text>
+            <text x="332" y="270" font-size="9.2" class="svg-ink2">并发撞车发现别人已复制 → undo_allocation</text>
+            <text x="332" y="285" font-size="9.2" class="svg-ink2">回退刚划的空间；对象比剩余 PLAB 大 →</text>
+            <text x="332" y="300" font-size="9.2" class="svg-ink2">退休当前 PLAB，切新 PLAB 或直接分配。</text>
+
+            <rect x="600" y="230" width="264" height="82" rx="10" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".5"/>
+            <text x="614" y="252" font-size="10.2" font-weight="800" class="svg-red">③ 拿不到空间 = 疏散失败</text>
+            <text x="614" y="270" font-size="9.2" class="svg-ink2">目标类型的分配区耗尽、Free 池也领不到</text>
+            <text x="614" y="285" font-size="9.2" class="svg-ink2">新区 → 复制失败，进入 7.4 的疏散失败</text>
+            <text x="614" y="300" font-size="9.2" class="svg-ink2">处理（自转发原地保留）。</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="324" width="840" height="62" rx="10" class="svg-panel"/>
+            <text x="46" y="346" font-size="10.2" class="svg-ink2">自适应：下一轮 PLAB 大小 ← 按上轮 waste / undo waste / 实际复制量计算理想值（假设最后一个 PLAB 平均半满，G1LastPLABAverageOccupancy=50%），</text>
+            <text x="46" y="362" font-size="10.2" class="svg-ink2">再用 PLABWeight=75 的指数衰减平均平滑更新——不过大（浪费）也不过小（频繁换 PLAB）。</text>
+            <text x="46" y="378" font-size="10.2" class="svg-ink2">这也是第 6 章 Eden 预测安全系数里「(100 + TargetPLABWastePct)/100 = 1.1」的来源：给 PLAB 尾部浪费预留 10% 目标空间。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-3</span>
+          <span>一个 Old 分配区被切成多块 PLAB 发给各 GC 线程：块内连续复制对象，尾部 waste；拿不到新空间时复制失败触发疏散失败。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.4 ============ -->
+      <h2 id="s7-4"><span class="h-num">7.4</span><span class="h-text">疏散失败（Evacuation Failure）：原地不动的应急方案</span></h2>
+
+      <p>如果疏散过程中要复制一个对象，却<strong>拿不到目标空间</strong>，或者这个对象<strong>根本不能移动</strong>，就会发生 <strong>Evacuation Failure（疏散失败）</strong>。G1 会在暂停日志里明示原因（JDK 25 的 <code>G1EvacFailureRegions</code> 把每个失败区记为两种原因之一或两者）：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">原因 1 · Allocation（没空间）</span>
+          <h4>to-space 耗尽</h4>
+          <p>Survivor / Old 的目标分配区与 Free 区都领不到新的区：常见于存活率预测偏低（实际活对象比预测多）、Eden 太大、IHOP 触发太晚导致老年代快满、堆总余量不足。<br>日志：<code>(Evacuation Failure: Allocation)</code></p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">原因 2 · Pinned（被钉住）</span>
+          <h4>JNI 临界区里的数组不能搬</h4>
+          <p>JNI 的 <code>GetPrimitiveArrayCritical</code> 等临界区会「钉住」数组对象（<code>typeArray</code>），要求地址不能动。JDK 22 的 JEP 423（Region Pinning）让 G1 遇到钉住对象时把所在区标记为 pinned、放弃搬该区部分对象，而不是像以前那样直接卡住整个 GC。<br>日志：<code>(Evacuation Failure: Pinned)</code></p>
+        </div>
+      </div>
+
+      <div class="callout note">
+        <span class="c-label">旧术语对照：to-space exhausted</span>
+        <p>很多资料（包括本册第 1 章与导读里的问题清单）把疏散失败现象称作 <strong>to-space exhausted</strong>——意思是「目标空间（to-space）耗尽」。在 JDK 25 的 GC 日志里，它的具体表现形式是暂停名末尾追加 <code>(Evacuation Failure: Allocation)</code> 或 <code>(Evacuation Failure: Pinned)</code>；看到旧文章写 to-space exhausted，指的就是这里说的疏散失败。</p>
+      </div>
+
+      <p>失败发生后，G1 不会崩溃，也不会把暂停半途而废，而是走一条很巧妙的应急路线：</p>
+
+      <ol>
+        <li><strong>把旧对象自己转发给自己（self-forward）</strong>：既然搬不走，就让这个对象留在原地「冒充已复制」。线程用 CAS 把旧对象的 mark word 写成指向自己的转发指针（<code>forward_to_self_atomic</code>），返回旧地址；同时把这个对象记入标记位图（<code>mark_evac_failure_object</code>），并把它所在的 Region 记入<strong>疏散失败区集合</strong>（<code>G1EvacFailureRegions</code>）。之后扫描线程遇到它，看到「已转发」就直接用原地址，不会再尝试复制。</li>
+        <li><strong>引用保持不变、仍然正确</strong>：因为对象压根没动，之前指向它的引用不需要改。这就是「自转发」的妙处：让「不搬」在算法上和「搬了」长得一模一样。</li>
+        <li><strong>暂停后段恢复失败区（Restore）</strong>：疏散结束后，<code>RestoreEvacFailureRegionsTask</code> 遍历全部失败区：把自转发标记去掉、把区里的死空隙填成 filler 对象、只保留活对象；再把失败区<strong>转为 Old</strong>（<code>handle_evacuation_failure</code>：卸下存活率年龄组、清理年龄与 RSet 跟踪状态等），记为 <strong>retained</strong> 区，等后续 Mixed GC 再尝试回收（受 <code>G1RetainRegionLiveThresholdPercent=85%</code> 等约束）。</li>
+        <li><strong>后果与升级</strong>：失败区没有释放空间，本轮回收不彻底，空闲 Region 更紧张。如果接下来的分配仍然找不到空间（<code>satisfy_failed_allocation</code> 里扩容也无效），G1 只能升级为 <strong>Full GC</strong>（7.5 节）。</li>
+      </ol>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 404" role="img" aria-label="疏散失败处理流程：复制失败分 Allocation（没空间）与 Pinned（被钉住）两类；把旧对象 mark word 写成指向自己的自转发指针并记录失败区；暂停后段 Restore 任务去掉自转发、把死空隙填成 filler、保留活对象；失败区转为 Old 的 retained 区等待下次 Mixed；若后续分配仍失败则升级为 Full GC">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">疏散失败不是崩溃：自转发原地保留 → 恢复 → 转 Old 等待下次再收</text>
+
+            <!-- top flow -->
+            <rect x="32" y="54" width="170" height="66" rx="10" fill="#ef4444" fill-opacity=".10" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="46" y="76" font-size="10.4" font-weight="800" class="svg-red">复制对象失败</text>
+            <text x="46" y="93" font-size="9" class="svg-ink2">Allocation：目标空间没了</text>
+            <text x="46" y="107" font-size="9" class="svg-ink2">Pinned：JNI 钉住的数组</text>
+
+            <line x1="202" y1="87" x2="222" y2="87" stroke="#7c3aed" stroke-width="2"/>
+            <polygon points="226,87 218,82 218,92" fill="#7c3aed"/>
+
+            <rect x="230" y="54" width="210" height="66" rx="10" fill="#7c3aed" fill-opacity=".09" stroke="#7c3aed" stroke-opacity=".55"/>
+            <text x="244" y="76" font-size="10.4" font-weight="800" class="svg-violet">① 自转发（self-forward）</text>
+            <text x="244" y="93" font-size="9" class="svg-ink2">旧对象 mark word → 指向自己</text>
+            <text x="244" y="107" font-size="9" class="svg-ink2">记入标记位图 + 疏散失败区集合</text>
+
+            <line x1="440" y1="87" x2="460" y2="87" stroke="#d97706" stroke-width="2"/>
+            <polygon points="464,87 456,82 456,92" fill="#d97706"/>
+
+            <rect x="468" y="54" width="200" height="66" rx="10" fill="#d97706" fill-opacity=".09" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="482" y="76" font-size="10.4" font-weight="800" class="svg-amber">② 暂停后段 Restore</text>
+            <text x="482" y="93" font-size="9" class="svg-ink2">去自转发；死空隙填 filler；</text>
+            <text x="482" y="107" font-size="9" class="svg-ink2">只保留活对象、整个区可解析</text>
+
+            <line x1="668" y1="87" x2="688" y2="87" stroke="#0d9488" stroke-width="2"/>
+            <polygon points="692,87 684,82 684,92" fill="#0d9488"/>
+
+            <rect x="696" y="54" width="172" height="66" rx="10" fill="#0d9488" fill-opacity=".09" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="710" y="76" font-size="10.4" font-weight="800" class="svg-teal">③ 转 Old（retained）</text>
+            <text x="710" y="93" font-size="9" class="svg-ink2">清年龄组与 RSet 状态；</text>
+            <text x="710" y="107" font-size="9" class="svg-ink2">后续 Mixed GC 再尝试回收</text>
+
+            <!-- escalation -->
+            <line x1="782" y1="120" x2="782" y2="162" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="782,166 777,158 787,158" fill="#ef4444"/>
+            <rect x="696" y="170" width="172" height="64" rx="10" fill="#ef4444" fill-opacity=".08" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="710" y="192" font-size="10" font-weight="800" class="svg-red">分配仍失败</text>
+            <text x="710" y="208" font-size="9" class="svg-ink2">→ 升级 Full GC</text>
+            <text x="710" y="222" font-size="9" class="svg-ink2">（整堆标记-压缩，7.5）</text>
+
+            <!-- why box -->
+            <rect x="32" y="150" width="200" height="96" rx="10" class="svg-panel"/>
+            <text x="46" y="172" font-size="10.2" font-weight="800" class="svg-ink">常见诱因</text>
+            <text x="46" y="190" font-size="9" class="svg-ink2">· 存活率预测偏低</text>
+            <text x="46" y="205" font-size="9" class="svg-ink2">· Eden 太大 / 晋升过快</text>
+            <text x="46" y="220" font-size="9" class="svg-ink2">· IHOP 太晚、老年代快满</text>
+            <text x="46" y="235" font-size="9" class="svg-ink2">· 堆余量不足 / JNI 钉住数组</text>
+
+            <!-- log box -->
+            <rect x="248" y="150" width="420" height="96" rx="10" class="svg-panel"/>
+            <text x="262" y="172" font-size="10.2" font-weight="800" class="svg-ink">日志长什么样（JDK 25）</text>
+            <text x="262" y="194" font-size="9.6" class="svg-ink2">Pause Young (Normal) (G1 Evacuation Pause)</text>
+            <text x="262" y="211" font-size="9.6" class="svg-red">    (Evacuation Failure: Allocation)</text>
+            <text x="262" y="228" font-size="9.6" class="svg-red">    (Evacuation Failure: Pinned)</text>
+            <text x="262" y="242" font-size="8.8" class="svg-muted">两种原因同时出现时用 " / " 连接，例如 Allocation / Pinned</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="272" width="840" height="106" rx="12" class="svg-panel"/>
+            <text x="46" y="294" font-size="10.6" font-weight="800" class="svg-ink">失败后的两笔账</text>
+            <text x="46" y="314" font-size="10.2" class="svg-ink2">· <tspan font-weight="700">正确性没丢</tspan>：对象没动、引用没改、自转发让所有扫描线程把它当成「已在原地」；Restore 后整个区仍然可解析，程序不会读到坏指针。</text>
+            <text x="46" y="332" font-size="10.2" class="svg-ink2">· <tspan font-weight="700">代价是空间</tspan>：失败区（retained）本轮一点没释放，老年代占用可能不降反升；它会被当成「几乎全是活对象」等高存活区，</text>
+            <text x="46" y="350" font-size="10.2" class="svg-ink2">  下一轮 Mixed GC 只有等存活率降下来才收得动（G1RetainRegionLiveThresholdPercent）。连续失败 → 空闲区耗尽 → Full GC。</text>
+            <text x="46" y="368" font-size="10.2" class="svg-ink2">· 线上如果看到 Evacuation Failure，通常说明：堆太小 / 晋升太快 / MaxGCPauseMillis 设太低导致 Eden 过小反而频繁 GC，或存在大数组被 JNI 长期钉住。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-4</span>
+          <span>疏散失败的两类原因与恢复四步：自转发保证引用仍然正确，Restore 清掉自转发并把失败区转 Old；空间持续不够就会升级 Full GC。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.5 ============ -->
+      <h2 id="s7-5"><span class="h-num">7.5</span><span class="h-text">Full GC：最后的兜底（Mark-Compact）</span></h2>
+
+      <p>疏散暂停是 G1 的「常规回收」，但它有三个绕不开的硬场景：</p>
+
+      <ul>
+        <li><strong>分配失败（疏散失败之后仍不够）：</strong>一轮 Young/Mixed 疏散完，应用继续分配新对象，发现老年代 / 整个堆实在腾不出空间——<code>satisfy_failed_allocation</code> 先尝试扩容，扩容也不行就执行 Full GC（<code>do_full_collection</code>，cause 为 <code>_g1_compaction_pause</code>）；如果完全没有可用区、请求的是无具体分配量的强制 GC，则走 <code>upgrade_to_full_collection</code>。</li>
+        <li><strong>Humongous 分配找不到连续区：</strong>大对象要连续多个 Free Region；分配前 G1 会做 IHOP 检查并可能先跑一轮回收，如果依然找不到连续空间，就只能靠 Full GC 压缩整堆来腾出连续区间。</li>
+        <li><strong>显式 System.gc()</strong>：未用 <code>-XX:+DisableExplicitGC</code> 屏蔽时会请求整堆回收——默认触发 Full GC；若开启 <code>-XX:+ExplicitGCInvokesConcurrent</code>，则改为走并发标记周期，而不是 STW 的 Full GC。此外堆收缩等特殊请求也可能触发 Full GC。</li>
+      </ul>
+
+      <p>一旦进入 Full GC，G1 退化成最传统的<strong>整堆标记-压缩（Mark-Compact）</strong>：并行标记整堆存活对象 → 计算每个对象压缩后的新位置 → 并行移动对象（JDK 10 的 JEP 307 把 G1 Full GC 的并行化补齐，之前是串行）→ 调整全部引用 → 整堆紧凑。它能彻底消除碎片、搬动或回收 Humongous，但<strong>工作量是整堆规模、全程 STW</strong>，停顿通常是常规疏散的几倍到几十倍，而且在日志里非常醒目：<code>Pause Full (G1 Compaction Pause)</code>、<code>Pause Full (G1 Humongous Allocation)</code>。</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 392" role="img" aria-label="G1 回收的三级退化阶梯：正常路径是 Young GC 与 Mixed GC 的局部疏散复制，停顿受 MaxGCPauseMillis 约束；次糟糕是 Evacuation Failure，自转发原地保留、失败区转 Old retained、本轮回收不彻底；最糟是 Full GC 整堆 STW 标记-压缩，可清碎片并移动 Humongous，但停顿最长">
+            <text x="30" y="26" font-size="12.5" font-weight="800" class="svg-ink">G1 回收的三级阶梯：设计目标是永远停在第一级</text>
+
+            <!-- step 1 -->
+            <rect x="34" y="188" width="252" height="112" rx="12" fill="#0d9488" fill-opacity=".10" stroke="#0d9488" stroke-opacity=".55"/>
+            <text x="50" y="212" font-size="11.4" font-weight="800" class="svg-teal">① 正常路径：Young / Mixed GC</text>
+            <text x="50" y="232" font-size="9.4" class="svg-ink2">· 局部疏散：只复制 CSet 里的活对象</text>
+            <text x="50" y="248" font-size="9.4" class="svg-ink2">· 停顿几十 ~ 两百 ms，由预测模型约束</text>
+            <text x="50" y="264" font-size="9.4" class="svg-ink2">· 搬空的区立即回 Free，持续无碎片</text>
+            <text x="50" y="280" font-size="9.4" class="svg-ink2">· 日志：Pause Young (Normal / Mixed)</text>
+
+            <!-- arrow 1->2 -->
+            <path d="M 286 230 L 312 230 L 312 182 L 334 182" fill="none" stroke="#d97706" stroke-width="2"/>
+            <polygon points="338,182 330,177 330,187" fill="#d97706"/>
+            <text x="314" y="264" text-anchor="middle" font-size="8.8" class="svg-amber">复制失败</text>
+            <text x="314" y="278" text-anchor="middle" font-size="8.8" class="svg-amber">Allocation / Pinned</text>
+
+            <!-- step 2 -->
+            <rect x="342" y="132" width="252" height="112" rx="12" fill="#d97706" fill-opacity=".09" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="358" y="156" font-size="11.4" font-weight="800" class="svg-amber">② 次糟糕：Evacuation Failure</text>
+            <text x="358" y="176" font-size="9.4" class="svg-ink2">· 自转发原地保留，引用仍正确</text>
+            <text x="358" y="192" font-size="9.4" class="svg-ink2">· 失败区转 Old（retained），本轮没腾出空间</text>
+            <text x="358" y="208" font-size="9.4" class="svg-ink2">· 下轮 Mixed 可再试；空闲区更紧张</text>
+            <text x="358" y="224" font-size="9.4" class="svg-ink2">· 日志带 (Evacuation Failure: …)</text>
+
+            <!-- arrow 2->3 -->
+            <path d="M 594 174 L 620 174 L 620 126 L 640 126" fill="none" stroke="#ef4444" stroke-width="2"/>
+            <polygon points="644,126 636,121 636,131" fill="#ef4444"/>
+            <text x="608" y="208" text-anchor="middle" font-size="8.8" class="svg-red">空间仍不够</text>
+            <text x="608" y="222" text-anchor="middle" font-size="8.8" class="svg-red">分配持续失败</text>
+
+            <!-- step 3 -->
+            <rect x="648" y="62" width="220" height="126" rx="12" fill="#ef4444" fill-opacity=".09" stroke="#ef4444" stroke-opacity=".55"/>
+            <text x="664" y="86" font-size="11.4" font-weight="800" class="svg-red">③ 最糟：Full GC</text>
+            <text x="664" y="106" font-size="9.4" class="svg-ink2">· 整堆 STW 标记-压缩（Mark-Compact）</text>
+            <text x="664" y="122" font-size="9.4" class="svg-ink2">· 清碎片、可搬移 / 回收 Humongous</text>
+            <text x="664" y="138" font-size="9.4" class="svg-ink2">· 触发：分配失败 / Humongous 连续空间</text>
+            <text x="664" y="152" font-size="9.4" class="svg-ink2">  不足 / 显式请求</text>
+            <text x="664" y="168" font-size="9.4" class="svg-ink2">· 日志：Pause Full (G1 Compaction Pause)</text>
+            <text x="664" y="182" font-size="9.4" class="svg-ink2">· 停顿远大于常规疏散，是故障信号</text>
+
+            <!-- bottom bar -->
+            <rect x="30" y="314" width="840" height="62" rx="10" class="svg-panel"/>
+            <text x="46" y="336" font-size="10.4" class="svg-ink2">怎么尽量停在第一级？合理的堆余量（G1ReservePercent=10%）、让 IHOP 及时触发并发标记（第 6 章）、不把 MaxGCPauseMillis 设得过低、</text>
+            <text x="46" y="354" font-size="10.4" class="svg-ink2">控制 Humongous 大对象与 JNI 钉住时间；线上出现 Pause Full 或 Evacuation Failure，优先查堆大小、晋升速率与业务分配模式，而不是先加线程。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 7-5</span>
+          <span>G1 的三级回收场景与退化链：局部疏散 → 疏散失败（原地自转发）→ Full GC 整堆压缩；后两级都是需要排查的慢路径。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 7.6 ============ -->
+      <h2 id="s7-6"><span class="h-num">7.6</span><span class="h-text">常见误区与判断力</span></h2>
+
+      <div class="callout warn">
+        <span class="c-label">四个常见误解</span>
+        <ul>
+          <li><strong>「对象搬家时，所有引用都是等 GC 结束才改」——错。</strong>G1 的疏散是 STW，<strong>暂停内</strong>就把所有指向 CSet 的引用改完（根、RSet 合并后的脏卡、被复制对象的字段图）；暂停结束时没有残留的旧地址引用。</li>
+          <li><strong>「转发指针像 ZGC 那样常驻堆里」——不是。</strong>G1 的转发指针只写在本次暂停中被搬走的旧对象 mark word 里，暂停结束 CSet 整区归还后就不存在；它不跨 GC，也不对外暴露。</li>
+          <li><strong>「发生 Evacuation Failure 对象就丢了或程序会坏」——不会。</strong>自转发把「搬不走」伪装成「已搬走」，引用原封不动；Restore 任务清掉自转发、填好 filler，区转成 Old 保留下来。丢的是「这轮该腾出来的空间」，不是正确性。</li>
+          <li><strong>「G1 的 Full GC 还是单线程串行」——过时了。</strong>JDK 10（JEP 307）起 G1 的 Full GC 已并行化；它依然是整堆 STW 标记-压缩，停顿长，但不是串行时代的「单线程卡死」。</li>
+        </ul>
+      </div>
+
+      <div class="callout key">
+        <span class="c-label">把本章变成三个判断</span>
+        <ul>
+          <li><strong>看到日志出现 <code>(Evacuation Failure: Allocation)</code></strong>：说明复制时目标空间不够。先看本轮预测存活率与实际差多少、IHOP 是否太晚、堆余量（reserve）是否被吃穿、是否有突发大对象晋升；短期加堆或调高吞吐余量，长期查分配模式。</li>
+          <li><strong>看到 <code>(Evacuation Failure: Pinned)</code></strong>：有 JNI 临界区长期钉住数组（如 <code>GetPrimitiveArrayCritical</code> 做耗时操作）。查 JNI / JNA / Netty 等本地代码，缩短临界区持有时长；不要把它误判成「对象太老放不下」。</li>
+          <li><strong>看到 <code>Pause Full (G1 Compaction Pause)</code></strong>：这是兜底的整堆压缩，正常服务应视为告警信号；回溯前几秒日志找 Evacuation Failure 或 Humongous Allocation，再按第 6、10 章排查。</li>
+        </ul>
+      </div>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>疏散 = 复制 + 整区释放：</strong>Young GC 的 CSet = 全部 Eden + 全部 Survivor；Mixed GC 再加选中的 Old 组。存活年轻对象复制到新 Survivor（年龄 +1），年龄达 MaxTenuringThreshold(15) 或 Survivor 装不下 / Old 候选对象复制到新 Old；死亡对象不复制，随整区归还 Free 池。</li>
+          <li><strong>复制与转发指针：</strong>对象复制时旧对象 mark word 经 CAS（<code>forward_to_atomic</code>）写入转发指针指向新地址；并发撞到同一对象的线程看到已转发就直接改指新地址、不重复复制；暂停内找齐并修正所有外部引用（根 + RSet 合并后的脏卡），CSet 整区释放后转发指针作废——无需 ZGC 式页侧转发表与读屏障。</li>
+          <li><strong>PLAB：</strong>GC 期间从 Free 池领分配区切成 PLAB 发给各 GC worker（按 Survivor / Old 目标分开，结合 NUMA 节点），线程内无锁 bump-pointer 复制；尾部 waste、回退 undo waste、区尾 region end waste；<code>ResizePLAB</code> 默认开启，按 TargetPLABWastePct=10%、G1LastPLABAverageOccupancy=50%、PLABWeight=75 自适应大小；拿不到目标空间即疏散失败。</li>
+          <li><strong>疏散失败：</strong>原因分 Allocation（to-space 耗尽）与 Pinned（JNI 钉住 typeArray，JEP 423 Region Pinning）；处理靠自转发（<code>forward_to_self_atomic</code>，引用保持正确）+ 记录失败区 + 后段 Restore（去自转发、死空隙填 filler、活对象保留）+ 区转 Old（retained）等下一次 Mixed；空间持续不够则升级 Full GC。</li>
+          <li><strong>Full GC 兜底：</strong>整堆 STW 标记-压缩（JDK 10 起并行，JEP 307），能清碎片并移动 / 回收 Humongous；触发于分配失败、Humongous 无连续区、显式请求等；日志为 <code>Pause Full (G1 Compaction Pause)</code> 等，是线上应排查的慢路径。</li>
+          <li><strong>日志关键字：</strong><code>(Evacuation Failure: Allocation / Pinned)</code>、<code>Pause Full (G1 Compaction Pause)</code>、<code>Pause Full (G1 Humongous Allocation)</code>——第 8 章会放进完整周期日志里逐行对照。</li>
+        </ol>
+      </section>
+
+      <h2 id="s7-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>为什么 G1 在暂停内搬对象只需要「旧对象 mark word 里的转发指针」，而 ZGC 并发重定位需要页侧转发表 + 读屏障自愈？</summary>
+          <div class="answer">
+            <p>差别在「搬家的同时应用线程能不能访问旧地址」。G1 的疏散是 STW 暂停：所有业务线程都停着，暂停内 GC 线程可以从根、RSet 合并后的脏卡以及被复制对象图三路把<strong>所有</strong>指向 CSet 的引用改到新地址；旧对象的转发指针只用于暂停内「别的扫描线程撞到同一对象时不要重复复制」，暂停一结束 CSet 整区释放，转发信息就不再需要，所以 G1 不需要跨 GC 的页级转发表，也不需要读屏障。ZGC 重定位与应用线程并发执行：业务线程随时可能拿着指向旧地址的引用去读对象，所以必须把「旧地址 → 新地址」的映射挂在页侧转发表里长期保留，并靠读屏障在每次读取时发现坏颜色后去查表自愈。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一轮 Young GC 日志出现 <code>Pause Young (Normal) (G1 Evacuation Pause) (Evacuation Failure: Allocation)</code>，随后老年代占用反而上升、下一次分配又失败并出现 <code>Pause Full (G1 Compaction Pause)</code>。这中间发生了什么？</summary>
+          <div class="answer">
+            <p>疏散时某些区找不到目标空间（Allocation 失败），G1 对这些对象做<strong>自转发</strong>原地保留，并把失败区记为疏散失败区。暂停后段 Restore 任务去掉自转发、把死空隙填成 filler，只保留活对象，然后把失败区<strong>转为 Old（retained）</strong>——它一个区也没释放，所以本来该腾出来的空间没腾出来，老年代占用不降反升（加上本轮正常晋升）。等应用继续分配、又遇到空闲区耗尽时，<code>satisfy_failed_allocation</code> 扩容也解决不了，就把这次请求 <code>upgrade/do_full_collection</code> 升级为 Full GC（整堆 STW 标记-压缩），日志出现 <code>Pause Full (G1 Compaction Pause)</code>。这是典型的退化链：局部疏散失败 → 空间更紧 → Full GC 兜底；排查方向是 IHOP 是否太晚、存活率预测是否偏低、堆余量是否不足。</p>
+          </div>
+        </details>
+        <details>
+          <summary>为什么说 PLAB 尾部的 waste 和「预测安全系数里的 1.1」是同一件事的两面？PLAB 太大会怎样、太小又会怎样？</summary>
+          <div class="answer">
+            <p>疏散复制时每个 GC 线程都在自己的 PLAB 里结束于「一个放不下的对象」，尾部没塞满的空间就是 waste；第 6 章 Eden 预测条件 ③ 的安全系数里 <code>(100 + TargetPLABWastePct) / 100 = 1.1</code> 就是为这约 10% 的 PLAB 浪费预留的目标空间，二者是同一成本在「预测」与「执行」两端的体现。PLAB 太大：每个线程的尾部浪费变大（最多可能浪费接近一整块 PLAB），浪费堆空间并增加疏散失败风险；PLAB 太小：线程频繁退休/申请新 PLAB，分配竞争和开销上升、复制效率下降。所以 G1 用 <code>ResizePLAB</code>（默认开）按上轮的 waste 比例、以 <code>TargetPLABWastePct=10%</code> 为目标、结合 <code>PLABWeight=75</code> 的衰减平均来自适应调整。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +618,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 7 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 2 篇 · 第 7 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 

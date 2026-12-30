@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>第 9 章 横向对比与选型：G1、Parallel、ZGC、Shenandoah · G1 知识梳理</title>
-<meta name="description" content="第 9 章（编写中）：停顿、吞吐、CPU、内存、堆大小的横向对比；G1 与 ZGC 的分界与决策树；从 Parallel 迁 G1、从 G1 迁 ZGC 的检查清单。">
+<meta name="description" content="第 9 章：G1 与 Parallel、ZGC、Shenandoah 的横向对比与选型——四款收集器的设计契约、三本时间账、机制与资源对比表、停顿随堆增长趋势与公开数据读法、G1 与 ZGC 的分界与决策树，以及从 Parallel 迁 G1、从 G1 迁 ZGC / Shenandoah 的检查清单。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='28' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3EG1%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/style.css">
@@ -77,25 +77,741 @@
     <header class="chapter-head">
       <div class="eyebrow">第 3 篇 · 周期与选型</div>
       <h1>第 9 章　横向对比与选型：G1、Parallel、ZGC、Shenandoah</h1>
-      <p class="lead">停顿、吞吐、CPU、内存、堆大小的横向对比；G1 与 ZGC 的分界与决策树；从 Parallel 迁 G1、从 G1 迁 ZGC 的检查清单。</p>
+      <p class="lead">
+        G1 是 JDK 27 所有环境的默认收集器（JEP 523），但「默认」不等于「在所有负载上都最优」。这一章退后一步，把 G1 与 Parallel、ZGC、Shenandoah 放到同一张桌上：
+        同样一次回收，各自把工作放在哪？停顿、吞吐、CPU、内存、堆规模各付出什么代价？什么信号出现才值得离开 G1，又该怎么迁？
+      </p>
       <div class="meta-row">
-        <span class="chip chip-amber">编写中</span>
-        <span class="chip">第 9 / 11 章</span>
-        <span class="chip">占位页</span>
+        <span class="chip chip-blue">难度：进阶 → 实战</span>
+        <span class="chip">约 24 分钟</span>
+        <span class="chip">前置：第 1、2、8 章</span>
+        <span class="chip chip-teal">配图 4 张</span>
+        <span class="chip chip-violet">基准：JDK 25 LTS / JDK 27</span>
       </div>
     </header>
 
     <article class="article">
-      <div class="callout note">
-        <span class="c-label">连载中</span>
-        <p>本章正在编写中。当前已发布<strong>导读</strong>与<strong>第 1 篇（第 1–2 章）</strong>；后续章节会按计划补齐，本页只是占位，保证全站导航与链接完整。</p>
+
+      <!-- ============ 9.1 ============ -->
+      <h2 id="s9-1"><span class="h-num">9.1</span><span class="h-text">先定坐标：四款收集器各自的「设计契约」</span></h2>
+
+      <p>选收集器之前先记住一句话：<strong>没有最强，只有取舍</strong>。四款收集器在「停顿、吞吐、CPU、内存」这四件事上签的是不同的契约：</p>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">G1 · 默认均衡型</span>
+          <h4>「把停顿装进预算里」的默认答案</h4>
+          <p>分区 Region + 并发标记（SATB 写屏障 + RSet）+ STW 疏散（Young / Mixed）+ Full GC 兜底。目标是高概率满足 <code>-XX:MaxGCPauseMillis</code>（默认 200ms 的<strong>软目标</strong>）同时保持高吞吐、几乎免配置。JDK 27 起全环境默认（JEP 523）；JDK 24 晚屏障展开（JEP 475）、JDK 25 选区与 RSet 共享优化、JDK 26 降同步提吞吐（JEP 522）让它一直在变快。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Parallel · 吞吐与足迹优先</span>
+          <h4>「简单、快，但全程 STW」</h4>
+          <p>年轻代并行复制 + 老年代 / Full 并行标记-压缩，没有并发标记、没有并发搬移，也没有读 / 写屏障负担（仅卡表维护）。吞吐最高、内存足迹最小；代价是停顿随存活集与堆大小增长、不可预期。适合批处理、离线计算、ETL、CI 这类「停顿无感、只要总时间最短」的场景。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">ZGC · 低延迟特化</span>
+          <h4>「把停顿压到微秒级」</h4>
+          <p>分代（JDK 24+ 仅分代）；染色指针 + 读 / 写屏障 + 并发标记与并发重定位。停顿通常几十 µs、与堆大小无关，分代后吞吐大幅追赶 G1。代价是更高的 CPU 与堆余量、不支持压缩对象引用，以及 CPU 紧张时的 allocation stall 风险。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">Shenandoah · 另一条低延迟路线</span>
+          <h4>「对象头转发指针 + 读引用屏障」</h4>
+          <p>分区 Region + 并发标记 + 并发疏散 / 并发更新引用；转发信息放在对象头（Brooks pointer），由 LRB 读屏障解析，支持压缩指针。JDK 25 起分代模式转正、JDK 28（JEP 535）分代转默认；主要出现在 OpenJDK 系发行版（Temurin、Corretto、Red Hat 构建等），Oracle JDK 不含。</p>
+        </div>
       </div>
-      <p>可以先阅读已发布的内容：</p>
+
+      <div class="callout note">
+        <span class="c-label">JDK 27 的默认与开关</span>
+        <p>不指定收集器时，JDK 27 一律选 <strong>G1</strong>（JEP 523：不再因为核数少 / 内存小自动退回 Serial）。显式选择分别是：<code>-XX:+UseG1GC</code>（默认）、<code>-XX:+UseParallelGC</code>、<code>-XX:+UseZGC</code>、<code>-XX:+UseShenandoahGC</code>、<code>-XX:+UseSerialGC</code>、<code>-XX:+UseEpsilonGC</code>（不回收，仅测试）。用 <code>-XX:+PrintCommandLineFlags</code> 或启动日志里的 <code>Using G1</code> 可以确认实际生效的收集器。</p>
+      </div>
+
+      <h3>用一张「定位图」建立直觉</h3>
+
+      <p>把横轴设为停顿长度 / 可预测性，纵轴设为吞吐与内存效率（越高越好），四款收集器的位置大致如下（<strong>定性示意，不是实测打分；具体位置随版本与负载移动</strong>）：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 410" role="img" aria-label="四款收集器定性定位图：横轴为停顿长度，左侧更短；纵轴为吞吐与内存效率，上方更高。ZGC 位于最左侧低停顿中部，Shenandoah 位于左侧偏低，G1 位于中部偏右上方并标注默认，Parallel 位于最右侧上方。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">四款收集器的取舍地图（定性示意，非实测评分）</text>
+
+            <rect x="70" y="46" width="790" height="300" rx="12" class="svg-panel"/>
+            <line x1="70" y1="346" x2="860" y2="346" class="svg-line" stroke-width="1.5"/>
+            <line x1="70" y1="46" x2="70" y2="346" class="svg-line" stroke-width="1.5"/>
+            <text x="430" y="378" text-anchor="middle" font-size="11.4" class="svg-ink2">单次停顿长度 / 可预测性：左 = 更短、更可预测 → 右 = 更长、更易抖动</text>
+            <text x="30" y="210" text-anchor="middle" font-size="11.4" class="svg-ink2" transform="rotate(-90 30 210)">吞吐与内存效率：上 = 更高 → 下 = 更低</text>
+
+            <line x1="70" y1="196" x2="860" y2="196" stroke-dasharray="4 5" class="svg-grid" stroke-width="1"/>
+            <line x1="335" y1="46" x2="335" y2="346" stroke-dasharray="4 5" class="svg-grid" stroke-width="1"/>
+            <line x1="600" y1="46" x2="600" y2="346" stroke-dasharray="4 5" class="svg-grid" stroke-width="1"/>
+
+            <!-- ZGC -->
+            <circle cx="180" cy="172" r="46" fill="#2563eb" fill-opacity=".14" stroke="#2563eb" stroke-opacity=".65" stroke-width="1.5"/>
+            <text x="180" y="167" text-anchor="middle" font-size="12.2" font-weight="800" class="svg-blue">ZGC</text>
+            <text x="180" y="184" text-anchor="middle" font-size="8.8" class="svg-ink2">µs 级停顿</text>
+            <text x="180" y="236" text-anchor="middle" font-size="9.4" class="svg-muted">停顿与堆大小无关</text>
+            <text x="180" y="250" text-anchor="middle" font-size="9.4" class="svg-muted">分代后吞吐逼近 G1</text>
+
+            <!-- Shenandoah -->
+            <circle cx="300" cy="248" r="44" fill="#0d9488" fill-opacity=".14" stroke="#0d9488" stroke-opacity=".65" stroke-width="1.5"/>
+            <text x="300" y="243" text-anchor="middle" font-size="11.6" font-weight="800" class="svg-teal">Shenandoah</text>
+            <text x="300" y="260" text-anchor="middle" font-size="8.8" class="svg-ink2">亚 ms–几 ms</text>
+            <text x="300" y="310" text-anchor="middle" font-size="9.4" class="svg-muted">保留压缩指针</text>
+            <text x="300" y="324" text-anchor="middle" font-size="9.4" class="svg-muted">JDK 28 分代默认</text>
+
+            <!-- G1 -->
+            <circle cx="520" cy="140" r="48" fill="#d97706" fill-opacity=".14" stroke="#d97706" stroke-opacity=".7" stroke-width="1.8"/>
+            <text x="520" y="134" text-anchor="middle" font-size="12.6" font-weight="800" class="svg-amber">G1</text>
+            <text x="520" y="151" text-anchor="middle" font-size="8.4" class="svg-ink2">几十–200ms（预算）</text>
+            <text x="520" y="203" text-anchor="middle" font-size="9.4" class="svg-muted">默认均衡 · 压缩指针 · RSet</text>
+            <text x="520" y="217" text-anchor="middle" font-size="9.4" class="svg-muted">JDK 27 全环境默认（JEP 523）</text>
+            <rect x="582" y="110" width="74" height="22" rx="11" fill="#d97706" fill-opacity=".16" stroke="#d97706" stroke-opacity=".55"/>
+            <text x="619" y="125" text-anchor="middle" font-size="9.6" font-weight="800" class="svg-amber">默认起点</text>
+
+            <!-- Parallel -->
+            <circle cx="742" cy="118" r="48" fill="#7c3aed" fill-opacity=".12" stroke="#7c3aed" stroke-opacity=".6" stroke-width="1.5"/>
+            <text x="742" y="113" text-anchor="middle" font-size="12.2" font-weight="800" class="svg-violet">Parallel</text>
+            <text x="742" y="130" text-anchor="middle" font-size="8.8" class="svg-ink2">百 ms–秒级</text>
+            <text x="742" y="182" text-anchor="middle" font-size="9.4" class="svg-muted">吞吐与足迹最好</text>
+            <text x="742" y="196" text-anchor="middle" font-size="9.4" class="svg-muted">无并发阶段，全程 STW</text>
+
+            <text x="70" y="404" font-size="9.8" class="svg-muted">没有全能冠军：越往左上越偏延迟，越往右上越偏吞吐与足迹；G1 位于中上方的均衡区。位置仅表达取舍方向，随版本与负载移动。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-1</span>
+          <span>四款收集器的取舍地图：G1 是默认的均衡起点；ZGC / Shenandoah 用 CPU 与堆余量换更低停顿；Parallel 用停顿换吞吐与足迹。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <!-- ============ 9.2 ============ -->
+      <h2 id="s9-2"><span class="h-num">9.2</span><span class="h-text">三本时间账：同样一次回收，工作放在哪</span></h2>
+
+      <p>比较收集器最容易犯的错，是只问「停顿多少毫秒」，却不问<strong>它把工作挪到了哪里、让谁买单</strong>。对一次 GC 周期，时间账本有三本：</p>
+
       <ul>
-        <li><a href="index.html">导读与阅读路线</a></li>
-        <li><a href="ch01.html">第 1 章　为什么需要 G1：CMS 的碎片与 Parallel 的停顿</a></li>
-        <li><a href="ch02.html">第 2 章　G1 全景图：Region 堆与回收周期鸟瞰</a></li>
+        <li><strong>STW 暂停账：</strong>所有应用线程被停下来的时间。日志里的 Pause 行、多数 GC 指标统计的就是这本账。</li>
+        <li><strong>并发 GC 账：</strong>GC 线程与业务线程同时跑，不直接增加 Pause，但会抢 CPU、抢内存带宽、拉低吞吐；CPU 不够时还会反噬成更长的周期或分配停顿。</li>
+        <li><strong>应用线程侧账：</strong>写屏障 / 读屏障快慢路径、记忆集（RSet / 卡表）维护、疏散失败恢复等。它们记在业务线程头上，不在 Pause 行里。</li>
       </ul>
+
+      <p>四款收集器在这三本账上的分配完全不同：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 444" role="img" aria-label="四款收集器时间线对比示意：G1 有 Normal、Concurrent Start 与并发标记、Remark 与 Cleanup、Prepare Mixed 与 Mixed 疏散暂停以及 Full GC 回退；Parallel 全程 STW；ZGC 只有微秒级 STW，把标记与重定位放在并发阶段；Shenandoah 并发标记与并发疏散，停顿在短同步点。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">同一段时间线上，业务线程什么时候在跑？（宽度为示意，非按比例）</text>
+
+            <rect x="580" y="14" width="12" height="12" rx="3" fill="#ef4444" fill-opacity=".85"/>
+            <text x="598" y="24" font-size="9.8" class="svg-ink2">STW 暂停</text>
+            <rect x="670" y="14" width="12" height="12" rx="3" fill="#0d9488" fill-opacity=".35" stroke="#0d9488" stroke-opacity=".6"/>
+            <text x="688" y="24" font-size="9.8" class="svg-ink2">并发 GC（与业务同时）</text>
+            <rect x="820" y="14" width="12" height="12" rx="3" fill="#94a3b8" fill-opacity=".25"/>
+            <text x="838" y="24" font-size="9.8" class="svg-ink2">业务运行</text>
+
+            <!-- G1 -->
+            <text x="24" y="70" font-size="12.2" font-weight="800" class="svg-amber">G1</text>
+            <text x="24" y="88" font-size="9.4" class="svg-muted">默认均衡</text>
+            <rect x="130" y="48" width="746" height="52" rx="9" fill="#94a3b8" fill-opacity=".14"/>
+            <rect x="130" y="48" width="56" height="52" rx="8" fill="#ef4444" fill-opacity=".8"/>
+            <text x="158" y="70" text-anchor="middle" font-size="8.4" fill="#fff">Normal</text>
+            <text x="158" y="84" text-anchor="middle" font-size="8.4" fill="#fff">Young</text>
+            <rect x="186" y="48" width="210" height="52" rx="8" fill="#0d9488" fill-opacity=".22" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="291" y="68" text-anchor="middle" font-size="8.8" class="svg-ink">Concurrent Start + 并发标记</text>
+            <text x="291" y="82" text-anchor="middle" font-size="7.8" class="svg-muted">Scan Roots / Mark / Preclean</text>
+            <text x="291" y="94" text-anchor="middle" font-size="7.6" class="svg-muted">期间可插入 Normal Young 停顿</text>
+            <rect x="189" y="48" width="10" height="52" rx="3" fill="#ef4444" fill-opacity=".78"/>
+            <rect x="379" y="48" width="10" height="52" rx="3" fill="#ef4444" fill-opacity=".78"/>
+            <rect x="400" y="48" width="46" height="52" rx="6" fill="#ef4444" fill-opacity=".9"/>
+            <text x="423" y="70" text-anchor="middle" font-size="7.6" fill="#fff">Remark</text>
+            <text x="423" y="84" text-anchor="middle" font-size="7.6" fill="#fff">Cleanup</text>
+            <rect x="450" y="48" width="62" height="52" rx="7" fill="#ef4444" fill-opacity=".8"/>
+            <text x="481" y="70" text-anchor="middle" font-size="7.6" fill="#fff">Prepare</text>
+            <text x="481" y="84" text-anchor="middle" font-size="7.6" fill="#fff">Mixed</text>
+            <rect x="516" y="48" width="78" height="52" rx="7" fill="#ef4444" fill-opacity=".84"/>
+            <text x="555" y="70" text-anchor="middle" font-size="8.2" fill="#fff">Mixed（STW）</text>
+            <text x="555" y="84" text-anchor="middle" font-size="7.4" fill="#fff">分批收 Old 候选区</text>
+            <text x="684" y="78" text-anchor="middle" font-size="8.8" class="svg-muted">业务线程运行</text>
+            <rect x="774" y="48" width="102" height="52" rx="8" fill="#ef4444" fill-opacity=".9"/>
+            <text x="825" y="69" text-anchor="middle" font-size="8.2" fill="#fff">Full GC（若回退）</text>
+            <text x="825" y="84" text-anchor="middle" font-size="7.6" fill="#fff">极长 STW，秒级</text>
+            <text x="130" y="116" font-size="9.4" class="svg-muted">标记并发，但疏散始终 STW；停顿由预测模型压在预算附近，Full GC 回退可到秒级</text>
+
+            <!-- Parallel -->
+            <text x="24" y="162" font-size="12.2" font-weight="800" class="svg-ink">Parallel</text>
+            <text x="24" y="180" font-size="9.4" class="svg-muted">吞吐优先</text>
+            <rect x="130" y="140" width="746" height="52" rx="9" fill="#94a3b8" fill-opacity=".16"/>
+            <rect x="130" y="140" width="120" height="52" rx="8" fill="#ef4444" fill-opacity=".74"/>
+            <text x="190" y="171" text-anchor="middle" font-size="9" fill="#fff">Young 复制（STW）</text>
+            <rect x="254" y="140" width="330" height="52" rx="8" fill="#ef4444" fill-opacity=".86"/>
+            <text x="419" y="171" text-anchor="middle" font-size="9.4" fill="#fff">Old / Full 并行标记-压缩（全程 STW）</text>
+            <rect x="588" y="140" width="140" height="52" rx="8" fill="#ef4444" fill-opacity=".74"/>
+            <text x="658" y="171" text-anchor="middle" font-size="9" fill="#fff">Young 复制（STW）</text>
+            <rect x="732" y="140" width="144" height="52" rx="8" fill="#ef4444" fill-opacity=".8"/>
+            <text x="804" y="171" text-anchor="middle" font-size="9" fill="#fff">Old / Full（STW）</text>
+            <text x="130" y="208" font-size="9.4" class="svg-muted">没有并发阶段；吞吐与足迹最好，停顿随存活集增长、不可预期</text>
+
+            <!-- ZGC -->
+            <text x="24" y="254" font-size="12.2" font-weight="800" class="svg-ink">ZGC</text>
+            <text x="24" y="272" font-size="9.4" class="svg-muted">并发压缩</text>
+            <rect x="130" y="232" width="746" height="52" rx="9" fill="#94a3b8" fill-opacity=".14"/>
+            <rect x="130" y="232" width="4" height="52" rx="2" fill="#ef4444"/>
+            <rect x="146" y="232" width="250" height="52" rx="8" fill="#0d9488" fill-opacity=".24" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="271" y="257" text-anchor="middle" font-size="9.2" class="svg-ink">Concurrent Mark（写屏障 SATB）</text>
+            <text x="271" y="273" text-anchor="middle" font-size="8" class="svg-muted">读屏障只去色 / 修复</text>
+            <rect x="398" y="232" width="4" height="52" rx="2" fill="#ef4444"/>
+            <rect x="404" y="232" width="230" height="52" rx="8" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="519" y="257" text-anchor="middle" font-size="9.2" class="svg-ink">Concurrent Relocate</text>
+            <text x="519" y="273" text-anchor="middle" font-size="8" class="svg-muted">页侧转发表 + 按需自愈</text>
+            <rect x="636" y="232" width="4" height="52" rx="2" fill="#ef4444"/>
+            <rect x="642" y="232" width="234" height="52" rx="8" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="759" y="257" text-anchor="middle" font-size="9.2" class="svg-ink">下一轮 Minor / Major</text>
+            <text x="759" y="273" text-anchor="middle" font-size="8" class="svg-muted">STW 只有几根细线（µs 级）</text>
+            <text x="130" y="300" font-size="9.4" class="svg-muted">停顿几十 µs、与堆大小无关；依赖 CPU 与堆余量，否则 allocation stall 会记在业务线程账上</text>
+
+            <!-- Shenandoah -->
+            <text x="24" y="346" font-size="12.2" font-weight="800" class="svg-ink">Shenandoah</text>
+            <text x="24" y="364" font-size="9.4" class="svg-muted">并发疏散</text>
+            <rect x="130" y="324" width="746" height="52" rx="9" fill="#94a3b8" fill-opacity=".14"/>
+            <rect x="130" y="324" width="4" height="52" rx="2" fill="#ef4444"/>
+            <rect x="138" y="324" width="8" height="52" rx="3" fill="#ef4444" opacity=".85"/>
+            <rect x="150" y="324" width="192" height="52" rx="8" fill="#0d9488" fill-opacity=".24" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="246" y="349" text-anchor="middle" font-size="9.2" class="svg-ink">Concurrent Mark（SATB）</text>
+            <text x="246" y="365" text-anchor="middle" font-size="8" class="svg-muted">LRB 读屏障解析转发指针</text>
+            <rect x="344" y="324" width="4" height="52" rx="2" fill="#ef4444"/>
+            <rect x="350" y="324" width="270" height="52" rx="8" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="485" y="349" text-anchor="middle" font-size="9.2" class="svg-ink">Concurrent Evacuate + Update Refs</text>
+            <text x="485" y="365" text-anchor="middle" font-size="8" class="svg-muted">边搬边修引用（应用线程照常跑）</text>
+            <rect x="622" y="324" width="4" height="52" rx="2" fill="#ef4444"/>
+            <rect x="628" y="324" width="248" height="52" rx="8" fill="#0d9488" fill-opacity=".16" stroke="#0d9488" stroke-opacity=".4"/>
+            <text x="752" y="349" text-anchor="middle" font-size="9.2" class="svg-ink">业务线程运行 / 下一轮并发</text>
+            <text x="752" y="365" text-anchor="middle" font-size="8" class="svg-muted">停顿只在初始 / 最终标记等短点</text>
+            <text x="130" y="392" font-size="9.4" class="svg-muted">转发信息放对象头（Brooks pointer），保留压缩指针；停顿亚 ms–几 ms；JDK 25 分代转正、JDK 28 默认</text>
+
+            <text x="24" y="432" font-size="9.4" class="svg-muted">注：各收集器时间线长度与停顿宽度均为示意；G1 行画的是一轮典型周期：Normal → Concurrent Start/Mark → Remark/Cleanup → Prepare Mixed → Mixed。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-2</span>
+          <span>四款收集器的时间线：Parallel 全程 STW；G1 标记并发但疏散 STW；ZGC / Shenandoah 把标记和搬移主体都放进并发阶段，只在短同步点停顿。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <div class="callout key">
+        <span class="c-label">G1 把工作放在哪（与第 8 章对应）</span>
+        <p>① <strong>STW 账：</strong>Young / Mixed 的疏散暂停（预算内，第 6、7 章）、Remark / Cleanup（通常毫秒级）、Full GC（兜底偶发）；② <strong>并发账：</strong>并发标记线程（<code>ConcGCThreads</code> 默认约 <code>ParallelGCThreads</code> ÷ 4）、并发细化（Refine）线程、Rebuild RSet &amp; Scrub，以及整个并发周期的汇总耗时行 <code>Concurrent Mark Cycle</code>；③ <strong>应用线程账：</strong>写屏障（SATB 写前 + 卡表写后，第 4 章；JDK 24 JEP 475 把屏障展开推迟到 C2 后端，降低编译开销并生成更干净的代码）与 RSet 维护。注意 G1 <strong>没有读屏障</strong>，这是它与 ZGC / Shenandoah 在业务线程开销上的最大区别。</p>
+      </div>
+
+      <!-- ============ 9.3 ============ -->
+      <h2 id="s9-3"><span class="h-num">9.3</span><span class="h-text">逐项拆开：机制、停顿与资源开销</span></h2>
+
+      <h3>机制对比：状态放哪、靠什么屏障、谁在停顿</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>G1</th><th>Parallel</th><th>ZGC</th><th>Shenandoah</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>回收策略</td>
+              <td>分代；Region 约 2048 个（自动上限 32MB，可指定 1–512MB）；并发标记（SATB）+ STW 疏散（Young / Mixed）+ Full GC 兜底</td>
+              <td>分代；年轻代并行复制 + 老年代 / Full 并行标记-压缩；全程 STW</td>
+              <td>分代（JDK 24+ 仅分代）；染色指针 + 并发标记 + 并发重定位；Region 2MB 小页 / 2–32MB 中页 / 大页</td>
+              <td>分代可选（JDK 25 产品、JDK 28 默认）；并发标记 + 并发疏散 / 引用更新；Region 分页</td>
+            </tr>
+            <tr>
+              <td>对象状态 / 转发放哪</td>
+              <td>对象头 Mark Word 记标记与<strong>暂停内临时</strong>转发指针（不跨 GC）；RSet 记跨 Region 引用</td>
+              <td>对象头 Mark Word 记标记与转发指针；卡表记跨代引用</td>
+              <td>状态在指针颜色位与页级 live map；转发在页侧转发表；对象头不记 GC 状态</td>
+              <td>对象头里的转发指针（Brooks pointer）+ 读引用屏障（LRB）解析</td>
+            </tr>
+            <tr>
+              <td>屏障体系</td>
+              <td><strong>无读屏障</strong>；写屏障（SATB + 卡表），JDK 24 JEP 475 晚展开</td>
+              <td>无读屏障；仅卡表写栅栏</td>
+              <td>染色指针 + <strong>Load</strong>（去色 / 自愈）+ <strong>Store</strong>（上色 / SATB / 记忆集）+ Mark</td>
+              <td><strong>LRB 读引用屏障</strong> + SATB 写屏障 + 卡表（分代记忆集）</td>
+            </tr>
+            <tr>
+              <td>跨代记忆集</td>
+              <td>卡表 512B 卡 + 每区 RSet（粗粒度）；JDK 25 起按收集组共享 RSet、按入向引用数选候选区</td>
+              <td>卡表 512B 卡</td>
+              <td>每老年代页一对精确双缓冲位图（1 bit / 8 字节槽位）；无全局写栅栏</td>
+              <td>卡表 + 分代记忆集（JEP 404 借用卡标记并并发扫描）</td>
+            </tr>
+            <tr>
+              <td>STW 主要来源</td>
+              <td>Young / Mixed 疏散、Remark / Cleanup、Full GC</td>
+              <td>整个 Young GC 与整个 Old / Full GC</td>
+              <td>Pause Mark Start / End / Relocate Start（同步、翻色、换位图、装转发表）</td>
+              <td>初始 / 最终标记、根处理、转发更新等短同步点；退化回收兜底</td>
+            </tr>
+            <tr>
+              <td>停顿量级</td>
+              <td>几十 ms–百 ms 级（<code>MaxGCPauseMillis</code> 默认 200ms 软目标）；Full GC 可到秒级</td>
+              <td>百 ms–秒级，随存活集增长</td>
+              <td>通常几十 µs，目标 &lt;1ms，与堆大小无关</td>
+              <td>通常亚 ms–几 ms 级，随停顿目标与负载变化</td>
+            </tr>
+            <tr>
+              <td>压缩对象指针</td>
+              <td>支持</td>
+              <td>支持</td>
+              <td><strong>不支持</strong>（64 位引用，无 CompressedOops）</td>
+              <td>支持（包括分代模式，JEP 404 明确保留）</td>
+            </tr>
+            <tr>
+              <td>紧凑对象头</td>
+              <td colspan="4">JDK 25 转正（JEP 519）、JDK 27 默认（JEP 534）；G1 与其余三款一样支持，对象头 12 → 8 字节</td>
+            </tr>
+            <tr>
+              <td>大对象处理</td>
+              <td>≥ 半个 Region 为 Humongous，放老年代连续 Region，一般不搬（primitive 数组可急切回收），易碎片化</td>
+              <td>老年代大对象随整堆压缩搬移</td>
+              <td>2MB 粒度 Large 页，一页一对象，可先落年轻代 / 原地老化，不搬移</td>
+              <td>用连续 Region 分配大对象，按模式特殊处理</td>
+            </tr>
+            <tr>
+              <td>典型退化风险</td>
+              <td>并发标记跟不上 / 疏散失败 → Full GC；Humongous 碎片；RSet 膨胀</td>
+              <td>大堆大存活集下停顿不可控，秒级甚至更久</td>
+              <td>CPU 不足时 allocation stall；屏障慢路径影响尾延迟；堆余量不足</td>
+              <td>分配尖峰导致退化回收 / Full GC；低延迟模式堆余量较高</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>资源与适用场景对比</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>维度</th><th>G1</th><th>Parallel</th><th>ZGC</th><th>Shenandoah</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>定位</td>
+              <td>吞吐与延迟均衡（<strong>JDK 27 全环境默认</strong>）</td>
+              <td>吞吐与内存足迹优先</td>
+              <td>延迟优先，兼顾大堆</td>
+              <td>延迟优先，另一条并发路线</td>
+            </tr>
+            <tr>
+              <td>吞吐</td>
+              <td>高；JDK 26 JEP 522 减少同步开销后与 Parallel 差距缩小；公开对比中 ZGC 吞吐通常比 G1 低约 5–15%（分代 ZGC 已缩小差距），随负载变化大</td>
+              <td>最高（尤其 CPU 多、无停顿要求时）</td>
+              <td>分代后接近 G1；公开测试常见低约 5–15%</td>
+              <td>通常低于 G1 与分代 ZGC；分代模式改善明显</td>
+            </tr>
+            <tr>
+              <td>额外 CPU</td>
+              <td>中：写屏障 + 并发标记线程（默认约为并行线程 1/4）+ 并发细化线程</td>
+              <td>低：只有 STW 并行线程，无额外屏障</td>
+              <td>较高：读 / 写屏障 + 并发线程（并发线程启发式约 25% CPU，并行约 60%，并受堆大小上限约束）</td>
+              <td>较高：LRB + 并发线程</td>
+            </tr>
+            <tr>
+              <td>内存 / 足迹</td>
+              <td>压缩指针 + 分代，足迹较小；RSet 占额外原生内存（JDK 25 按组共享 RSet，64GB 堆的基准里 RSet 峰值从约 2GB 降到约 0.75GB）</td>
+              <td>足迹最小、最省 CPU</td>
+              <td>无压缩指针 → 引用 8 字节，指针密集堆更占内存；需约 10–25% 堆余量 + 元数据</td>
+              <td>支持压缩指针，足迹介于 Parallel 与 ZGC 之间；仍需并发余量</td>
+            </tr>
+            <tr>
+              <td>堆规模适应</td>
+              <td>几 GB 到数十 GB 舒适；堆越大停顿越难压进预算，Full GC 回退风险越高</td>
+              <td>适合中小堆；大堆长停顿明显</td>
+              <td>几百 MB 到 16TB（Oracle JDK 27 口径），停顿不随堆增大</td>
+              <td>中小到较大堆均可；大堆需看停顿目标与余量</td>
+            </tr>
+            <tr>
+              <td>调优复杂度</td>
+              <td>中：<code>MaxGCPauseMillis</code>、IHOP、年轻代、RSet 等（多数自适应，第 10 章）</td>
+              <td>低：堆与线程数基本够用</td>
+              <td>低：主要给足堆与 CPU；少量启发式参数一般不动</td>
+              <td>中：停顿目标、分代 / 非分代模式、堆余量</td>
+            </tr>
+            <tr>
+              <td>典型场景</td>
+              <td>绝大多数服务默认起点；尾延迟几十到几百 ms 可接受、CPU 预算有限</td>
+              <td>批处理、离线计算、ETL、CI，吞吐优先且停顿无感</td>
+              <td>在线 API / 网关 / 交易 / 缓存 / 大堆且 p999 敏感；有 CPU 与内存余量</td>
+              <td>需要低停顿且想保留压缩指针（尤其堆 &lt;32GB）；OpenJDK 发行版</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <span class="c-label">「压缩指针」与「紧凑对象头」别混为一谈</span>
+        <p>压缩指针（CompressedOops）压缩的是<strong>对象引用</strong>（4 字节代替 8 字节）；紧凑对象头（JEP 519 / 534）压缩的是<strong>对象头</strong>（12 → 8 字节）。G1、Parallel、Shenandoah 都同时支持两者；ZGC 不支持压缩对象引用——即使命令行传了 <code>-XX:+UseCompressedOops</code> 也不会让引用变成 4 字节。所以引用密集的堆从 G1 切到 ZGC 后，堆占用可能上涨，容量规划时要单独算这笔账。</p>
+      </div>
+
+      <div class="callout note">
+        <span class="c-label">Oracle G1 文档自己怎么说</span>
+        <p>Oracle JDK 25 的 G1 指南在「Comparison to Other Collectors」里给的口径是：<strong>Parallel</strong> 只能整堆压缩与回收老年代，G1 把这项工作分摊到多次更短的回收里，以可能的吞吐代价换取更短停顿；G1 会并发完成部分老年代空间回收，并发特性也会带来比 Parallel 更高的开销、影响吞吐；<strong>ZGC</strong> 则旨在以进一步牺牲吞吐为代价提供显著更小的停顿。这和本章表格的结论一致。</p>
+      </div>
+
+      <!-- ============ 9.4 ============ -->
+      <h2 id="s9-4"><span class="h-num">9.4</span><span class="h-text">停顿随堆增长与公开数据怎么读</span></h2>
+
+      <p>把四款收集器的「单次停顿」随堆规模 / 存活集变化的趋势画在一起，量级关系一目了然：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 396" role="img" aria-label="四款收集器单次停顿随堆规模变化趋势示意：Parallel 和 G1 随堆与存活集增长而上升，G1 在极端情况有秒级 Full GC 尖峰；Shenandoah 保持在毫秒以内到几毫秒；ZGC 基本保持在几十微秒，不随堆增长。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">单次停顿随堆规模 / 存活集的趋势（示意曲线，非实测数据）</text>
+
+            <rect x="70" y="44" width="790" height="276" rx="12" class="svg-panel"/>
+            <line x1="70" y1="290" x2="860" y2="290" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="244" x2="860" y2="244" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="198" x2="860" y2="198" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="152" x2="860" y2="152" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="106" x2="860" y2="106" class="svg-grid" stroke-width="1"/>
+            <line x1="70" y1="60" x2="860" y2="60" class="svg-grid" stroke-width="1"/>
+            <text x="62" y="294" text-anchor="end" font-size="9.2" class="svg-muted">10µs</text>
+            <text x="62" y="248" text-anchor="end" font-size="9.2" class="svg-muted">100µs</text>
+            <text x="62" y="202" text-anchor="end" font-size="9.2" class="svg-muted">1ms</text>
+            <text x="62" y="156" text-anchor="end" font-size="9.2" class="svg-muted">10ms</text>
+            <text x="62" y="110" text-anchor="end" font-size="9.2" class="svg-muted">100ms</text>
+            <text x="62" y="64" text-anchor="end" font-size="9.2" class="svg-muted">1s</text>
+            <text x="100" y="344" text-anchor="middle" font-size="9.4" class="svg-muted">1GB</text>
+            <text x="290" y="344" text-anchor="middle" font-size="9.4" class="svg-muted">10GB</text>
+            <text x="500" y="344" text-anchor="middle" font-size="9.4" class="svg-muted">100GB</text>
+            <text x="760" y="344" text-anchor="middle" font-size="9.4" class="svg-muted">1TB</text>
+            <text x="465" y="370" text-anchor="middle" font-size="10.6" class="svg-ink2">堆规模 / 存活集 →</text>
+
+            <line x1="70" y1="198" x2="860" y2="198" stroke="#0d9488" stroke-opacity=".5" stroke-dasharray="6 4" stroke-width="1.2"/>
+            <text x="82" y="190" font-size="9" class="svg-teal">1ms 参考线</text>
+
+            <!-- Parallel -->
+            <path d="M100 158 C 250 140, 380 112, 500 88 C 620 68, 720 58, 800 52" fill="none" stroke="#7c3aed" stroke-width="2.6"/>
+            <circle cx="100" cy="158" r="4" fill="#7c3aed"/><circle cx="500" cy="88" r="4" fill="#7c3aed"/><circle cx="800" cy="52" r="4" fill="#7c3aed"/>
+            <text x="790" y="72" text-anchor="end" font-size="10.4" font-weight="700" class="svg-violet">Parallel：百 ms → 秒级</text>
+
+            <!-- G1 -->
+            <path d="M100 146 C 260 132, 420 116, 560 102 C 680 92, 760 84, 810 78" fill="none" stroke="#d97706" stroke-width="2.8"/>
+            <circle cx="100" cy="146" r="4" fill="#d97706"/><circle cx="500" cy="108" r="4" fill="#d97706"/><circle cx="810" cy="78" r="4" fill="#d97706"/>
+            <line x1="620" y1="98" x2="620" y2="58" stroke="#ef4444" stroke-width="2" stroke-dasharray="3 3"/>
+            <polygon points="620,54 615,64 625,64" fill="#ef4444"/>
+            <line x1="770" y1="84" x2="770" y2="50" stroke="#ef4444" stroke-width="2" stroke-dasharray="3 3"/>
+            <polygon points="770,46 765,56 775,56" fill="#ef4444"/>
+            <text x="650" y="46" text-anchor="middle" font-size="8.4" class="svg-red">Full GC 回退（秒级）</text>
+            <text x="580" y="128" text-anchor="middle" font-size="10.2" font-weight="700" class="svg-amber">G1：预算内几十~200ms，偶发 Full GC 尖峰</text>
+
+            <!-- Shenandoah -->
+            <path d="M100 214 C 260 208, 420 202, 560 198 C 680 194, 760 192, 810 190" fill="none" stroke="#0d9488" stroke-width="2.6"/>
+            <circle cx="100" cy="214" r="4" fill="#0d9488"/><circle cx="500" cy="200" r="4" fill="#0d9488"/><circle cx="810" cy="190" r="4" fill="#0d9488"/>
+            <text x="560" y="222" text-anchor="middle" font-size="10.2" font-weight="700" class="svg-teal">Shenandoah：亚 ms → 几 ms 级，整体较平</text>
+
+            <!-- ZGC -->
+            <rect x="70" y="280" width="790" height="26" fill="#2563eb" fill-opacity=".07"/>
+            <path d="M100 298 C 260 296, 420 293, 560 291 C 680 289, 760 287, 810 286" fill="none" stroke="#2563eb" stroke-width="2.8"/>
+            <circle cx="100" cy="298" r="4" fill="#2563eb"/><circle cx="500" cy="293" r="4" fill="#2563eb"/><circle cx="810" cy="286" r="4" fill="#2563eb"/>
+            <text x="560" y="278" text-anchor="middle" font-size="10.2" font-weight="700" class="svg-blue">ZGC：几十 µs，几乎不随堆增长</text>
+
+            <text x="24" y="388" font-size="9.2" class="svg-muted">注：曲线只表达增长趋势与量级；G1 的停顿取决于 GC 类型、MaxGCPauseMillis（200ms 软目标）、存活集与负载，JDK 24–26 的优化让曲线整体下移；ZGC 的「停顿」不含 allocation stall 与屏障慢路径。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-3</span>
+          <span>停顿随堆变化的趋势示意：G1 与 Parallel 随存活集增长，G1 还可能偶发秒级 Full GC；Shenandoah 与 ZGC 把停顿压平。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>实测数据怎么读：三个公开切片</h3>
+
+      <p>网上的 GC 对比图很多，但脱离条件的数字几乎没用。下面三组公开数据分别对应<strong>大堆历史基线</strong>、<strong>现代微服务</strong>和 <strong>CPU 打满</strong>三种口径，重点学习从 G1 视角「怎么读」，而不是背数字。</p>
+
+      <h3>切片一：JDK 11 时代的 128GB SPECjbb2015（JEP 333）</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>指标（128 GB 堆，JDK 11 G1 vs 单代 ZGC）</th><th>G1</th><th>ZGC（单代）</th><th>从 G1 视角怎么读</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>平均停顿</td>
+              <td>156.8 ms</td>
+              <td>1.09 ms</td>
+              <td rowspan="3">128 GB 大堆下 G1 的停顿被拉开两个数量级——堆与存活集越大，越难把疏散压进 200ms 的软目标。注意这是 2018 年的 JDK 11 实验，今天的 G1 已大幅改进（JDK 24–26），但「G1 停顿随堆增长、ZGC 不随堆增长」的量级关系仍成立。</td>
+            </tr>
+            <tr>
+              <td>P99 停顿</td>
+              <td>428.1 ms</td>
+              <td>1.51 ms</td>
+            </tr>
+            <tr>
+              <td>最大停顿</td>
+              <td>543.8 ms</td>
+              <td>1.68 ms</td>
+            </tr>
+            <tr>
+              <td>max-jOPS（归一化到 ZGC）</td>
+              <td>91.2%</td>
+              <td>100%</td>
+              <td rowspan="2">大堆下 G1 的吞吐分数反而更低，被大停顿 / Full GC 拖累——这提醒我们「G1 吞吐高于 ZGC」不是铁律：堆上了几十、上百 GB，G1 可能两头都不占优。</td>
+            </tr>
+            <tr>
+              <td>critical-jOPS</td>
+              <td>54.7%</td>
+              <td>76.1%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>切片二：JDK 25 现代微服务实验（Gunnar Morling）</h3>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <span class="card-k">场景 A · 典型微服务</span>
+          <h4>Quarkus，4 核 4 GB，1000 请求/秒</h4>
+          <p>G1 与 ZGC 在 p50–p99 上几乎一致；差距出现在 <strong>p999 与 p9999</strong>：ZGC 明显更好。JFR 里 G1 出现 &gt;20 ms 的 GC 停顿并对应请求毛刺，ZGC 最长停顿约 50 µs（注意：这是 STW，不含 allocation stall 与慢路径）。<strong>读法：</strong>尾延迟 SLO 盯到 p999 时，G1 预算内的 STW 疏散也可能映射成请求尖刺，这是评估 ZGC / Shenandoah 的典型信号。</p>
+        </div>
+        <div class="mini-card">
+          <span class="card-k">场景 B · CPU 打满的高分配</span>
+          <h4>16 核跑满，分配率约 30 GB/s</h4>
+          <p>结果反转：<strong>G1 延迟反而更低</strong>。ZGC 的并发线程抢不到 CPU，回收速度赶不上分配，应用线程只能等内存——allocation stall 把「停顿 50µs」的优势吃掉了。<strong>读法：</strong>G1 用 STW 换掉了对 CPU 余量的依赖；CPU 被打满时，离开 G1 去 ZGC 的前提（CPU 有余量）不成立。</p>
+        </div>
+      </div>
+
+      <h3>切片三：G1 自己也在变快（JDK 24–26）</h3>
+
+      <ul>
+        <li><strong>JDK 24 · JEP 475 Late Barrier Expansion for G1：</strong>把 G1 写屏障的展开推迟到 C2 后端阶段（借鉴 ZGC 已走通的做法），降低编译器开销、生成更干净的机器码——G1 写屏障的 CPU 成本随之下降。</li>
+        <li><strong>JDK 25 · JDK-8343782 / JDK-8351405：</strong>老年代 Region 的 RSet 可以按组共享（官方基准里 64GB 堆的 RSet 原生内存峰值从约 2GB 降到约 0.75GB）；用标记阶段统计的入向引用数替代 RSet 规模预测来挑 Mixed 候选，消除了 Space-Reclamation 末尾 Mixed 暂停突然拉长（可达 400ms）的尖刺。</li>
+        <li><strong>JDK 26 · JEP 522（G1 GC: Improve Throughput by Reducing Synchronization）：</strong>减少应用线程与 GC 线程之间的同步开销，显著提升 G1 吞吐，缩小了它与 Parallel 的传统差距；JDK 27 的 JEP 523 才顺势让 G1 成为所有环境的默认。</li>
+      </ul>
+
+      <div class="callout key">
+        <span class="c-label">读实测数据的三条纪律</span>
+        <ol>
+          <li><strong>先看版本与模式：</strong>JDK 11 的 G1、JDK 25 的分代 ZGC、JDK 26 之后的 G1 不是一个东西；JDK 24+ ZGC 只剩分代模式，不可与旧单代数据混比。</li>
+          <li><strong>再看资源条件：</strong>堆大小、存活集、CPU 核数与容器配额、分配率、对象生命周期分布，比「用了哪个 GC」更能决定结果。</li>
+          <li><strong>最后看指标口径：</strong>STW 停顿、p999 请求延迟、吞吐、GC CPU、RSS 是五本不同的账；只看其中一本容易得出相反结论。</li>
+        </ol>
+      </div>
+
+      <!-- ============ 9.5 ============ -->
+      <h2 id="s9-5"><span class="h-num">9.5</span><span class="h-text">选型决策树：留在 G1 还是离开</span></h2>
+
+      <p>把机制与数据压缩成一条可执行的判断路径（从默认的 G1 出发）：</p>
+
+      <figure class="figure">
+        <div class="fig-body">
+          <svg class="fig-svg" viewBox="0 0 900 500" role="img" aria-label="GC 选型决策树：从默认 G1 出发；若 GC 停顿主导尾延迟且 CPU 有余量并能留出十到二十五百分比堆余量，再按堆规模与尾延迟需求在 ZGC、G1、Shenandoah 间分流；CPU 无余量先扩容；纯批处理可评估 Parallel；最终以同条件 A/B 压测为准。">
+            <text x="24" y="26" font-size="12.8" font-weight="800" class="svg-ink">选型决策树：默认用 G1 起步，按约束决定留还是走</text>
+
+            <rect x="300" y="44" width="300" height="42" rx="10" fill="#d97706" fill-opacity=".13" stroke="#d97706" stroke-opacity=".5"/>
+            <text x="450" y="70" text-anchor="middle" font-size="10.6" font-weight="700" class="svg-ink">默认起点：G1（JDK 27 全环境默认）+ 先调堆、开日志</text>
+            <path d="M450 86 L450 108" class="svg-line" stroke-width="1.5"/>
+            <polygon points="450,112 445,104 455,104" class="svg-muted"/>
+
+            <polygon points="450,114 640,158 450,202 260,158" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="450" y="154" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-ink">GC 停顿主导尾延迟 / p999 毛刺，</text>
+            <text x="450" y="169" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-ink">且能对应到 Pause 行？</text>
+
+            <path d="M640 158 L694 158" class="svg-line" stroke-width="1.5"/>
+            <polygon points="698,158 690,153 690,163" class="svg-muted"/>
+            <text x="664" y="150" text-anchor="middle" font-size="9.2" class="svg-muted">否</text>
+            <rect x="700" y="124" width="176" height="70" rx="10" class="svg-panel"/>
+            <text x="712" y="144" font-size="9.4" font-weight="700" class="svg-ink">先别换收集器</text>
+            <text x="712" y="161" font-size="8.8" class="svg-ink2">查业务 / 非 GC safepoint；</text>
+            <text x="712" y="177" font-size="8.8" class="svg-ink2">纯批处理、停顿无感 → 评估 Parallel</text>
+
+            <path d="M450 202 L450 226" class="svg-line" stroke-width="1.5"/>
+            <polygon points="450,230 445,222 455,222" class="svg-muted"/>
+            <text x="460" y="219" font-size="9.2" class="svg-muted">是</text>
+
+            <polygon points="450,232 650,276 450,320 250,276" fill="#2563eb" fill-opacity=".08" stroke="#2563eb" stroke-opacity=".5"/>
+            <text x="450" y="266" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-ink">CPU 长期有余量，且能留出约</text>
+            <text x="450" y="281" text-anchor="middle" font-size="9.6" font-weight="700" class="svg-ink">10–25% 堆余量？</text>
+
+            <path d="M250 276 L194 276" class="svg-line" stroke-width="1.5"/>
+            <polygon points="190,276 198,271 198,281" class="svg-muted"/>
+            <text x="224" y="268" text-anchor="middle" font-size="9.2" class="svg-muted">否</text>
+            <rect x="24" y="238" width="166" height="78" rx="10" fill="#ef4444" fill-opacity=".07" stroke="#ef4444" stroke-opacity=".45"/>
+            <text x="36" y="258" font-size="9.4" font-weight="700" class="svg-red">先别切 ZGC</text>
+            <text x="36" y="274" font-size="8.6" class="svg-ink2">CPU 打满 / 分配率极高时</text>
+            <text x="36" y="289" font-size="8.6" class="svg-ink2">ZGC 可能因 stall 不如 G1</text>
+            <text x="36" y="304" font-size="8.6" class="svg-ink2">先扩容或做同条件 A/B</text>
+
+            <path d="M450 320 L450 344" class="svg-line" stroke-width="1.5"/>
+            <polygon points="450,348 445,340 455,340" class="svg-muted"/>
+            <text x="460" y="337" font-size="9.2" class="svg-muted">是</text>
+
+            <rect x="270" y="350" width="360" height="44" rx="10" fill="#0d9488" fill-opacity=".1" stroke="#0d9488" stroke-opacity=".45"/>
+            <text x="450" y="368" text-anchor="middle" font-size="9.4" font-weight="700" class="svg-ink">堆很大 / 存活集大 / 需要 &lt;10ms 级停顿 / 极端可预测？</text>
+            <text x="450" y="384" text-anchor="middle" font-size="9" class="svg-ink2">（以及：尾延迟需求是否已经低于 G1 能兑现的区间）</text>
+
+            <path d="M360 394 L210 418" class="svg-line" stroke-width="1.4"/>
+            <polygon points="206,420 214,413 216,423" class="svg-muted"/>
+            <path d="M540 394 L670 418" class="svg-line" stroke-width="1.4"/>
+            <polygon points="674,420 664,423 666,413" class="svg-muted"/>
+
+            <rect x="24" y="420" width="360" height="66" rx="10" class="svg-panel"/>
+            <text x="38" y="440" font-size="9.2" font-weight="700" class="svg-amber">否 → 留在 G1，按第 10 章调优</text>
+            <text x="38" y="456" font-size="8.8" class="svg-ink2">几 GB~十几 GB 堆、50–500ms 尾延迟：G1 足够且更省 CPU/内存；</text>
+            <text x="38" y="472" font-size="8.8" class="svg-ink2">先调 MaxGCPauseMillis、IHOP、查日志 / JFR，再决定是否换。</text>
+
+            <rect x="394" y="420" width="482" height="66" rx="10" fill="#7c3aed" fill-opacity=".06" stroke="#7c3aed" stroke-opacity=".35"/>
+            <text x="410" y="440" font-size="9.2" font-weight="700" class="svg-violet">是 → 评估 ZGC（分代，JDK 25 LTS / 27）；想保留压缩指针 → Shenandoah</text>
+            <text x="410" y="456" font-size="8.8" class="svg-ink2">堆 &lt;32GB 且用 OpenJDK 发行版：可评估 Shenandoah（JDK 25 分代、JDK 28 默认）；</text>
+            <text x="410" y="472" font-size="8.8" class="svg-ink2">不管选谁：最终以同条件 A/B 压测（p50 / p999、吞吐、CPU、RSS、GC 日志）为准。</text>
+
+            <text x="24" y="498" font-size="9" class="svg-muted">决策树为经验起点，不是硬规则；依据《ZGC 知识梳理》第 8 章的分界与 Oracle G1 文档 Comparison to Other Collectors。</text>
+          </svg>
+        </div>
+        <figcaption>
+          <span class="fig-no">图 9-4</span>
+          <span>从默认 G1 出发的选型路径：先确认 GC 是尾延迟主因 → 再看 CPU / 堆余量 → 最后按堆规模与尾延迟需求决定留 G1、切 ZGC 或评估 Shenandoah。</span>
+          <span class="fig-zoom">点击放大</span>
+        </figcaption>
+      </figure>
+
+      <h3>值得认真考虑离开 G1 的六条信号</h3>
+
+      <p>不必等到踩坑才评估其它收集器。满足下面两条以上，就值得安排一次同条件 A/B 压测（更完整的选型论证与对 ZGC 的细节见《ZGC 知识梳理》第 8 章）：</p>
+
+      <ol>
+        <li><strong>SLO 盯的是 p999 / p9999：</strong>平均延迟与 p99 很漂亮，但偶发毛刺让下游超时或告警；切片二的微服务实验正是这种情形。</li>
+        <li><strong>GC 停顿能对应到请求尖刺：</strong>JFR / GC 日志里的 Pause（或 Evacuation Failure / Full GC）时间点与慢请求时间线对得上。</li>
+        <li><strong>堆或存活集持续变大：</strong>从 16GB 扩到 64GB 后 Young / Mixed 停顿明显变长，或开始出现 Full GC 回退；老年代存活率长期高于 <code>G1MixedGCLiveThresholdPercent</code>（85%），Mixed 能收的越来越少。</li>
+        <li><strong>CPU 长期有余量：</strong>平均 CPU 利用率没打满，容器 CPU quota 宽松，能给并发 GC 留出若干核——这是切 ZGC / Shenandoah 的硬前提。</li>
+        <li><strong>内存有余量：</strong>能接受比 G1 多留约 10–25% 的堆余量，以及 ZGC 不支持压缩指针带来的额外占用（引用密集堆尤其重要）。</li>
+        <li><strong>没有 G1 专属行为约束：</strong>例如告警 / 自动化脚本强依赖 G1 的日志格式与停顿模型、依赖 Humongous 语义或 Region 指标，迁移成本要提前评估。</li>
+      </ol>
+
+      <h3>继续留在 G1 的四个理由</h3>
+
+      <ul>
+        <li><strong>堆在几 GB 到十几 GB、尾延迟需求 50–500ms：</strong>G1 足够且更省 CPU 与内存；为了 p999 之外的指标切 ZGC 往往得不偿失。</li>
+        <li><strong>CPU 不宽裕、容器配额紧、分配率很高：</strong>G1 用 STW 并行疏散，不依赖后台空闲 CPU 做并发回收；ZGC 的并发线程抢不到 CPU 时会触发 allocation stall，延迟反而可能更差。</li>
+        <li><strong>需要压缩对象指针：</strong>堆 &lt;32GB、引用密集的服务，G1 默认用 4 字节引用；ZGC 不支持压缩引用，切过去堆占用可能明显上涨。</li>
+        <li><strong>默认路径 + 持续改进：</strong>JDK 27 起 G1 是所有环境的默认（JEP 523），官方仍在持续投入（JDK 24 JEP 475、JDK 25 选区与 RSet 优化、JDK 26 JEP 522）；默认配置的资料、工具和社区经验最丰富。</li>
+      </ul>
+
+      <!-- ============ 9.6 ============ -->
+      <h2 id="s9-6"><span class="h-num">9.6</span><span class="h-text">迁移检查清单：Parallel → G1 与 G1 → ZGC</span></h2>
+
+      <p>切换收集器不是把 <code>-XX:+UseParallelGC</code> 改成 <code>-XX:+UseG1GC</code> 就完事。下面按顺序给出两张检查清单。</p>
+
+      <h3>从 Parallel 迁到 G1（JDK 27 小容器默认就是 G1，更需要这份清单）</h3>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>步骤 / 参数</th><th>怎么处理</th><th>原因</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1. 版本与堆规划</td>
+              <td>确认 JDK 25 LTS / 27；<code>-Xms</code> / <code>-Xmx</code> 保留，但容器内存 limit 要覆盖堆 + RSet / 卡表原生内存 + 元空间等堆外开销</td>
+              <td>G1 额外有 RSet 原生内存与并发线程栈；JDK 25 起 RSet 按收集组共享已大幅降低，但 64GB 堆的基准里依然可达数百 MB 到约 0.75GB</td>
+            </tr>
+            <tr>
+              <td>2. 清理固定年轻代参数</td>
+              <td>删除 <code>-Xmn</code>、<code>-XX:NewRatio</code>、<code>-XX:SurvivorRatio</code>、<code>-XX:NewSize</code> / <code>-XX:MaxNewSize</code> 等</td>
+              <td>Oracle G1 文档明确：用 <code>NewSize</code> / <code>MaxNewSize</code> 固定年轻代大小会<strong>禁用停顿时间控制</strong>（只设其中一个也会把年轻代钉死在指定值）；G1 的 Eden 大小是自适应结果（第 6 章）</td>
+            </tr>
+            <tr>
+              <td>3. 设置停顿软目标</td>
+              <td>换 <code>-XX:+UseG1GC</code>；按 SLO 设 <code>-XX:MaxGCPauseMillis</code>（默认 200；建议先保持默认，再逐步调）</td>
+              <td>它是软目标不是硬上限；设得过低（如 &lt;20ms）会让 Eden 被压得很小、GC 更频繁、吞吐下降（第 6、10 章）</td>
+            </tr>
+            <tr>
+              <td>4. 打开日志</td>
+              <td>加 <code>-Xlog:gc*:file=gc-%p.log:time,uptime,level,tags:filecount=5,filesize=50m</code></td>
+              <td>观察 Normal / Concurrent Start / Remark / Cleanup / Prepare Mixed / Mixed / Full 七类事件（第 8 章）</td>
+            </tr>
+            <tr>
+              <td>5. 补齐监控项</td>
+              <td>Pause 最大值 / 分位、Concurrent Mark Cycle 时长与频率、Evacuation Failure / Pause Full 次数、GC 后 Old 存活集、GC CPU、RSS、容器 CPU throttle</td>
+              <td>Parallel 的监控只有「暂停总时长 / Full GC 次数」，不够定位 G1 的并发周期与 Mixed 行为</td>
+            </tr>
+            <tr>
+              <td>6. 同条件 A/B + 灰度</td>
+              <td>同版本同负载对比吞吐与 p999；先灰度一个实例，保留 Parallel 参数可一键回滚</td>
+              <td>JDK 26 JEP 522 后 G1 吞吐已明显逼近 Parallel，但纯批处理负载仍要实测；小堆若确认 G1 更慢，可显式回到 <code>-XX:+UseParallelGC</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>从 G1 迁到 ZGC（交叉引用《ZGC 知识梳理》第 8.6 节）</h3>
+
+      <div class="callout note">
+        <span class="c-label">先固化基线，再动参数</span>
+        <p>用 G1 跑一遍代表性负载，记录五本账：请求延迟分位（p50 / p99 / p999 / p9999）、吞吐、CPU 使用率与容器 throttle、RSS 与堆使用、GC 停顿与 Full GC 次数；同时记录分配率、GC 后存活集与大对象特征——它们决定 ZGC 需要多少堆余量。完整六步流程与示例配置见 <a href="../zgc/ch08.html#s8-6">《ZGC 知识梳理》第 8.6 节</a>。</p>
+      </div>
+
+      <ul>
+        <li><strong>清理 G1 专属参数：</strong><code>-XX:MaxGCPauseMillis</code>、<code>-Xmn</code> / <code>-XX:NewRatio</code>、<code>-XX:G1*</code>、<code>-XX:InitiatingHeapOccupancyPercent</code> 等全部删除；把 <code>-XX:+UseG1GC</code> 换成 <code>-XX:+UseZGC</code>（JDK 21+ 分代，JDK 24+ 只剩分代，无需 <code>ZGenerational</code>）。</li>
+        <li><strong>重新配置堆与 CPU：</strong>堆至少装下存活集并多留约 10–25% 并发余量；确认容器 CPU quota 不过紧（ZGC 并发线程启发式约 25% CPU、并行约 60%，并受堆大小限制）。CPU 长期打满时不要切（切片二的反转）。</li>
+        <li><strong>注意引用宽度：</strong>ZGC 不支持压缩对象引用，引用密集堆内存可能上涨；<code>-XX:+UseCompressedOops</code> 不会改变这一点。</li>
+        <li><strong>更新日志与监控解析规则：</strong>ZGC 日志是 <code>Minor / Major Collection</code> 与 <code>y:</code> / <code>Y:</code> / <code>O:</code> 前缀；JFR 看 <code>jdk.GCPhasePause</code>、<code>jdk.ZAllocationStall</code>、<code>jdk.ZYoungGarbageCollection</code>、<code>jdk.ZOldGarbageCollection</code>（《ZGC 知识梳理》第 6、9 章）。</li>
+        <li><strong>同条件 A/B + 灰度回滚：</strong>除延迟分位外还要记录 Allocation Stall、GC 后存活集与 RSS；保留回滚到 G1 的开关。</li>
+      </ul>
+
+      <h3>从 G1 迁到 Shenandoah（一句话版）</h3>
+
+      <p>先确认发行版支持（OpenJDK 系：Temurin、Corretto、Red Hat 构建等；Oracle JDK 不含）；用 <code>-XX:+UseShenandoahGC</code> 选择（JDK 25 起分代模式转正、JDK 28 起分代默认，JEP 535）。适合「需要亚 ms–几 ms 级停顿、又想保留压缩指针（堆 &lt;32GB）」的场景：支持压缩指针使它在中小堆上足迹优于 ZGC。同样要清理 G1 专属参数、留并发 CPU 与堆余量，并按同一套五本账做 A/B。</p>
+
+      <div class="callout key">
+        <span class="c-label">G1 的最小可用配置长什么样</span>
+        <div class="codeblock" style="margin:.6em 0 .2em;"><code># 典型起点：JDK 27 上 -XX:+UseG1GC 可省略（默认即 G1）；只设堆、停顿目标、日志与 JFR
+java -XX:+UseG1GC -Xms8g -Xmx8g \
+     -XX:MaxGCPauseMillis=200 \
+     -Xlog:gc*:file=gc-%p.log:time,uptime,level,tags:filecount=5,filesize=50m \
+     -XX:StartFlightRecording=filename=app.jfr,settings=profile,dumponexit=true \
+     -jar app.jar</code></div>
+        <p style="margin-top:.6em;">等压测与日志出来，再按第 10 章决定是否调 IHOP、年轻代参数或 Region 大小；不要一上来就堆砌 G1 调优参数。</p>
+      </div>
+
+      <!-- ============ 9.7 ============ -->
+      <h2 id="s9-7"><span class="h-num">9.7</span><span class="h-text">小结</span></h2>
+
+      <section class="recap" aria-label="本章要点回顾">
+        <h2>本章要点回顾</h2>
+        <ol>
+          <li><strong>没有最强，只有取舍：</strong>G1 是「停顿预算 + 高吞吐 + 几乎免配置」的默认均衡解（JDK 27 全环境默认，JEP 523）；Parallel 吞吐与足迹最好但全程 STW；ZGC 用 CPU、堆余量与无压缩指针换微秒级停顿；Shenandoah 用 Brooks 转发指针 + LRB 走另一条并发低延迟路线并保留压缩指针。</li>
+          <li><strong>三本时间账：</strong>STW 暂停、并发 GC 抢 CPU、应用线程侧（写屏障 / 读屏障 / RSet / 疏散失败）。G1 没有读屏障，只有写屏障（SATB + 卡表）+ 并发标记 / 并发细化线程；Parallel 只有 STW；ZGC / Shenandoah 多一层读屏障。</li>
+          <li><strong>机制差异：</strong>G1 用对象头 Mark Word + 卡表 / RSet + 写屏障，疏散 STW（暂停内临时转发指针）；Parallel 对象头标记 + 整堆 STW 压缩；ZGC 状态在指针颜色与页级元数据、转发在页侧转发表、读 + 写屏障；Shenandoah 用对象头 Brooks 转发指针 + LRB。</li>
+          <li><strong>公开实测要带条件读：</strong>JEP 333 的 128GB 大堆数据里 G1 停顿被 ZGC 拉开两个数量级且吞吐分数更低（JDK 11 旧数据）；JDK 25 微服务实验里 ZGC 改善 p999，但 CPU 打满时 G1 反而因 ZGC 的 allocation stall 胜出；G1 自身在 JDK 24–26 持续变快（JEP 475、RSet 共享 / 选区优化、JEP 522）。</li>
+          <li><strong>选型路径：</strong>默认 G1 起步并先调堆、开日志；GC 停顿主导 p999 + CPU / 堆有余量 + 堆大或需要 &lt;10ms 级停顿 → 评估 ZGC；想保留压缩指针且用 OpenJDK 发行版 → 评估 Shenandoah；纯批处理吞吐优先 → Parallel；CPU 打满或分配率极高时先别切 ZGC。</li>
+          <li><strong>迁移清单：</strong>Parallel → G1 要删固定年轻代参数（<code>-Xmn</code> 等会禁用停顿控制）、设 <code>MaxGCPauseMillis</code>、补日志与监控、A/B 灰度；G1 → ZGC 要清理所有 G1 专属参数、重算 CPU 与 10–25% 堆余量、考虑无压缩引用的内存上涨、更新 ZGC 日志 / JFR 解析规则，并保留一键回滚。</li>
+        </ol>
+      </section>
+
+      <h2 id="s9-quiz" data-no-toc><span class="h-text">思考题</span></h2>
+      <div class="quiz">
+        <details>
+          <summary>一个 8GB 堆的在线服务，SLO 要求 p999 &lt; 20ms；平均 CPU 利用率 75%，容器 quota 8 核，G1 偶发 80ms 停顿并与请求毛刺对齐。按本章决策树你会怎么判断？</summary>
+          <div class="answer">
+            <p>① 先确认因：JFR / GC 日志里 Pause 时间点与慢请求对齐，说明 GC 停顿确实是尾延迟主因（进入决策树「是」分支）；② 再看资源余量：平均 CPU 75% 叠加容器 quota，ZGC 默认并发线程约 25% CPU、并行线程约 60%，余量并不宽裕，需要先确认 quota 是否真有余量、容器 CPU 峰值有没有被打满（打满时 ZGC 的 allocation stall 可能让延迟更差）；堆也要从 8GB 留出约 10–25% 余量（约 9–10GB）并考虑无压缩引用带来的上涨；③ 再按堆规模 / 尾延迟分界判断：8GB 属于 G1 舒适区，20ms 级 p999 需求虽严苛，但值得先按第 10 章调一轮 G1（<code>MaxGCPauseMillis</code>、IHOP、检查是否有 Evacuation Failure / Full GC 或 Humongous 问题），若调优后仍在 20ms 上下且确有 CPU 与内存余量，再同条件 A/B 评估 ZGC（或保留压缩指针的 Shenandoah）。</p>
+          </div>
+        </details>
+        <details>
+          <summary>为什么说「离开 G1 去 ZGC 的前提是 CPU 与内存有余量」？什么情况下 G1 的延迟反而可能比 ZGC 更低？</summary>
+          <div class="answer">
+            <p>ZGC 把标记与重定位都放在并发阶段，靠并发线程（启发式约 25% CPU，并行约 60%）在后台完成回收，并需要约 10–25% 的堆余量、转发表 / 记忆集元数据，且不支持压缩对象指针，引用密集堆更占内存。如果 CPU 已被业务线程打满、或分配率极高（如 16 核跑满、约 30 GB/s 分配），ZGC 的并发线程抢不到 CPU，回收速度赶不上分配速度，应用线程申请内存失败只能阻塞等待——allocation stall 会直接拉高尾延迟，可能比 G1 的 STW 疏散还差；G1 用 STW 并行疏散，不依赖空闲 CPU 做后台回收，所以在 CPU 打满的高分配场景延迟反而更低。内存不足时同理：ZGC 需要更多余量，而 G1 支持压缩指针、足迹更小。</p>
+          </div>
+        </details>
+        <details>
+          <summary>一个原本用 Parallel 的服务，启动参数为 <code>-Xmn4g -XX:NewRatio=2 -XX:+UseParallelGC -Xms16g -Xmx16g</code>，准备迁到 G1。哪些必须改？为什么 <code>-Xmn4g</code> 不能留？</summary>
+          <div class="answer">
+            <p>必须改：把 <code>-XX:+UseParallelGC</code> 换成 <code>-XX:+UseG1GC</code>（JDK 27 默认即 G1，可省略）；删除 <code>-Xmn4g</code> 与 <code>-XX:NewRatio=2</code>（以及 <code>SurvivorRatio</code>、<code>MaxNewSize</code> 等固定年轻代的参数）——Oracle G1 文档明确指出，固定年轻代大小（<code>NewSize</code> / <code>MaxNewSize</code>，<code>-Xmn</code> 会同时设置二者）会让年轻代钉死并禁用停顿时间控制，G1 的 Eden 大小应由停顿预测模型自适应（第 6 章）；按 SLO 设 <code>-XX:MaxGCPauseMillis</code>（先保持默认 200，不要设得过低）；加 <code>-Xlog:gc*</code> 与 JFR，并补齐 Concurrent Mark Cycle、Evacuation Failure / Pause Full、GC 后 Old 存活集等监控；<code>-Xms16g -Xmx16g</code> 可保留，但要评估 RSet 原生内存与 10% 保留余量对容器 limit 的影响；最后做同条件 A/B（吞吐 + p999）并保留回滚到 Parallel 的开关。</p>
+          </div>
+        </details>
+      </div>
+
     </article>
 
     <nav class="chapter-nav" aria-label="章节导航">
@@ -112,7 +828,7 @@
 </div>
 
 <footer class="site-footer">
-  <span>《G1 知识梳理》图解版 · 第 9 章（编写中）</span>
+  <span>《G1 知识梳理》图解版 · 第 3 篇 · 第 9 章</span>
   <span><a href="index.html">返回导读</a> · 更新于 2026-12-30</span>
 </footer>
 
