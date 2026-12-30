@@ -8,8 +8,11 @@
 
 ```
 .
-├─ index.html                     总站（分类 + 全部小册入口）
+├─ index.html                     总站（分类、小册与随想入口）
 ├─ assets/                        总站与分类页共用的 portal.css / portal.js
+├─ ai/                            分类：AI
+│  ├─ index.html                  分类页
+│  └─ reflections/                随想目录、各篇 HTML 和共用的 assets/
 ├─ java-gc/                       分类：Java 垃圾回收
 │  ├─ index.html                  分类页（该分类下的小册列表）
 │  ├─ zgc/                        小册：ZGC 知识梳理（自包含，自带 assets/）
@@ -21,6 +24,7 @@
 约定：
 
 - **一本小册 = 一个自包含子文件夹**（如 `java-gc/zgc/`），自带 `assets/`，页内链接一律用相对路径、不写 `/` 开头的绝对路径，这样放进任何子目录都能直接打开。
+- **一篇随想对应一个独立的 HTML 文件**，如 `ai/reflections/从生产工具到历史主体.html`。`ai/reflections/index.html` 只放随想目录。新增文章时更新目录、AI 分类页和总站的入口与篇数。
 - 全站共用同一个深浅色主题存储键 `my-knowledge-theme`（总站、分类页、小册一致）。
 
 ## 新增一本小册

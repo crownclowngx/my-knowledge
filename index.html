@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>知识梳理 · 总站</title>
-<meta name="description" content="按主题分类的系统化技术笔记：每本小册自成体系，纯静态页面，支持深浅色与离线阅读。">
+<meta name="description" content="按主题整理技术小册和随想，收录 Java 垃圾回收与 AI 相关笔记，支持深浅色与离线阅读。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='34' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3E%E7%9F%A5%3C/text%3E%3C/svg%3E">
 <script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
 <link rel="stylesheet" href="assets/portal.css">
@@ -23,7 +23,7 @@
     <nav class="topnav" aria-label="主导航">
       <a href="index.html" class="active" aria-current="page">总站</a>
       <a href="#cats">分类</a>
-      <a href="#books">小册</a>
+      <a href="#books">小册与随想</a>
     </nav>
     <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
       <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
@@ -38,12 +38,12 @@
   <div class="eyebrow">KNOWLEDGE BASE · 知识梳理</div>
   <h1>把零散的知识，<br><span class="grad">梳理成一本本能读完的小册</span></h1>
   <p class="hero-lead">
-    按主题归类、每本自成体系的图文小册：从原理讲起，配图拆解，每章有要点回顾与思考题。
-    纯静态页面，无任何外链资源，深浅色可切换，离线也能读。
+    用图文小册拆解技术原理，用随想记录一个问题如何引出下一个问题。
+    支持深浅色切换，正文和配图都可以离线阅读。
   </p>
   <div class="meta-row">
-    <span class="chip chip-blue">1 个分类</span>
-    <span class="chip chip-teal">2 本小册 · 21 章已完结</span>
+    <span class="chip chip-blue">2 个分类</span>
+    <span class="chip chip-teal">2 本小册 · 21 章 · 1 篇随想</span>
     <span class="chip chip-violet">纯静态 · 离线可读</span>
   </div>
 </section>
@@ -51,7 +51,7 @@
 <section class="section" id="cats">
   <div class="section-head">
     <h2 class="section-title"><span class="s-num">CATEGORIES</span>分类</h2>
-    <p class="section-sub">先选一个主题方向，再进入具体小册。</p>
+    <p class="section-sub">按主题查阅小册和随想。</p>
   </div>
   <div class="cat-grid">
     <a class="cat-card" href="java-gc/index.html">
@@ -65,13 +65,22 @@
       </span>
       <span class="cat-arrow" aria-hidden="true">→</span>
     </a>
+    <a class="cat-card" href="ai/index.html">
+      <span class="cat-mark">AI</span>
+      <span class="cat-body">
+        <span class="cat-title">AI</span>
+        <span class="cat-desc">从机器怎样做数学，追问人的理性如何形成、研究劳动如何改变，以及文明如何延续。</span>
+        <span class="cat-meta"><span>随想</span><span class="dot"></span><span>1 篇</span></span>
+      </span>
+      <span class="cat-arrow" aria-hidden="true">→</span>
+    </a>
   </div>
 </section>
 
 <section class="section" id="books">
   <div class="section-head">
-    <h2 class="section-title"><span class="s-num">BOOKS</span>全部小册</h2>
-    <p class="section-sub">每本小册是一个自包含的文件夹，可以单独阅读，也可以随总站一起发布。</p>
+    <h2 class="section-title"><span class="s-num">LIBRARY</span>小册与随想</h2>
+    <p class="section-sub">从这里直接进入小册或单篇笔记。</p>
   </div>
   <div class="book-list">
     <article class="book-card">
@@ -118,6 +127,18 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
         </a>
         <a class="btn btn-ghost" href="java-gc/index.html">查看所在分类</a>
+      </div>
+    </article>
+    <article class="book-card">
+      <div class="book-head">
+        <span class="book-badge">AI</span>
+        <span class="book-status">随想 · 讨论笔记</span>
+      </div>
+      <h3 class="book-title">从生产工具到历史主体</h3>
+      <p class="book-desc">AI 接过一份数学证明，接过了人类的哪些本领？循着七次追问，回看我们怎样理解规则、分工、文明继承与机器体验。</p>
+      <div class="btn-row">
+        <a class="btn btn-primary" href="ai/reflections/从生产工具到历史主体.html">阅读本篇</a>
+        <a class="btn btn-ghost" href="ai/reflections/index.html">查看随想目录</a>
       </div>
     </article>
   </div>
