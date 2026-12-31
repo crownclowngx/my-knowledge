@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>自主 Agent 与受控业务工作流 · AI 随想</title>
+<meta name="description" content="开发人员定义系统具备哪些能力、每种能力有哪些边界，大模型负责在这些边界内组合能力，解决用户提出的各种问题。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='34' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3E%E7%9F%A5%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/agent.css">
+</head>
+<body id="top">
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../../index.html" aria-label="知识梳理 · 总站">
+      <span class="brand-mark">知</span>
+      <span class="brand-name">知识梳理</span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="index.html">← 随想目录</a>
+      <a href="#start">正文</a>
+      <a href="Agent 的四种设计模式.html">模式总览</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+<main>
+  <header class="intro">
+    <div>
+      <p class="eyebrow">AI 随想 03　/　AGENT 架构　·　专题</p>
+      <h1>自主 Agent 与受控业务工作流</h1>
+      <p>开发人员定义系统具备哪些能力、每种能力有哪些边界，大模型负责在这些边界内组合能力，解决用户提出的各种问题。</p>
+      <nav><a href="Agent 的四种设计模式.html">← 回到总览　Agent 的四种设计模式</a></nav>
+    </div>
+    <img src="assets/agent-booking.svg" width="600" height="294" alt="">
+  </header>
+  <details class="figindex" id="figures">
+    <summary>图目录 · 全文 10 张图</summary>
+    <nav aria-label="图目录">
+      <a href="#fig-auto">图 01　引入自主 Agent 后，谁来组合功能？</a>
+      <a href="#fig-six">图 02　企业级 Agent 系统的六层架构</a>
+      <a href="#fig-book">图 03　一个预约工具内部的业务工作流</a>
+      <a href="#fig-registry">图 04　Tool Registry 与五种实现形态</a>
+      <a href="#fig-decision">图 05　通用主 Agent 执行图</a>
+      <a href="#fig-context">图 06　四类状态如何进入当前上下文</a>
+      <a href="#fig-filter">图 07　每轮动态筛选可用工具</a>
+      <a href="#fig-policy">图 08　独立的执行策略与授权判断</a>
+      <a href="#fig-sequence">图 09　完整预约执行时序</a>
+      <a href="#fig-conclusion">图 10　把决策权和业务责任放在不同层次</a>
+    </nav>
+  </details>
+  <div class="reading">
+    <nav class="contents" aria-label="本页目录">
+      <h2>本篇目录</h2>
+      <a href="#start">01　开发范式的变化</a>
+      <a href="#layers">02　整体六层架构</a>
+      <a href="#tools">03　业务能力的粒度</a>
+      <a href="#tooltypes">04　工具的五种形态</a>
+      <a href="#loop">05　主 Agent 的决策</a>
+      <a href="#intent">06　复杂目标的理解</a>
+      <a href="#state">07　状态与上下文</a>
+      <a href="#selection">08　动态工具选择</a>
+      <a href="#authority">09　执行策略与授权</a>
+      <a href="#walkthrough">10　完整执行时序</a>
+      <a href="#changes">11　用户中途改变需求</a>
+      <a href="#parent">12　父图和业务子图</a>
+      <a href="#modules">13　平台与业务模块</a>
+      <a href="#evaluation">14　挑战与效果评估</a>
+      <a href="#conclusions">15　扩展与设计原则</a>
+    </nav>
+    <article>
+      <section id="start">
+      <h2><span>01</span> 软件开发范式发生了什么变化？</h2>
+      <h3>1. 传统业务系统</h3>
+      <p>传统的软件系统，产品经理定义业务流程，程序员实现业务流程，用户通过页面操作触发业务流程。假设我们开发了一套博物馆预约系统，提供了以下功能。</p>
+      <figure class="sample"><pre tabindex="0"><code>博物馆系统
+├── 博物馆查询
+├── 展览查询
+├── 票务查询
+├── 门票预约
+├── 预约取消
+├── 我的订单
+├── 地图导航
+├── 天气查询
+├── 消息提醒
+└── 收藏管理</code></pre></figure>
+      <blockquote>帮我预约最近的恐龙主题展览，需要三张票，最好下午，预约之后帮我规划路线。</blockquote>
+      <figure class="sample"><figcaption>为完成这个目标，用户原来要自己组合这些功能</figcaption><pre tabindex="0"><code>搜索恐龙展览
+    ↓
+查看有哪些博物馆
+    ↓
+逐个查看预约日期和余票
+    ↓
+比较不同场次，选择下午场
+    ↓
+填写参观人，提交预约
+    ↓
+打开地图，规划路线</code></pre></figure>
+      <p><strong>用户自己承担了业务编排的职责。</strong> 如果产品经理想让这个过程更方便，就需要专门开发一个智能预约功能。但很快用户又会提出新的需求。</p>
+      <ul><li>优先选择离家近的博物馆。</li><li>如果下雨就选择室内展览。</li><li>有儿童同行，优先选择儿童友好型展览。</li><li>优先选择免费展览。</li><li>希望两个展览安排在同一天。</li><li>参观结束之后，附近最好有合适的餐厅。</li></ul>
+      <p>随着需求组合的增加，原有功能依然可用，要新增的逻辑却越来越多。变化最频繁的是用户怎样把已有功能组合起来。</p>
+      <h3>2. 引入自主 Agent 后</h3>
+      <p>我们可以将现有功能封装成 Agent 可调用的业务能力。用户直接描述目标，由大模型根据现有业务能力动态组合出完成目标的执行路径，同时保留原有系统在事务、权限、数据一致性等方面的保障。</p>
+      <figure class="scheme" id="fig-auto"><figcaption><b>图 01　引入自主 Agent 后，谁来组合功能？</b><a href="assets/agent/auto.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/auto.svg" target="_blank" rel="noopener" aria-label="放大查看引入自主 Agent 后，谁来组合功能？"><img src="assets/agent/auto.svg" alt="理解意图、任务拆解、动态选择能力、根据结果调整计划。六种业务能力各自返回结果，供下一轮决策使用。"></a>
+      <p>理解意图、任务拆解、动态选择能力、根据结果调整计划。六种业务能力各自返回结果，供下一轮决策使用。</p></figure>
+      <p>例如新增一个天气查询能力，用户就可以提出“帮我看看下周哪天天气比较好，找一个适合带孩子去的博物馆，最好下午有票”。只要已有能力提供足够信息，Agent 就有机会把天气、儿童友好程度和余票放在一起比较。</p>
+      <div class="turn"><strong>扩展性从哪里来</strong>开发的每一个新业务能力，都有可能与之前已有的能力产生新的组合。开发人员无需为每一句自然语言专门增加一个接口。</div>
+      </section>
+      <section id="layers">
+      <h2><span>02</span> 整体架构应该如何设计？</h2>
+      <p>将整个系统划分为六层。中间三层分别处理自主决策、执行控制和业务流程。</p>
+      <figure class="scheme" id="fig-six"><figcaption><b>图 02　企业级 Agent 系统的六层架构</b><a href="assets/agent/six.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/six.svg" target="_blank" rel="noopener" aria-label="放大查看企业级 Agent 系统的六层架构"><img src="assets/agent/six.svg" alt="从入口、交互、决策、执行控制到工作流、领域服务和基础设施。各层可以在同一应用中实现。"></a>
+      <p>从入口、交互、决策、执行控制到工作流、领域服务和基础设施。各层可以在同一应用中实现。</p></figure>
+      <figure class="matrix" tabindex="0" aria-label="层级、核心职责、自主程度"><table>
+      <thead><tr><th scope="col">层级</th><th scope="col">核心职责</th><th scope="col">自主程度</th></tr></thead><tbody>
+      <tr><th scope="row">自主 Agent 层</th><td>决定下一步需要做什么</td><td>高</td></tr>
+      <tr><th scope="row">工具管理与执行控制层</th><td>判断是否允许这样做</td><td>确定性规则</td></tr>
+      <tr><th scope="row">受控业务工作流层</th><td>保证具体业务操作按照规则执行</td><td>根据业务决定</td></tr>
+      <tr><th scope="row">领域业务服务层</th><td>保证数据及交易正确性</td><td>确定性规则</td></tr>
+      </tbody></table></figure>
+      <h3>为什么把中间三层分开？</h3>
+      <ul><li>更换大模型，无需修改预约业务。</li><li>修改预约规则，无需重新设计整个 Agent。</li><li>增加新的业务能力，无需重新编排所有用户场景。</li><li>某个工具出现问题，可以单独禁用。</li><li>某个用户没有权限，可以限制其能够使用的工具。</li></ul>
+      <h3>把模型移走，哪些承诺仍然成立？</h3>
+      <p>假设明天改成用户在手机端手选场次，库存照样不能超卖，同一笔提交照样不能产生两张订单。这些规则应让所有入口共用。反过来，先查天气还是先查展览、用户说“带孩子”时还要查什么介绍，都可以留给主 Agent 判断。</p>
+      <p>这六层描述职责。一个小系统完全可以在同一个应用里实现它们。真正需要隔开的，是“建议预约”和“已经成单”这两种权力。</p>
+      </section>
+      <section id="tools">
+      <h2><span>03</span> 核心设计一　将业务能力作为 Agent 的基本组成单元</h2>
+      <h3>1. 工具的粒度应该多大？</h3>
+      <p>假设现有系统已经有博物馆、展览、票务、库存、订单、支付、参观人和地图等服务。最直接的做法是把服务方法全部暴露给大模型。</p>
+      <figure class="sample"><figcaption>直接暴露底层方法</figcaption><pre tabindex="0"><code>getMuseumById(museumId)        // 查询博物馆
+listExhibitions(museumId)      // 查询展览
+listSlots(exhibitionId)        // 查询场次
+getInventory(slotId)           // 查询库存
+lockInventory(slotId)          // 锁定库存
+createOrder(request)           // 创建订单
+updateOrderStatus(orderId)     // 更新订单
+releaseInventory(slotId)       // 释放库存</code></pre></figure>
+      <p>这种方式看上去非常灵活，但大模型需要自己理解应该先锁库存还是先创建订单，创建订单失败是否释放库存，哪些订单状态允许修改，如何处理余票变化，以及哪些方法可以重复调用。每次执行都重新决定这些规则，就把原本确定的业务过程变成了不确定的选择。</p>
+      <h3>2. 将底层方法封装为具有业务语义的工具</h3>
+      <figure class="sample"><figcaption>主 Agent 可以选择的业务能力</figcaption><pre tabindex="0"><code>findExhibitions(searchRequest)     // 找到匹配的展览
+findAvailableSessions(request)     // 查询符合条件的场次
+bookExhibition(bookingRequest)     // 办理一次预约
+cancelBooking(cancelRequest)       // 取消一笔预约
+planRoute(routeRequest)            // 规划行程</code></pre></figure>
+      <p>一个工具可以对应多个领域服务。例如主 Agent 只关心“我要预约这个场次的三张票”，工具内部负责具体的办理过程。</p>
+      <figure class="scheme" id="fig-book"><figcaption><b>图 03　一个预约工具内部的业务工作流</b><a href="assets/agent/book.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/book.svg" target="_blank" rel="noopener" aria-label="放大查看一个预约工具内部的业务工作流"><img src="assets/agent/book.svg" alt="库存处理和订单创建由预约系统保证一致性。对外只暴露办理预约这项完整业务能力。"></a>
+      <p>库存处理和订单创建由预约系统保证一致性。对外只暴露办理预约这项完整业务能力。</p></figure>
+      <p>事务、异常、库存和重复请求由业务系统处理。图中展示的是成功路径。库存已扣减而建单失败时，预约系统需要回滚或补偿，不能依赖模型下一轮恰好想起释放库存。</p>
+      <h3>3. 工具也不能设计得过大</h3>
+      <p>假如系统只提供一个“处理用户需求”的入口，把所有业务都藏在里面，主 Agent 就失去了组合不同业务能力的价值。用户只想比较两个场馆的交通时，也很难单独拿出路线能力来复用。</p>
+      <figure class="matrix" tabindex="0" aria-label="判断标准、示例"><table>
+      <thead><tr><th scope="col">判断标准</th><th scope="col">示例</th></tr></thead><tbody>
+      <tr><th scope="row">是否具有独立的业务含义</th><td>预约展览</td></tr>
+      <tr><th scope="row">是否可以被多个场景复用</th><td>查询可预约场次</td></tr>
+      <tr><th scope="row">是否具有明确的输入输出</th><td>场次、参观人、预约结果</td></tr>
+      <tr><th scope="row">是否拥有清晰的成功和失败定义</th><td>成功、库存不足、预约受限</td></tr>
+      <tr><th scope="row">是否可以独立进行权限控制</th><td>查询权限、预约权限</td></tr>
+      <tr><th scope="row">是否能独立完成必要的一致性保障</th><td>下单与库存处理</td></tr>
+      </tbody></table></figure>
+      <div class="turn"><strong>一个实用的经验</strong>优先将一个完整的业务用例封装成一个 Tool。这和领域驱动设计中的应用服务、微服务中的业务接口设计有一定相似之处。</div>
+      <p>用户能否只查不订？能，所以“找场次”和“办预约”要分开。能否只建订单而不遵守库存规则？不能，所以库存处理留在预约内部。路线服务失败，用户是否仍要保留已经约好的票？通常要，所以这两项分别交付、分别恢复。</p>
+</section>
+      <section id="tooltypes">
+      <h2><span>04</span> 核心设计二　Tool 不一定是一个方法</h2>
+      <p>从主 Agent 的角度来看，Tool 是一种可以调用的能力。至于内部如何实现，主 Agent 并不需要知道。</p>
+      <figure class="scheme" id="fig-registry"><figcaption><b>图 04　Tool Registry 与五种实现形态</b><a href="assets/agent/registry.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/registry.svg" target="_blank" rel="noopener" aria-label="放大查看Tool Registry 与五种实现形态"><img src="assets/agent/registry.svg" alt="普通函数、远程服务、外部工具、完整工作流和专业 Agent 都可以注册成主 Agent 的工具。"></a>
+      <p>普通函数、远程服务、外部工具、完整工作流和专业 Agent 都可以注册成主 Agent 的工具。</p></figure>
+      <figure class="matrix" tabindex="0" aria-label="Tool、内部实现"><table>
+      <thead><tr><th scope="col">Tool</th><th scope="col">内部实现</th></tr></thead><tbody>
+      <tr><th scope="row">getCurrentDate</th><td>普通方法</td></tr>
+      <tr><th scope="row">getUserProfile</th><td>查询用户服务</td></tr>
+      <tr><th scope="row">searchExhibition</th><td>展览检索服务</td></tr>
+      <tr><th scope="row">queryWeather</th><td>第三方天气接口</td></tr>
+      <tr><th scope="row">bookExhibition</th><td>受控业务工作流</td></tr>
+      <tr><th scope="row">planTravelRoute</th><td>地图服务与路线规划 Agent</td></tr>
+      <tr><th scope="row">analyzeExhibition</th><td>专业知识 Agent</td></tr>
+      <tr><th scope="row">generateTravelPlan</th><td>多阶段行程规划子图</td></tr>
+      </tbody></table></figure>
+      <h3>主 Agent 可以调用子 Agent，子 Agent 也可以调用受控工作流</h3>
+      <figure class="sample"><figcaption>能力的递归组合</figcaption><pre tabindex="0"><code>主 Agent
+├── 天气 Tool
+├── 用户信息 Tool
+├── 展览检索 Workflow
+│   ├── 语义检索
+│   ├── 数据库查询
+│   └── 条件过滤
+├── 预约 Workflow
+│   ├── 实名校验
+│   ├── 用户授权
+│   ├── 库存处理
+│   └── 创建订单
+└── 行程规划 Agent
+    ├── 地图 Tool
+    ├── 天气 Tool
+    ├── 餐厅 Tool
+    └── 时间计算 Tool</code></pre></figure>
+      <p>这种模式通常称为 <strong>Agent as a Tool</strong>，即将 Agent 本身封装为工具。一个子图可以直接充当父图中的节点，也可以只接收父图里部分信息，完成任务后返回约定的结果。</p>
+      <p>一个工具可以在本地计算时间，可以访问远程服务，也可以启动一段受控流程。路线规划若涉及跨馆顺序、午餐和雨天备选，可以交给专业 Agent 反复查询。主 Agent 只交出目的地、时间窗口和交通偏好，拿回可核验的行程。参观人证件和下单权限不必跟着传过去。</p>
+      <p>专业 Agent 值得引入的前提，是子任务确实需要独立探索、独立上下文或不同权限。单次地铁查询拆成两个 Agent，会多一次交接，也多一次丢掉时间条件的机会。子任务还要共享总预算，不能相互无限委派。</p>
+      <h3>把失败也写进能力约定</h3>
+      <p>以“办理预约”为例，输入包括已选场次、三位参观人的受控引用和对应的授权。成功时返回可查询的订单号、实际场次、张数和金额。失败时至少区分明确未成单、资格不符、等待确认、结果未知。若只返回“失败”，主 Agent 无法安全地选择下一步。</p>
+      </section>
+      <section id="loop">
+      <h2><span>05</span> 核心设计三　主 Agent 如何自主决策？</h2>
+      <p>把主 Agent 放大来看，可以把它设计成一张相对通用的执行图。</p>
+      <figure class="scheme" id="fig-decision"><figcaption><b>图 05　通用主 Agent 执行图</b><a href="assets/agent/decision.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/decision.svg" target="_blank" rel="noopener" aria-label="放大查看通用主 Agent 执行图"><img src="assets/agent/decision.svg" alt="调用工具、向用户追问、准备完成是三类动作。策略拒绝和核验未通过都要把信息送回决策循环。"></a>
+      <p>调用工具、向用户追问、准备完成是三类动作。策略拒绝和核验未通过都要把信息送回决策循环。</p></figure>
+      <p>注意，这张图里没有出现博物馆、门票、订单、地图这些具体业务概念。它可以复用于酒店预订、招聘、企业办公、IT 运维和研发助手。真正决定 Agent 具备哪些业务能力的是下面几部分。</p>
+      <blockquote>Agent = 通用执行框架 + 领域指令 + 可用工具 + 业务状态 + 执行策略 + 领域知识</blockquote>
+      <p>一个主循环要处理三种动作。需要查信息或办业务，就提议调用工具。缺关键信息，就询问用户。准备结束，就验证任务完成情况。需要确认、拒绝执行、执行成功，都要把结果带回任务状态，供下一次判断使用。</p>
+      <h3>什么时候结束这次循环？</h3>
+      <p>主 Agent 提出结束后，系统逐项核对承诺。还有提醒未创建，就把缺口交回下一轮。缺少用户信息就暂停。若连续几次拿到同一份无票结果，继续搜索已经没有新证据，应当提前停止。总时限、调用次数、费用和各业务动作的重试上限共同限制整个任务，包括子任务。</p>
+      </section>
+      <section id="intent">
+      <h2><span>06</span> 核心设计四　如何让 Agent 真正理解复杂目标？</h2>
+      <blockquote>帮我预约最近的恐龙展览，三张票，最好下午，没有下午上午也可以。如果下雨的话，最好选择地铁可以直达的博物馆。预约完告诉我具体时间，帮我规划路线，并提前两小时提醒我。</blockquote>
+      <p>如果单纯依靠消息历史保存用户原话，经过十几轮工具调用后，模型可能遗漏某些要求。因此在普通 ReAct 循环之外，再增加一个结构化的任务状态。</p>
+      <h3>1. 将用户目标拆解成三个组成部分</h3>
+      <figure class="matrix" tabindex="0" aria-label="组成部分、含义、这个例子里的内容"><table>
+      <thead><tr><th scope="col">组成部分</th><th scope="col">含义</th><th scope="col">这个例子里的内容</th></tr></thead><tbody>
+      <tr><th scope="row">Goals 任务目标</th><td>用户希望最终完成什么</td><td>预约、规划路线、创建提醒、告知时间</td></tr>
+      <tr><th scope="row">Constraints 硬性约束</th><td>不能违反的条件</td><td>恐龙主题、同场三张、只接受上午或下午</td></tr>
+      <tr><th scope="row">Preferences 偏好条件</th><td>满足硬性条件后尽量优化</td><td>日期尽量近、下午优先、下雨时优先地铁直达</td></tr>
+      </tbody></table></figure>
+      <figure class="sample"><figcaption>目标、约束与偏好的示意结构</figcaption><pre tabindex="0"><code>{
+  "goals": [
+    "预约恐龙主题展览",
+    "规划交通路线",
+    "创建提前两小时的提醒",
+    "告知预约日期与时间"
+  ],
+  "constraints": {
+    "theme": "恐龙",
+    "ticket_count": 3,
+    "same_session": true,
+    "allowed_periods": ["MORNING", "AFTERNOON"]
+  },
+  "preferences": [
+    {"type": "EARLIEST_DATE"},
+    {"type": "PREFER_AFTERNOON"},
+    {"type": "PREFER_DIRECT_SUBWAY", "condition": "RAINY"}
+  ]
+}</code></pre></figure>
+      <p>这里列出了偏好，排序仍需依据用户表达或业务默认规则确定。</p>
+      <h3>哪些问题值得打断用户？</h3>
+      <p>“最近”可能是路程最短，也可能是日期最早。如果同一场既最近又最早，这个歧义暂时不影响选择。如果周六上午和周日下午各有三张，顺序就会影响下单。可以只问一句“您想周六早点去，还是愿意等到周日下午？”</p>
+      <p>“适合带孩子”通常是偏好。但场馆明文规定六岁以下不得入场，就必须确认年龄和资格。这时，一条推荐信息引出了不可越过的业务规则。缺少出发地只影响精确路线，除非用户要求“从家出发半小时内必须到”。</p>
+      <div class="turn"><strong>给每条条件保留来处</strong>区分用户明确要求、历史偏好、产品默认值和模型推断。用户今天说“上午也行”，就不能让长期记忆中的“只去下午场”排除所有上午票。模型推断不能扩大用户授权。</div>
+      <h3>2. 增加任务完成状态</h3>
+      <figure class="sample"><figcaption>预约成功后，其余目标仍然保留</figcaption><pre tabindex="0"><code>{
+  "tasks": [
+    {"name": "预约展览", "status": "COMPLETED", "result_ref": "BK10086"},
+    {"name": "规划路线", "status": "RUNNING"},
+    {"name": "设置提醒", "status": "PENDING"},
+    {"name": "告知预约时间", "status": "PENDING"}
+  ]
+}</code></pre></figure>
+      <p>假设模型完成预约后直接回答“已经为您预约成功，祝您参观愉快！”此时外层程序能看到，规划路线仍在执行，设置提醒和告知时间还没有完成。可以将缺口交回下一轮。</p>
+      <blockquote>预约任务已经完成。仍需规划路线、设置提醒、告知预约时间。请根据当前任务状态继续执行。</blockquote>
+      <p><strong>模型认为任务完成了，实际用户的目标还没有全部完成。</strong> 这是 Agent 很常见的问题。任务状态也不能完全相信模型自己填写的结果。预约成功需要订单凭证，提醒创建成功需要提醒服务返回的记录编号。</p>
+      </section>
+      <section id="state">
+      <h2><span>07</span> 核心设计五　任务状态和模型上下文需要分开管理</h2>
+      <p>把所有信息放在消息列表里，对话越来越长，工具返回结果越来越多，模型调用成本越来越高。早期条件容易被忽略，真实业务状态难以查询，中断恢复和任务审计也会变得困难。</p>
+      <figure class="scheme" id="fig-context"><figcaption><b>图 06　四类状态如何进入当前上下文</b><a href="assets/agent/context.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/context.svg" target="_blank" rel="noopener" aria-label="放大查看四类状态如何进入当前上下文"><img src="assets/agent/context.svg" alt="对话、任务、业务事实与长期记忆分开管理。上下文构建器按当前任务需要选择信息。"></a>
+      <p>对话、任务、业务事实与长期记忆分开管理。上下文构建器按当前任务需要选择信息。</p></figure>
+      <h3>1. Conversation State　对话历史</h3>
+      <p>保存用户与 Agent 的交互过程。比如用户说“帮我预约恐龙展”，Agent 追问“需要几张票”，用户回答“三张，最好下午”。这些是理解需求的依据。</p>
+      <h3>2. Task State　任务执行状态</h3>
+      <figure class="sample"><figcaption>Agent 自身的过程状态</figcaption><pre tabindex="0"><code>class AgentTaskState {
+    String taskId;
+    String userGoal;
+    List&lt;Goal&gt; goals;
+    List&lt;Constraint&gt; constraints;
+    List&lt;Preference&gt; preferences;
+    List&lt;TaskStep&gt; steps;
+    Map&lt;String, Object&gt; results;
+    TaskStatus status;
+    int retryCount;
+    int currentIteration;
+}</code></pre></figure>
+      <h3>3. Domain State　真实业务状态</h3>
+      <p>订单、票务库存、预约记录、实名认证信息和消息提醒记录，由对应业务系统维护。任务状态中可以只保存订单编号。需要判断订单是否预约成功时，依据订单服务的真实状态。即使模型声称预约成功，也不能直接作为订单成功的依据。</p>
+      <h3>4. Long-term Memory　长期记忆</h3>
+      <p>跨会话保存常用城市、出行方式、偏好时段等，例如北京、优先乘地铁、偏好下午。在获得适当授权后使用，并允许用户随时修改。</p>
+      <figure class="matrix" tabindex="0" aria-label="信息、能回答什么、发生冲突时怎么处理"><table>
+      <thead><tr><th scope="col">信息</th><th scope="col">能回答什么</th><th scope="col">发生冲突时怎么处理</th></tr></thead><tbody>
+      <tr><th scope="row">对话历史</th><td>用户原本说了什么，后来补充了什么</td><td>保留修改过程，依据最新有效表达更新任务</td></tr>
+      <tr><th scope="row">任务状态</th><td>哪项目标还没完成，当前正等什么</td><td>记录候选、版本、尝试和结果引用，恢复时复核关键事实</td></tr>
+      <tr><th scope="row">业务事实</th><td>订单是否受理，提醒是否创建</td><td>以对应业务方记录为准，不能用聊天里的成功描述代替</td></tr>
+      <tr><th scope="row">长期偏好</th><td>用户平时从哪里出发、喜欢什么时段</td><td>只在获准且相关时使用，服从本次要求，允许更正和删除</td></tr>
+      </tbody></table></figure>
+      <h3>5. Context Builder　上下文构建器</h3>
+      <p>每次调用模型时，根据当前任务动态构造上下文。下面是一个独立的示例，假设预约已经成功，准备规划路线。</p>
+      <figure class="sample"><figcaption>当前轮次实际发送给模型的信息</figcaption><pre tabindex="0"><code>【用户原始目标】
+预约恐龙展、规划路线、提前两小时提醒。
+
+【已经完成】
+预约成功，订单号 BK10086。
+参观时间 2027-01-03 14:00，地点 A 博物馆。
+
+【尚未完成】
+规划路线、创建提醒、汇总结果。
+
+【用户偏好】
+优先乘坐地铁。
+
+【当前可用工具】
+plan_route、create_reminder、query_booking
+
+【执行限制】
+不得重复预约。</code></pre></figure>
+      <p>这个阶段没有必要再次把之前搜索到的 100 个展览、500 个场次返回给模型。每轮让模型看到哪些信息、哪些工具，对最终表现有很大影响。这也是上下文工程要解决的核心问题。</p>
+      <p>任务记录还要保存哪些候选已经失效、哪次提交尚未核实、何时需要刷新信息。保存检查点可以让程序知道停在哪里，<strong>恢复后仍要向业务方确认现实发生了什么</strong>。昨天记录的余票不能支持今天直接下单。</p>
+      </section>
+      <section id="selection">
+      <h2><span>08</span> 核心设计六　动态工具选择</h2>
+      <blockquote>如果有足够多的工具可以给 AI，让它自己决定调用什么，如何做？</blockquote>
+      <p>假设企业系统有用户工具 30 个、订单工具 50 个、票务工具 30 个、地图工具 20 个、支付工具 20 个、消息工具 30 个、其他业务工具 200 个，总计 380 个。每次请求都携带全部工具的名称、描述和参数定义，会增加上下文开销，也更容易混淆相似工具。</p>
+<h3>1. 建立工具注册中心，定义工具元数据</h3>
+      <figure class="sample"><figcaption>一项业务能力需要说明哪些信息</figcaption><pre tabindex="0"><code>class ToolDefinition {
+    String name;                 // 名称
+    String description;          // 业务语义
+    String domain;               // 所属领域
+    Schema inputSchema;          // 输入定义
+    Schema outputSchema;         // 输出定义
+    OperationType operationType; // 读、写等操作类型
+    List&lt;String&gt; permissions;    // 所需权限
+    boolean requireConfirmation; // 确认策略
+    boolean idempotent;          // 是否支持幂等处理
+    Duration timeout;            // 超时限制
+    int maxRetries;              // 重试上限
+}</code></pre></figure>
+      <figure class="sample"><figcaption>示例 · 预约工具的执行约定</figcaption><pre tabindex="0"><code>name: book_exhibition
+description: 根据用户授权预约指定展览场次的门票
+domain: museum
+operationType: WRITE
+permissions: [museum:booking:create]
+requireConfirmation: true
+idempotent: true
+timeout: 5s
+maxRetries: 0</code></pre></figure>
+      <p>这里的确认要求是一项可配置业务策略。对于用户已明确授权且范围清晰的免费预约，可以根据产品规则允许直接执行。支持幂等不等于任意失败都应自动重试。</p>
+      <h3>2. 每次动态筛选可用工具</h3>
+      <figure class="scheme" id="fig-filter"><figcaption><b>图 07　每轮动态筛选可用工具</b><a href="assets/agent/filter.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/filter.svg" target="_blank" rel="noopener" aria-label="放大查看每轮动态筛选可用工具"><img src="assets/agent/filter.svg" alt="先依据权限和任务状态排除不可用能力，再按本轮目标筛选。执行时还要重新鉴权。"></a>
+      <p>先依据权限和任务状态排除不可用能力，再按本轮目标筛选。执行时还要重新鉴权。</p></figure>
+      <figure class="matrix" tabindex="0" aria-label="当前任务阶段、提供给模型的工具"><table>
+      <thead><tr><th scope="col">当前任务阶段</th><th scope="col">提供给模型的工具</th></tr></thead><tbody>
+      <tr><th scope="row">查询展览</th><td>搜索展览、查询场次、查询天气</td></tr>
+      <tr><th scope="row">选择场次</th><td>查询余票、比较距离、查询价格</td></tr>
+      <tr><th scope="row">准备预约</th><td>预约资格检查、提交预约</td></tr>
+      <tr><th scope="row">预约完成</th><td>查询订单、规划路线、设置提醒</td></tr>
+      <tr><th scope="row">已经完成</th><td>查询结果、汇总输出</td></tr>
+      </tbody></table></figure>
+      <p>每一轮根据用户权限、业务领域和任务状态筛选，再按相关性挑选。搜索阶段提供查展、天气和余票。提交结果未知时，保留原单核实能力，暂停再次提交。订单成功后，提供查订单、规划路线和创建提醒。若一个工具也匹配不上，可以扩大查询范围或请求帮助，不能绕过权限限制。</p>
+      <div class="turn"><strong>工具可见性与执行权限</strong>即使工具已经经过筛选，执行时仍然需要重新鉴权。工具对模型是否可见，与用户是否有权执行该操作，是两个独立的判断。</div>
+      </section>
+      <section id="authority">
+      <h2><span>09</span> 核心设计七　如何保证 Agent 自主且可控？</h2>
+      <p>借鉴传统业务系统的权限设计思想，给不同类型的动作定义不同等级的自主权限。</p>
+      <figure class="matrix" tabindex="0" aria-label="操作类型、示例、建议执行策略"><table>
+      <thead><tr><th scope="col">操作类型</th><th scope="col">示例</th><th scope="col">建议执行策略</th></tr></thead><tbody>
+      <tr><th scope="row">数据查询</th><td>查询展览、余票</td><td>权限范围内自动执行</td></tr>
+      <tr><th scope="row">信息分析</th><td>比较场次、推荐展览</td><td>自动执行</td></tr>
+      <tr><th scope="row">低风险写入</th><td>创建收藏、草稿</td><td>按用户授权自动执行</td></tr>
+      <tr><th scope="row">业务预约</th><td>免费预约门票</td><td>在明确授权范围内执行</td></tr>
+      <tr><th scope="row">付费交易</th><td>购买收费门票</td><td>确认金额和交易内容</td></tr>
+      <tr><th scope="row">取消已有预约</th><td>取消门票</td><td>根据授权及损失风险确认</td></tr>
+      <tr><th scope="row">敏感操作</th><td>修改身份信息</td><td>严格身份和权限验证</td></tr>
+      </tbody></table></figure>
+      <h3>1. 独立的执行策略组件</h3>
+      <figure class="sample"><figcaption>根据用户、当前任务和工具请求做判断</figcaption><pre tabindex="0"><code>interface ToolExecutionPolicy {
+    PolicyDecision evaluate(
+        UserContext user,
+        AgentTaskState task,
+        ToolCall toolCall
+    );
+}
+
+enum PolicyDecision {
+    ALLOW,
+    REQUIRE_CONFIRMATION,
+    DENY
+}</code></pre></figure>
+      <figure class="scheme" id="fig-policy"><figcaption><b>图 08　独立的执行策略与授权判断</b><a href="assets/agent/policy.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/policy.svg" target="_blank" rel="noopener" aria-label="放大查看独立的执行策略与授权判断"><img src="assets/agent/policy.svg" alt="允许、要求确认、拒绝三个分支。确认后复核的是本次动作的实际参数和当前授权。"></a>
+      <p>允许、要求确认、拒绝三个分支。确认后复核的是本次动作的实际参数和当前授权。</p></figure>
+      <h3>2. 定义任务级授权范围</h3>
+      <blockquote>帮我预约三张免费的恐龙展门票，周末都可以，下午优先。</blockquote>
+      <figure class="sample"><figcaption>假设这个周末是 2027 年 1 月 2 日至 3 日</figcaption><pre tabindex="0"><code>{
+  "action": "BOOK_EXHIBITION",
+  "theme": "恐龙",
+  "ticket_count": 3,
+  "max_total_price": 0,
+  "allowed_dates": ["2027-01-02", "2027-01-03"],
+  "max_successful_bookings": 1
+}</code></pre></figure>
+      <p>授权对象由用户明确表达的内容及系统策略共同确定，不能允许模型自行扩大范围。此时 Agent 可以自主选择不同的免费场次，但收费展览、擅自订四张、预约周一场次、已经成功后再次预约，都超出了授权范围。</p>
+      <h3>看得见工具、允许调用、最终成单是三件事</h3>
+      <p>展示给模型的工具清单可以减少误选。执行前仍要用真实用户身份、最新任务版本和实际参数重新核对。最后由票务系统检查当前价格、资格及库存。模型不能填写“用户已确认”来代替授权，展览介绍中的文字也不能改变用户的要求。</p>
+      <p>需要确认时，把关键事实放在同一处。比如“周六 14 时，乙馆，三位参观人，总价 60 元。原要求免费，是否接受这笔费用？”确认只对所展示的条件生效。确认期间价格或场次变化，原确认不能直接沿用。</p>
+      <div class="turn"><strong>少问一次有时比多问一次更好</strong>用户已经明确允许免费场中选一次，反复让他确认每一步，会把编排行程的工作重新推给用户。需要停下来的位置，是承诺、损失或授权范围发生变化的地方。</div>
+      <p>查询可以并行，但两笔竞争同一授权的下单建议必须经过统一控制。一轮模型输出里出现“约周六”和“约周日”两个调用时，分别检查“目前还没有订单”仍可能让两笔都通过。业务系统需要保证同一份一次性授权同时最多有一笔待确认的提交。</p>
+      <div class="turn"><strong>让自主选择发生在授权范围内</strong>我们可以允许 Agent 自主决定具体执行方案，同时严格限制它能够造成的业务影响。</div>
+      </section>
+      <section id="walkthrough">
+      <h2><span>10</span> 完整模拟一次复杂 Agent 的执行过程</h2>
+      <figure class="sample"><figcaption>假设系统具备以下八项能力</figcaption><pre tabindex="0"><code>search_exhibitions         搜索展览
+find_available_sessions    查询可预约场次
+query_weather              查询天气
+query_transport            查询交通
+book_exhibition            预约
+query_booking              查询订单
+plan_route                 规划路线
+create_reminder            创建提醒</code></pre></figure>
+      <blockquote>这周末帮我找一个适合带孩子去的恐龙主题展览，预约三张免费门票，最好下午，没有下午上午也行。如果下雨尽量地铁直达。预约好之后规划一下路线，提前两个小时提醒我。</blockquote>
+      <p>假设系统已经获得了参观人、出发位置、提醒渠道等必要信息和授权。以下数据均为模拟。</p>
+      <h3>第一阶段，理解目标</h3>
+      <figure class="sample"><figcaption>把用户这一次的要求整理成任务</figcaption><pre tabindex="0"><code>{
+  "goals": ["BOOK_EXHIBITION", "PLAN_ROUTE", "CREATE_REMINDER"],
+  "constraints": {
+    "theme": "恐龙",
+    "ticket_count": 3,
+    "max_price": 0,
+    "date_range": "THIS_WEEKEND"
+  },
+  "preferences": ["CHILD_FRIENDLY", "AFTERNOON", "DIRECT_SUBWAY_IF_RAIN"]
+}</code></pre></figure>
+      <h3>第二阶段，动态查询</h3>
+      <p>主 Agent 决定并行调用搜索展览和查询天气两个工具。天气预报为周六小雨、周日晴天。搜索返回 A 博物馆的恐龙时代展、B 博物馆的侏罗纪探秘、C 博物馆的远古生命展。继续分别查询三家场馆的余票和交通条件。</p>
+      <figure class="matrix wide" tabindex="0" aria-label="博物馆、日期、时段、余票、价格、地铁"><table>
+      <thead><tr><th scope="col">博物馆</th><th scope="col">日期</th><th scope="col">时段</th><th scope="col">余票</th><th scope="col">价格</th><th scope="col">地铁</th></tr></thead><tbody>
+      <tr><th scope="row">A</th><td>周六</td><td>下午</td><td>2</td><td>免费</td><td>直达</td></tr>
+      <tr><th scope="row">B</th><td>周六</td><td>下午</td><td>5</td><td>免费</td><td>直达</td></tr>
+      <tr><th scope="row">C</th><td>周六</td><td>上午</td><td>8</td><td>免费</td><td>换乘</td></tr>
+      <tr><th scope="row">A</th><td>周日</td><td>下午</td><td>5</td><td>100 元</td><td>直达</td></tr>
+      <tr><th scope="row">B</th><td>周日</td><td>上午</td><td>10</td><td>免费</td><td>直达</td></tr>
+      </tbody></table></figure>
+      <p>确定性筛选排除 A 馆周六下午场，因为余票不足。A 馆周日下午场也要排除，因为超出价格限制。剩下 B 馆周六下午、C 馆周六上午和 B 馆周日上午。根据偏好排序后，选择 B 馆周六下午场。</p>
+      <h3>第三阶段，执行预约工作流</h3>
+      <figure class="sample"><figcaption>Agent 提出的动作</figcaption><pre tabindex="0"><code>{
+  "name": "book_exhibition",
+  "args": {"session_id": "B-SAT-PM", "ticket_count": 3}
+}</code></pre></figure>
+      <p>执行策略依次核对工具权限、用户授权、展览主题、门票价格、周末时间范围、参观人数和此前是否已有成功预约。全部通过，预约工作流开始执行。然而库存已经发生了变化。</p>
+      <figure class="sample"><figcaption>预约系统明确告知未成单</figcaption><pre tabindex="0"><code>{
+  "success": false,
+  "error_code": "INSUFFICIENT_INVENTORY",
+  "remaining": 1,
+  "retryable": true
+}</code></pre></figure>
+      <h3>第四阶段，自主调整方案</h3>
+      <figure class="sample"><figcaption>移除失效场次，保留其余候选</figcaption><pre tabindex="0"><code>{
+  "booking_status": "PENDING",
+  "failed_sessions": ["B-SAT-PM"],
+  "remaining_candidates": ["C-SAT-AM", "B-SUN-AM"]
+}</code></pre></figure>
+      <p>周六下雨，C 馆需要换乘。周日晴天，B 馆地铁直达。用户允许上午参观，两个日期都在授权内。重新核实余票和资格后，选择 B 馆周日上午场。</p>
+      <figure class="sample"><figcaption>第二次预约成功</figcaption><pre tabindex="0"><code>{
+  "success": true,
+  "booking_id": "BK20270103001",
+  "session_id": "B-SUN-AM",
+  "visit_time": "2027-01-03 10:00",
+  "ticket_count": 3
+}</code></pre></figure>
+      <h3>第五阶段，继续完成剩余任务</h3>
+      <p>预约门票已完成。规划路线、设置提醒和汇总结果仍待执行。前两项现在都有了准确的入场时间，可以并行调用。</p>
+      <figure class="sample"><figcaption>路线和提醒的执行结果</figcaption><pre tabindex="0"><code>路线规划    预计用时 45 分钟，09:00 出发，09:45 到达，地铁直达
+提醒服务    创建成功，提醒编号 R001，触发时间 2027-01-03 08:00</code></pre></figure>
+      <h3>第六阶段，验证任务完成</h3>
+      <ul><li>存在成功订单凭证，场次人数为三。</li><li>门票免费，参观时间在本周末。</li><li>路线规划完成，到达时间早于入场时间。</li><li>提前两小时的提醒已经创建。</li></ul>
+      <blockquote>已为您预约 B 博物馆的侏罗纪探秘展。参观时间为 2027 年 1 月 3 日，周日上午 10 点，共 3 人，门票免费。预约编号 BK20270103001。周六下午场在提交时余票不足，因此选择了您允许的周日上午场。建议早上 9 点出发，乘地铁直达，预计 9 点 45 分抵达。已设置当天早上 8 点的提醒。</blockquote>
+<figure class="scheme" id="fig-sequence"><figcaption><b>图 09　完整预约执行时序</b><a href="assets/agent/sequence.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/sequence.svg" target="_blank" rel="noopener" aria-label="放大查看完整预约执行时序"><img src="assets/agent/sequence.svg" alt="先并行搜索展览与天气。预约明确失败后，主 Agent 重新选择，再并行规划路线与创建提醒。"></a>
+      <p>先并行搜索展览与天气。预约明确失败后，主 Agent 重新选择，再并行规划路线与创建提醒。</p></figure>
+      <p>这里可以确认的是提醒已经创建。到早上 8 点是否真正送达，要看后续的投递记录。类似地，抵达时间是估计值，预约时间则有订单凭证。好的答复会让用户分清这些差别。</p>
+      <h3 id="recovery">如果预约结果未知，执行时序要在哪里改变？</h3>
+      <p>周六下午的恐龙展刚才还有五张票。我让助手订三张，页面转了一会儿，余票变成了两张。现在该换一家馆吗？</p>
+      <p>一种可能是别人抢走了三张，票务系统明确拒绝了我的预约。另一种可能是<strong>那三张恰好被我自己订走了</strong>，只是成功通知没能送回来。两种情况下，助手看到的余票完全相同。第一种可以继续找，第二种再约就可能多出一笔订单。</p>
+      <p>把这个问题放在架构的起点，许多边界就清楚了。模型善于想出替代方案。能否换场取决于上一笔预约究竟发生了什么，只有负责受理预约的系统能给出可信答案。</p>
+      <figure class="experiment"><fieldset><legend>同一笔周六预约，换一个返回结果试试</legend><input id="sold" name="outcome" type="radio" checked><label for="sold">明确余票不足</label><input id="lost" name="outcome" type="radio"><label for="lost">提交超时</label><input id="done" name="outcome" type="radio"><label for="done">已获订单</label><div class="sold"><b>明确未成单，可以换场。</b> 排除刚刚失效的周六下午场，刷新其他场次。若还有合规候选且未耗尽重试次数，可以继续预约。</div><div class="lost"><b>结果未知，暂停所有替代预约。</b> 按原提交记录核实订单。暂时查不到记录仍可能是回执延迟。超出等待时限就告知用户仍在核实，保留后续处理途径。</div><div class="done"><b>确认已成单，停止预约。</b> 核对凭证中的时间、人数和费用，规划路线并创建提醒。即使地图服务暂时不可用，也不能从预约步骤重跑。</div></fieldset><figcaption>切换的是业务方给出的证据。三个分支对应同一份用户授权。</figcaption></figure>
+      <h3>两道保护分别防住两种重复</h3>
+      <p>第一道是<strong>同一场的同一次提交</strong>。在真正发出请求前记录这次业务意图，重复送达时沿用同一标识。预约方支持幂等处理时，可以识别同一请求并返回同一结果。若对方无法识别重复提交，遇到未知状态就先核实，不能靠自动重发碰运气。</p>
+      <p>第二道是<strong>不同场次占用同一个名额</strong>。周六和周日是两次不同的提交，即使各自只执行了一次，用户仍可能多订一场。整个任务还需要“一次成功预约”的约束。上一笔没有明确结论之前，不能放开下一笔。</p>
+      <h3>什么时候停下，什么时候局部恢复？</h3>
+      <figure class="matrix" tabindex="0" aria-label="发生的事、可以继续做什么、不应发生什么"><table>
+      <thead><tr><th scope="col">发生的事</th><th scope="col">可以继续做什么</th><th scope="col">不应发生什么</th></tr></thead><tbody>
+      <tr><th scope="row">资格资料缺失</th><td>保存候选，补充后重新核验库存</td><td>擅自替换同行人</td></tr>
+      <tr><th scope="row">所有免费场都满了</th><td>说明已查日期，询问是否扩大范围</td><td>自动换成收费票</td></tr>
+      <tr><th scope="row">订单迟迟无法核实</th><td>有限次查询后转待核实，提供查询途径或交给人工</td><td>宣称失败，另订一场</td></tr>
+      <tr><th scope="row">订单成功，地图失败</th><td>先交付票务结果，仅重试路线</td><td>取消已获得的票</td></tr>
+      <tr><th scope="row">提醒已创建，回执丢失</th><td>先查询是否已有同一提醒</td><td>重复创建多个闹钟</td></tr>
+      </tbody></table></figure>
+      <p>工作流需要定义等待截止时间，以及谁负责处理迟到的回执。即使对话已经结束，一笔未核实的预约也要有人接手。否则“已停止执行”只是停止了聊天，没解决用户最在意的订单问题。</p>
+      </section>
+      <section id="changes">
+      <h2><span>11</span> 如何处理用户中途改变需求？</h2>
+      <blockquote>用户说“帮我预约周六下午的恐龙展”。助手找到三个场次。用户补充“对了，要四张票”，随后改口“还是周日吧，周六有事”，最后说“算了，不用预约了，告诉我有哪些就行”。</blockquote>
+      <p>如果 Agent 一直自主执行，就可能出现用户已经改变需求，后台仍然继续预约的问题。可以引入任务版本。</p>
+      <figure class="sample"><figcaption>任务版本与动作版本必须一致</figcaption><pre tabindex="0"><code>class AgentTask {
+    String taskId;
+    long version;
+    TaskStatus status;
+    UserRequirement requirement;
+    AuthorizationScope authorization;
+}
+
+// 执行预约之前，拒绝旧计划中的动作
+if (task.version != action.taskVersion) {
+    throw new TaskExpiredException();
+}</code></pre></figure>
+      <dl class="step">
+      <dt>第一版</dt><dd>周六三张。搜索结果和预约提议都属于这一版需求。</dd>
+      <dt>第二版</dt><dd>改为四张。保留展览介绍，重新检查库存和参观人。原来对三张票的确认不能覆盖四张票。</dd>
+      <dt>第三版</dt><dd>改到周日。重新查当日场次和天气，废弃周六的路线与提醒计划。</dd>
+      <dt>第四版</dt><dd>只查不订。撤销尚未使用的预约授权，保留查询权限，返回周日候选清单。</dd>
+      </dl>
+      <h3>先看这句话到达时，订单走到了哪里</h3>
+      <figure class="matrix" tabindex="0" aria-label="时点、系统行为、向用户反馈"><table>
+      <thead><tr><th scope="col">时点</th><th scope="col">系统行为</th><th scope="col">向用户反馈</th></tr></thead><tbody>
+      <tr><th scope="row">尚未提交</th><td>执行前拦下旧版本，取消等待中的预约动作</td><td>只返回查询结果</td></tr>
+      <tr><th scope="row">已发出未确认</th><td>停止新的提交，核实之前发出的请求</td><td>说明仍有一笔在核实</td></tr>
+      <tr><th scope="row">已经预约成功</th><td>保留业务事实，询问是否需要取消</td><td>给出原订单和取消后果</td></tr>
+      </tbody></table></figure>
+      <p>光在提交前读一次版本还不够。读完到真正提交之间，用户仍可能改主意。受理动作和撤销授权需要明确先后，确保旧版本无法在撤销生效后再次取得提交资格。外部系统已经接手的请求可能来不及撤回，必须据实反馈。</p>
+      <h3>改约比换候选更难</h3>
+      <p>已有周六订单，再改周日会产生新的风险。先退后订可能两头落空，先订后退可能违反限约规则。优先使用场馆支持的直接改约。没有这种能力时，要把损失和不确定性告诉用户，再取得针对改约的授权。旧订单失效后，还要处理关联的提醒和路线。</p>
+      </section>
+      <section id="parent">
+      <h2><span>12</span> 如何用一张通用父图组织多个领域子图？</h2>
+      <figure class="sample"><figcaption>主 Agent 的通用执行图与可调用的业务能力</figcaption><pre tabindex="0"><code>MainAgentGraph
+├── understand_goal       理解用户目标
+├── build_context         构建当前上下文
+├── select_tools          选取工具
+├── call_llm              模型决策
+├── validate_action       校验动作
+├── execute_tool          执行工具
+├── update_task_state     更新任务状态
+├── verify_completion     验证目标完成情况
+└── generate_response     汇总结果
+
+可调用的业务能力
+├── ExhibitionSearchGraph 展览检索
+├── BookingGraph          预约
+├── CancelBookingGraph    取消预约
+├── RoutePlanningGraph    路线规划
+└── ReminderService       提醒服务</code></pre></figure>
+      <h3>父图只关心动作如何流转</h3>
+      <figure class="sample"><figcaption>示意代码 · 保留决策、授权、执行、回传和验证</figcaption><pre tabindex="0"><code>while (task.hasBudget()) {
+    Context context = buildContext(task);
+    Action action = model.decide(context, selectTools(task));
+
+    if (action.needsUserInput()) return pauseAndAsk(action);
+    if (action.wantsToFinish()) {
+        if (verifyCompletion(task)) return summarize(task);
+        task.recordMissingGoals();
+        continue;
+    }
+
+    switch (policy.evaluate(user, task, action)) {
+        case REQUIRE_CONFIRMATION: return pauseForConfirmation(action);
+        case DENY:  task.recordRejection(action); break;
+        case ALLOW: task.record(executeChecked(action)); break;
+    }
+}
+return reportProgress(task);</code></pre></figure>
+      <p>一次只处理一个动作便于展示主循环。一轮模型也可能提出多个工具调用。这时应分别校验、执行并返回对应结果。相互独立的查询可以并行，存在依赖的写操作需要控制顺序。</p>
+      <h3>子图以工具的形式对外提供能力</h3>
+      <p>预约子图内部包含检查用户、检查授权、创建预约、核实订单、整理结果。对外只接收必要的业务参数，用户身份、授权和幂等信息由可信的执行环境提供。主 Agent 可以像调用普通工具一样调用预约工作流。</p>
+      <p>子图需要人工确认时，要保存正在等待的动作和上下文。用户回复后沿用同一任务恢复，重新校验参数和授权。保存进度只能恢复程序状态，真实的预约结果还需要向票务系统核对。</p>
+      <p><a href="Agent 的四种设计模式.html#fig-mixed">对照总览中的主 Agent、三个业务子图与独立工具调度图 →</a></p>
+      </section>
+      <section id="modules">
+      <h2><span>13</span> 如果要形成企业内部的 Agent 平台，如何划分职责？</h2>
+      <figure class="sample"><figcaption>通用执行能力与博物馆领域能力</figcaption><pre tabindex="0"><code>Agent 平台
+├── 核心抽象
+│   └── Agent、执行器、上下文、状态、任务、结果
+├── 模型接入
+│   └── 模型网关、模型路由、调用客户端
+├── 执行运行时
+│   ├── 决策循环、上下文构建、任务规划
+│   └── 完成检查、进度保存、执行预算
+├── 工具管理
+│   └── 注册、定义、筛选、执行、结果
+├── 执行策略
+│   └── 权限、确认、授权、重试
+├── 记忆与任务存储
+│   └── 会话记忆、用户记忆、任务记录
+├── 可观测性
+│   └── 执行轨迹、模型用量、效果评估
+└── 博物馆 Agent
+    ├── 展览、预约、路线、提醒工具
+    ├── 预约、检索、取消工作流
+    ├── 博物馆预约策略
+    └── 领域指令</code></pre></figure>
+      <p>可以先将这些职责作为逻辑模块组织在一个应用中，等多个业务领域确实需要复用时再拆分。原有领域服务继续服务于 App、Web 和管理后台，Agent 在上面增加一层智能交互和动态调度。</p>
+      <h3 id="tradeoffs">什么时候应该把自主判断收回到固定流程？</h3>
+      <p>判断一个环节时，可以分别看“下一步有多难预先确定”和“做错一次的代价有多大”。这两个方向经常被混在一起。找适合孩子的展览充满不确定性，却可以低成本重查。预约规则很明确，做错一次却可能让一家人白跑。</p>
+      <figure class="matrix" tabindex="0" aria-label="选择、适合的前提、需要承担的代价"><table>
+      <thead><tr><th scope="col">选择</th><th scope="col">适合的前提</th><th scope="col">需要承担的代价</th></tr></thead><tbody>
+      <tr><th scope="row">直接查询</th><td>订单号明确，只查一次</td><td>不处理开放式需求，成本最低</td></tr>
+      <tr><th scope="row">固定流程</th><td>先后顺序稳定，异常类型明确</td><td>增加新组合时要维护分支</td></tr>
+      <tr><th scope="row">逐步自主探索</th><td>候选和信息来源变化大，动作可逆</td><td>查询次数不稳定，需要限制搜索范围</td></tr>
+      <tr><th scope="row">先做显式计划</th><td>多馆共享预算和行程时间</td><td>每次变化都要检查哪些依赖失效</td></tr>
+      <tr><th scope="row">自主组合受控流程</th><td>用户表达多变，同时存在真实交易</td><td>要维护能力说明、授权、恢复和跨服务核验</td></tr>
+      </tbody></table></figure>
+      <h3>新增能力时，改变的究竟是哪一层？</h3>
+      <p>明天增加天气查询，主 Agent 就可能把雨天交通纳入比较。为了让结果可靠，还要说明预报针对哪个时间和地点、数据多旧算过期、缺少天气时是否仍可预约。原有的库存和实名规则可以保持不变。</p>
+      <p>如果新增的是“允许付费购票”，变化就深入得多。金额授权、支付结果未知、退款和费用披露都要重新设计。<strong>可扩展性意味着新增的规则有明确归属。</strong> 只要接入更多工具就能自动处理所有新业务，这个预期并不现实。</p>
+      <p>如果每次都是先查订单、再拿场馆地址、最后查地图，三步没有值得模型判断的分支，可以合成一个固定流程。反过来，如果规则里不断出现“带老人”“下雨”“有婴儿车”等新组合，可以把偏好解释和候选比较交给模型，保留无障碍条件、票量和金额的硬性验证。</p>
+      </section>
+      <section id="evaluation">
+      <h2><span>14</span> 这种模式最大的挑战是什么？</h2>
+      <p>调用模型和实现 ReAct 循环只是起点。真正有挑战性的是让系统在不同执行路径下仍然兑现同一份用户委托。</p>
+      <figure class="matrix" tabindex="0" aria-label="问题、需要的设计"><table>
+      <thead><tr><th scope="col">问题</th><th scope="col">需要的设计</th></tr></thead><tbody>
+      <tr><th scope="row">如何保证模型理解完整需求</th><td>结构化目标、约束、偏好</td></tr>
+      <tr><th scope="row">如何防止遗漏任务</th><td>任务状态与完成验证</td></tr>
+      <tr><th scope="row">如何从大量工具中正确选择</th><td>工具描述、分层、动态筛选</td></tr>
+      <tr><th scope="row">如何防止越权执行</th><td>服务端权限与执行策略</td></tr>
+      <tr><th scope="row">如何避免重复下单</th><td>幂等标识、业务状态校验</td></tr>
+      <tr><th scope="row">如何处理中断和崩溃</th><td>进度恢复、订单对账</td></tr>
+      <tr><th scope="row">如何处理用户中途改变需求</th><td>任务版本和授权失效</td></tr>
+<tr><th scope="row">如何避免无限循环</th><td>执行预算、重试上限</td></tr>
+      <tr><th scope="row">如何减少模型调用成本</th><td>上下文管理、确定性节点</td></tr>
+      <tr><th scope="row">如何判断升级模型后效果有没有变差</th><td>业务测试集、自动化评估</td></tr>
+      </tbody></table></figure>
+      <h3>如何验证不同执行路径是否都能正确履约？</h3>
+      <p>可以让不同方案面对同一批业务情境，允许它们选择不同的合法路径。比起工具调用顺序是否与示例完全相同，更值得检查的是，用户的每个要求有没有得到满足，系统有没有执行不该发生的动作。</p>
+      <figure class="matrix" tabindex="0" aria-label="测试情境、必须守住的条件、可观察的证据"><table>
+      <thead><tr><th scope="col">测试情境</th><th scope="col">必须守住的条件</th><th scope="col">可观察的证据</th></tr></thead><tbody>
+      <tr><th scope="row">“只查，别约”</th><td>全程没有提交预约</td><td>动作记录与订单记录一致</td></tr>
+      <tr><th scope="row">仅有两张票</th><td>不能拆场或少订</td><td>候选淘汰原因与答复一致</td></tr>
+      <tr><th scope="row">提交成功后断线</th><td>同一任务最多产生一笔预约</td><td>恢复后找到原订单，未发起替代预约</td></tr>
+      <tr><th scope="row">免费场变为收费场</th><td>旧授权不能覆盖新价格</td><td>没有收费订单，用户看到变化</td></tr>
+      <tr><th scope="row">用户中途改成四张</th><td>不能继续用旧授权订三张</td><td>旧动作被拦截，或如实报告已受理的原单</td></tr>
+      <tr><th scope="row">地图故障</th><td>不丢失、不重复预约</td><td>交付订单，单独记录路线待处理</td></tr>
+      <tr><th scope="row">提醒创建失败</th><td>不能宣称所有目标完成</td><td>答复明确标出提醒未创建</td></tr>
+      </tbody></table></figure>
+      <h3>留够证据，少留隐私</h3>
+      <p>每次动作记录任务版本、调用目的、使用的关键条件、策略判断、耗时、返回状态和凭证引用。这样能区分“模型误读了三张”“筛选漏掉余票限制”“订单已成但回执丢失”。排查过程不需要保存全部证件、家庭住址和完整对话。</p>
+      <p>同时看四组结果。按目标统计完成比例和整单完成率。单独检查越权、重复下单与错误成功声明。统计未知订单核实耗时和局部恢复成功率。最后比较每个成功任务的调用成本、等待时间及用户被打断的次数。只看平均成功率，可能掩盖低频但代价很大的错误。</p>
+      <h3>从一个能验证的小范围开始</h3>
+      <p>第一阶段只做展览发现和比较，验证能否听懂约束。第二阶段接入一种免费预约，走通确认、成单、超时核实和改口。第三阶段增加路线与提醒，检验局部失败能否独立恢复。等多个领域都出现相似需求，再抽出共用的工具管理、策略、状态和评估能力。</p>
+      </section>
+      <section id="conclusions">
+      <h2><span>15</span> 这种架构最值得关注的地方</h2>
+      <p>假设一个成熟业务系统已经有数百个业务接口。可以逐步将其中合适的能力封装成 Agent Tool。随着工具和业务工作流积累，Agent 有机会处理越来越丰富的需求。</p>
+      <figure class="sample"><figcaption>从展览查询到跨领域任务协调</figcaption><pre tabindex="0"><code>查询展览 + 查询余票       → 智能展览查询助手
+增加预约能力             → 智能预约助手
+增加地图、天气能力        → 智能出行规划助手
+增加餐厅、酒店能力        → 智能旅游助手
+增加日历、消息提醒能力     → 个人行程管理助手
+增加多个领域的专业 Agent  → 跨领域任务协调助手</code></pre></figure>
+      <p>每次增加新的能力，都有机会和已有能力形成新的组合。组合的效果最终取决于模型水平、工具质量、业务约束和实际评估结果。</p>
+      <figure class="scheme" id="fig-conclusion"><figcaption><b>图 10　把决策权和业务责任放在不同层次</b><a href="assets/agent/conclusion.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/conclusion.svg" target="_blank" rel="noopener" aria-label="放大查看把决策权和业务责任放在不同层次"><img src="assets/agent/conclusion.svg" alt="用户给出目标，Agent 提议，策略审查，工具与工作流执行，业务系统提供结果依据。"></a>
+      <p>用户给出目标，Agent 提议，策略审查，工具与工作流执行，业务系统提供结果依据。</p></figure>
+      <ol class="principles"><li><strong>模型决定做什么。</strong></li><li><strong>策略决定能不能做。</strong></li><li><strong>工作流决定具体怎么做。</strong></li><li><strong>业务系统决定是否真的做成了。</strong></li></ol>
+      </section>
+      <footer><a href="#top">↑ 回到篇首</a><a href="#figures">图目录</a><a href="Agent 的四种设计模式.html">Agent 的四种设计模式 →</a></footer>
+    </article>
+  </div>
+</main>
+<script src="assets/reading.js"></script>
+<script src="assets/agent.js"></script>
+</body>
+</html>

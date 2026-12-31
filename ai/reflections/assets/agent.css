@@ -1,0 +1,115 @@
+/* Agent 架构随想，两篇共用的图表和案例 */
+.intro {grid-template-columns: 1fr 41%;gap: 5%}
+.intro h1 {font-size:clamp(28px,3.35vw,40px);line-height:1.32;margin:14px 0}
+.intro nav {font-size:15px;margin-top:14px;font-weight:600}
+.contents {gap:2px; font-size:14px}
+.contents a {padding:5px 9px}
+.contents a[aria-current] {box-shadow:inset 3px 0 var(--blue)}
+.reading article {padding:34px clamp(22px,3.4vw,48px)}
+.reading section h3 {font-size:19px}
+.reading section h3+p {margin-top:.45em}
+section ul, section ol {padding-left:1.3em}
+figure {margin:24px 0}
+.experiment {background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:18px 14px}
+figcaption {font-size:14px;line-height:1.7;color:var(--muted);margin:14px auto 0;text-align:center;text-wrap:pretty}
+.matrix {border:1px solid var(--line);border-radius:10px;overflow:auto}
+table {border-collapse:collapse;font-size:15px;line-height:1.65;width:100%;text-align:left}
+th,td {padding:11px 13px;vertical-align:top}
+thead {background:var(--surface-2);color:var(--ink)}
+tbody th {color:var(--teal-2);width:22%}
+tbody tr {border-top:1px solid var(--line)}
+tbody tr:hover {background:var(--surface-2)}
+.experiment legend {font-size:16px;font-weight:bold;color:var(--ink)}
+.experiment fieldset {border:0;padding:0;min-width:0;margin:0}
+.experiment label {font-size:15px;padding:5px 4px;display:inline-block;cursor:pointer}
+.experiment input {accent-color:var(--blue);margin:0 3px}
+.experiment div {display:none;margin:12px 0 0;padding-top:12px;border-top:1px solid var(--line);font-size:16px}
+.experiment:has(#lost:checked) .lost,.experiment:has(#sold:checked) .sold,.experiment:has(#done:checked) .done {display:block}
+.experiment b {color:var(--teal-2)}
+.step {display:grid;grid-template-columns:6em 1fr;gap:0 22px;font-size:16px}
+.step dt {font-weight:bold;color:var(--teal-2);padding:10px 0}
+.step dd {border-left:2px solid var(--line);position:relative;margin:0;padding:10px 0 10px 22px}
+.step dd:before {content:"";position:absolute;left:-6px;top:21px;width:10px;height:10px;border-radius:50%;background:var(--teal)}
+@media(max-width:860px){.contents {grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:680px){
+  .intro {grid-template-columns:100%;gap:18px}
+  .intro img {max-width:480px}
+  .contents {grid-template-columns:1fr 1fr;font-size:13px}
+  .contents a {padding:6px 3px}
+  .reading article {padding:24px 16px}
+  .matrix {margin:20px -9px}
+  figcaption {padding:0 8px;font-size:13px}
+  table {font-size:14px}
+  td,th {padding:9px 6px}
+  tbody th {width:20%}
+  .wide table {min-width:550px}
+  .step {grid-template-columns:1fr}
+  .step dt {padding:12px 0 0 14px;border-left:2px solid var(--line)}
+  .step dd {padding:2px 0 10px 14px}
+  .step dd:before {top:-21px}
+}
+@media print {
+  .contents,.topbar,.intro nav,footer {display:none}
+  .reading, .intro {display:block}
+  .reading article {padding:0;border:0;box-shadow:none;font-size:12pt}
+  .intro img {display:none}
+  main {padding:0}
+  .scheme,.experiment,tr,blockquote,.turn {break-inside:avoid}
+  h2,h3 {break-after:avoid}
+  .experiment div {display:block}
+  .experiment label,.experiment input {display:none}
+  .matrix {overflow:visible}
+  .wide table {min-width:0}
+}
+
+
+/* 架构图和示例直接随文章提供，离线阅读不需要图表库。 */
+:root {--maxw:1230px}
+.reading {grid-template-columns:224px minmax(0,1fr)}
+.contents a {font-size:14px;line-height:1.55;padding:5px 8px}
+.contents a[href="#conclusions"] {color:var(--ink-2)}
+.contents a[aria-current] {color:var(--blue-2)}
+.scheme,.sample {border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--surface-2);margin:26px 0}
+.scheme figcaption,.sample figcaption {margin:0;text-align:left;padding:12px 16px;font-weight:600;color:var(--ink-2)}
+.scheme figcaption {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.scheme figcaption a {white-space:nowrap;font-size:13px}
+.drawing {display:block;cursor:zoom-in;background:white;padding:10px 6px}
+.drawing img {display:block;height:auto;max-height:1050px;margin:auto;object-fit:contain}
+[data-theme="dark"] .drawing {filter:invert(1) hue-rotate(180deg) brightness(1.35);background:#f4efe6}
+.scheme p {margin:0;padding:12px 16px;font-size:14px;line-height:1.75;color:var(--muted)}
+.sample figcaption {border-bottom:1px solid var(--line);color:var(--teal-2)}
+.sample pre {margin:0;padding:16px 18px;font:14.5px/1.82 Consolas,"Microsoft YaHei",monospace;overflow:auto;tab-size:4;color:var(--ink-2)}
+.sample code {font:inherit}
+.principles {padding:20px 30px 20px 46px;border-left:3px solid var(--teal);background:var(--surface-2)}
+.figure-view {width:96vw;max-width:none;height:94dvh;max-height:none;border:1px solid var(--line);padding:0;border-radius:12px;background:var(--surface);color:var(--ink)}
+.figure-view[open] {display:flex;flex-direction:column}
+.figure-view::backdrop {background:rgb(8 15 34 / .75)}
+.figure-bar {display:flex;align-items:center;padding:10px 14px;gap:7px;flex-wrap:wrap;font-size:14px}
+.figure-bar b {margin-right:auto}
+.figure-bar button {font:inherit;color:var(--blue-2);background:var(--surface-2);border:1px solid var(--line);border-radius:6px;cursor:pointer;padding:6px 12px}
+.figure-body {flex:1;overflow:auto;min-height:0;background:#fff;overscroll-behavior:contain}
+.figure-body img {display:block;margin:auto;max-width:none}
+html:has(.figure-view[open]) {overflow:hidden}
+.figindex {border-block:1px solid var(--line);margin:-8px 0 28px;padding:12px 0}
+.figindex summary {cursor:pointer;font-size:15px;font-weight:700;color:var(--blue-2)}
+.figindex nav {display:grid;grid-template-columns:1fr 1fr;gap:8px 24px;padding:14px 0 4px;font-size:15px}
+.figindex nav a {color:var(--ink-2)}
+@media(max-width:860px){
+ .reading {grid-template-columns:100%}
+ .figindex nav {grid-template-columns:1fr}
+}
+@media(max-width:680px){
+ .contents a {font-size:13px;padding:5px}
+ .sample,.scheme {margin:22px -8px}
+ .sample pre {padding:12px;font-size:13px}
+ .scheme p,.scheme figcaption,.sample figcaption {padding:10px 12px}
+ .figure-bar b {width:100%;font-size:13px}
+ .figure-bar button {padding:5px 9px}
+ .figure-bar {padding:10px;gap:6px}
+}
+@media print {
+ .drawing {filter:none!important}
+ .drawing img {max-height:205mm}
+ .sample pre {white-space:pre-wrap;overflow-wrap:anywhere;font-size:10pt}
+ .scheme figcaption a,.figure-view,.figindex {display:none!important}
+}

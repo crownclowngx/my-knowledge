@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent 的四种设计模式 · AI 随想</title>
+<meta name="description" content="如果用户的输入千变万化，开发人员不可能提前穷举所有的业务流程图，Agent 应该如何动态地决定自己的执行路径？">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Ctext x='32' y='44' font-size='34' font-weight='800' text-anchor='middle' fill='white' font-family='Arial'%3E%E7%9F%A5%3C/text%3E%3C/svg%3E">
+<script>try{var t=localStorage.getItem('my-knowledge-theme');if(!t&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)t='dark';if(t)document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/agent.css">
+</head>
+<body id="top">
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../../index.html" aria-label="知识梳理 · 总站">
+      <span class="brand-mark">知</span>
+      <span class="brand-name">知识梳理</span>
+    </a>
+    <nav class="topnav" aria-label="主导航">
+      <a class="nav-up" href="index.html">← 随想目录</a>
+      <a href="#start">正文</a>
+      <a href="自主 Agent 与受控业务工作流.html">深入第四种</a>
+    </nav>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深浅色" title="切换深浅色">
+      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+    </button>
+  </div>
+</header>
+<main>
+  <header class="intro">
+    <div>
+      <p class="eyebrow">AI 随想 02　/　AGENT 架构　·　总览</p>
+      <h1>Agent 的四种设计模式</h1>
+      <p>如果用户的输入千变万化，开发人员不可能提前穷举所有的业务流程图，Agent 应该如何动态地决定自己的执行路径？</p>
+      <nav><a href="自主 Agent 与受控业务工作流.html">专题阅读　自主 Agent 与受控业务工作流 →</a></nav>
+    </div>
+    <img src="assets/agent-patterns.svg" width="600" height="294" alt="">
+  </header>
+  <details class="figindex" id="figures">
+    <summary>图目录 · 全文 8 张图</summary>
+    <nav aria-label="图目录">
+      <a href="#fig-basic">图 01　最小的 ReAct 循环</a>
+      <a href="#fig-nested">图 02　外层工作流与节点内部的 ReAct 循环</a>
+      <a href="#fig-fullMuseum">图 03　博物馆预约的完整混合编排</a>
+      <a href="#fig-reactAll">图 04　完全自主的 ReAct Agent</a>
+      <a href="#fig-workflowAll">图 05　固定 Graph 工作流</a>
+      <a href="#fig-planner">图 06　Planner + Executor 动态规划</a>
+      <a href="#fig-parallel">图 07　同一个调度器，不同的任务依赖</a>
+      <a href="#fig-mixed">图 08　主 Agent 自主调度多个业务子图</a>
+    </nav>
+  </details>
+  <div class="reading">
+    <nav class="contents" aria-label="本页目录">
+      <h2>本篇目录</h2>
+      <a href="#start">01　编排与 ReAct</a>
+      <a href="#calling">02　工具调用与循环</a>
+      <a href="#requirements">03　复合需求拆解</a>
+      <a href="#rules">04　模型和程序的分工</a>
+      <a href="#museum">05　完整混合编排</a>
+      <a href="#variations">06　多变的输入</a>
+      <a href="#react">07　模式一 · 自主循环</a>
+      <a href="#workflow">08　模式二 · 固定流程</a>
+      <a href="#plan">09　模式三 · 动态规划</a>
+      <a href="#hybrid">10　模式四 · 自主与受控</a>
+      <a href="#failure">11　异常与人工介入</a>
+      <a href="#compare">12　四种模式对照</a>
+    </nav>
+    <article>
+      <section id="start">
+      <h2><span>01</span> 先理解编排和 ReAct 的关系</h2>
+      <blockquote>能不能先编排好一个复杂流程，然后在某些节点内部构造 ReAct 循环，来完成这个节点的任务？</blockquote>
+      <p>可以。图编排负责组织节点、条件分支、循环执行、任务状态和中断恢复。ReAct（Reason + Act）是 Agent 的一种决策和执行模式。两者有三种常见的组合方式。</p>
+      <figure class="matrix" tabindex="0" aria-label="方式、实现思路"><table>
+      <thead><tr><th scope="col">方式</th><th scope="col">实现思路</th></tr></thead><tbody>
+      <tr><th scope="row">第一种</th><td>使用图本身实现 ReAct 循环。</td></tr>
+      <tr><th scope="row">第二种</th><td>用图编排复杂业务流程，其中某些节点内部运行 ReAct 循环。</td></tr>
+      <tr><th scope="row">第三种</th><td>使用一个自主决策的 Agent 作为调度者，动态调用多个工具、子 Agent 或工作流。</td></tr>
+      </tbody></table></figure>
+      <h3>1. 图本身就可以实现 ReAct</h3>
+      <p>一个最简单的工具型 ReAct Agent 只需要两个主要节点。LLM 节点负责分析当前情况、决定下一步。Tool 节点根据模型返回的工具名称，动态找到对应的方法执行。</p>
+      <figure class="scheme" id="fig-basic"><figcaption><b>图 01　最小的 ReAct 循环</b><a href="assets/agent/basic.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/basic.svg" target="_blank" rel="noopener" aria-label="放大查看最小的 ReAct 循环"><img src="assets/agent/basic.svg" alt="模型决定是否调用工具，工具执行结果加入上下文，再次交给模型。"></a>
+      <p>模型决定是否调用工具，工具执行结果加入上下文，再次交给模型。</p></figure>
+      <p>即使有 100 个工具，也不一定需要画 100 个节点。一次工具调用可能查询博物馆，下一次查询展览，再下一次查询余票。所有这些请求都可以由同一个工具节点分发。</p>
+      <div class="turn"><strong>理解这张图的关键</strong>图的结构是固定的，实际执行路径、循环次数、调用工具的顺序和参数都是动态的。</div>
+      <h3>2. 图的节点内部也可以是一个完整的 Agent</h3>
+      <figure class="scheme" id="fig-nested"><figcaption><b>图 02　外层工作流与节点内部的 ReAct 循环</b><a href="assets/agent/nested.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/nested.svg" target="_blank" rel="noopener" aria-label="放大查看外层工作流与节点内部的 ReAct 循环"><img src="assets/agent/nested.svg" alt="外层控制先后顺序，内层可以多次调用工具。每个子图完成后才移交给下一阶段。"></a>
+      <p>外层控制先后顺序，内层可以多次调用工具。每个子图完成后才移交给下一阶段。</p></figure>
+      <p>这里存在两层执行逻辑。<strong>外层 Graph</strong> 控制需求理解、检索展览、预约、路线规划和汇总的顺序。<strong>内层 ReAct</strong> 解决某个阶段中不确定的问题，反复执行“模型决策 → 调用工具 → 观察结果 → 再次决策”，直到这个阶段可以交付结果。</p>
+      <p>图中展示的是每个阶段都可以运行自主循环的情况。实际设计时，预约也可以完全交给确定性的业务流程。一个图中甚至可以嵌套不同形态的节点。</p>
+      <figure class="sample"><figcaption>节点与子图的嵌套关系</figcaption><pre tabindex="0"><code>Graph
+├── 节点 A　普通业务方法
+├── 节点 B　一次模型调用
+├── 节点 C　一个完整的 ReAct Agent
+│   ├── LLM 节点
+│   └── Tool 节点
+├── 节点 D　另一个 Graph
+│   ├── 节点 D1
+│   └── 节点 D2
+└── 节点 E　结果验证</code></pre></figure>
+      <h3>3. 让主 Agent 自己选择要运行的工作流</h3>
+      <p>前一种组合由外层流程规定“先检索、再预约、再规划路线”。如果用户只想查票，或想先比较交通再决定去哪一家，可以让主 Agent 根据当前目标选择整段业务能力。下文的第四种设计模式会展开这一点。</p>
+      </section>
+      <section id="calling">
+      <h2><span>02</span> Agent 到底如何决定调用哪个方法？</h2>
+      <h3>第一步，向模型提供业务能力的描述</h3>
+      <p>假设博物馆系统提供查询展览、查询余票、预约、查询预约结果、规划路线等接口。应用把工具名称、用途和参数定义交给模型。模型看到的是工具说明，真正的查询仍由应用执行。</p>
+      <blockquote>帮我预约最近的恐龙主题展览，需要三张票，最好下午。</blockquote>
+      <p>假设已知用户在北京。模型第一次请求搜索北京的恐龙展。工具返回展览 101“恐龙时代特展”和展览 102“侏罗纪生命展”。下一轮，模型就可以请求查询这两个展览的余票。</p>
+      <figure class="sample"><figcaption>工具说明与一次调用请求</figcaption><pre tabindex="0"><code>// 模型能看到的工具定义（简写）
+{
+  "name": "query_available_tickets",
+  "description": "查询展览在指定日期范围内的场次和余票",
+  "required": ["exhibition_id", "start_date", "end_date"]
+}
+
+// 模型提出的调用
+{
+  "id": "call_002",
+  "name": "query_available_tickets",
+  "args": {
+    "exhibition_id": 101,
+    "start_date": "2027-01-01",
+    "end_date": "2027-01-07"
+  }
+}</code></pre></figure>
+      <h3>第二步，根据名称分发给已注册的方法</h3>
+      <figure class="sample"><figcaption>示意代码 · 工具注册与执行</figcaption><pre tabindex="0"><code>// 工具名称映射到事先注册的业务方法
+toolRegistry.put("search_exhibition", args -&gt;
+    museumService.searchExhibition(
+        args.getString("keyword"),
+        args.getString("city")
+    )
+);
+
+// 执行前校验工具、身份、参数和授权
+ToolExecutor executor = toolRegistry.requireAllowed(user, call);
+Object result = executor.execute(call.arguments());</code></pre></figure>
+      <h3>第三步，把结果交回模型</h3>
+      <figure class="matrix" tabindex="0" aria-label="消息、这一轮模型可以看到的内容"><table>
+      <thead><tr><th scope="col">消息</th><th scope="col">这一轮模型可以看到的内容</th></tr></thead><tbody>
+      <tr><th scope="row">系统指令</th><td>你是一个博物馆预约助手。</td></tr>
+      <tr><th scope="row">用户消息</th><td>帮我预约最近的恐龙主题展览，需要三张，最好下午。</td></tr>
+      <tr><th scope="row">模型消息</th><td>请求调用搜索展览工具，主题为恐龙，城市为北京。</td></tr>
+      <tr><th scope="row">工具消息</th><td>返回展览 101 和 102，并携带对应的调用标识。</td></tr>
+      </tbody></table></figure>
+      <p>两个展览的余票查询互不依赖，可以并行执行。每条返回结果都带有对应的调用标识，模型才能分清哪一份余票属于哪一场。<strong>每一轮都根据当前可见的上下文生成下一步动作。</strong></p>
+      <figure class="sample"><figcaption>最小 Agent Loop · 示意代码</figcaption><pre tabindex="0"><code>// Java 风格伪代码，展示一次任务内部的循环
+messages.add(userMessage(task));
+for (int round = 0; round &lt; 10; round++) {
+    Response reply = llm.chat(messages, availableTools);
+    messages.add(reply.message());
+
+    if (!reply.hasToolCalls()) {
+        return reply.content();
+    }
+
+    for (ToolCall call : reply.toolCalls()) {
+        validatePermission(call);
+        validateArguments(call);
+        Object result = toolRegistry.execute(call.name(), call.arguments());
+        messages.add(toolMessage(call.id(), result));
+    }
+}
+return "已达到执行上限，返回当前进度";</code></pre></figure>
+      <p>这段循环把“是否调用工具”和“调用后回到模型”表达得最直接。真实预约还需要控制授权、预算、幂等和完成验证，不能只靠模型停止请求工具来断言任务已经成功。</p>
+      </section>
+      <section id="requirements">
+      <h2><span>03</span> 博物馆案例，如何处理复杂的复合需求？</h2>
+      <blockquote>帮我预约最近的有恐龙主题展览的、当下有三张空余票的场次。如果有下午的最好下午，如果没有下午的上午也可以。预约好后告诉我日期，以及帮我规划行动路线。</blockquote>
+      <figure class="matrix" tabindex="0" aria-label="用户表达、业务含义、类型"><table>
+      <thead><tr><th scope="col">用户表达</th><th scope="col">业务含义</th><th scope="col">类型</th></tr></thead><tbody>
+      <tr><th scope="row">帮我预约</th><td>需要执行预约操作</td><td>任务目标</td></tr>
+      <tr><th scope="row">最近的</th><td>最近日期还是最近距离</td><td>待明确条件</td></tr>
+      <tr><th scope="row">恐龙主题展览</th><td>限定展览主题</td><td>硬性条件</td></tr>
+      <tr><th scope="row">三张空余票</th><td>同场次剩余票数至少为三，实际预订三张</td><td>硬性条件</td></tr>
+<tr><th scope="row">最好下午</th><td>优先下午场</td><td>偏好条件</td></tr>
+      <tr><th scope="row">上午也可以</th><td>接受上午作为备选</td><td>降级策略</td></tr>
+      <tr><th scope="row">预约好后</th><td>后续操作依赖预约结果</td><td>任务依赖</td></tr>
+      <tr><th scope="row">告诉我日期</th><td>输出预约时间</td><td>输出要求</td></tr>
+      <tr><th scope="row">规划行动路线</th><td>调用地图或路线服务</td><td>独立子任务</td></tr>
+      </tbody></table></figure>
+      <p>还要考虑城市、出发位置、当前日期和时区、可预约日期范围、参观人信息、是否接受付费展览、是否允许直接下单。</p>
+      <h3>明天上午和后天下午，哪个更优先？</h3>
+      <figure class="matrix wide" tabindex="0" aria-label="场次、日期、时段、余票"><table>
+      <thead><tr><th scope="col">场次</th><th scope="col">日期</th><th scope="col">时段</th><th scope="col">余票</th></tr></thead><tbody>
+      <tr><th scope="row">A</th><td>明天</td><td>上午</td><td>5</td></tr>
+      <tr><th scope="row">B</th><td>后天</td><td>下午</td><td>8</td></tr>
+      </tbody></table></figure>
+      <p>日期优先会选 A，下午优先会选 B。可以使用已经确认的偏好，确实影响预约而无法确定时，再向用户询问。假设本次已确认日期优先、同一天下午优先，模型就可以把自然语言整理成下面的业务对象。</p>
+      <figure class="sample"><figcaption>结构化需求 · 尚缺出发地</figcaption><pre tabindex="0"><code>{
+  "goals": ["SEARCH_EXHIBITION", "RESERVE_TICKETS", "PLAN_ROUTE"],
+  "exhibition": { "theme": "恐龙", "city": "北京" },
+  "constraints": {
+    "ticket_count": 3,
+    "same_session": true,
+    "allowed_periods": ["AFTERNOON", "MORNING"]
+  },
+  "preferences": {
+    "sort_rules": ["EARLIEST_DATE", "AFTERNOON_FIRST"]
+  },
+  "route": { "required": true, "origin": null },
+  "missing_fields": ["origin"]
+}</code></pre></figure>
+      <p>结构化输出约束的是信息的表达形式，仍需要业务检查字段之间是否合理。出发地暂缺，不妨先查询展览和余票。</p>
+      </section>
+      <section id="rules">
+      <h2><span>04</span> 复杂业务应该把所有事情都交给大模型吗？</h2>
+      <figure class="matrix wide" tabindex="0" aria-label="展览、日期、时间、余票"><table>
+      <thead><tr><th scope="col">展览</th><th scope="col">日期</th><th scope="col">时间</th><th scope="col">余票</th></tr></thead><tbody>
+      <tr><th scope="row">A</th><td>1 月 1 日</td><td>下午</td><td>2</td></tr>
+      <tr><th scope="row">A</th><td>1 月 1 日</td><td>上午</td><td>5</td></tr>
+      <tr><th scope="row">B</th><td>1 月 2 日</td><td>下午</td><td>10</td></tr>
+      <tr><th scope="row">C</th><td>1 月 1 日</td><td>下午</td><td>4</td></tr>
+      <tr><th scope="row">D</th><td>1 月 3 日</td><td>上午</td><td>20</td></tr>
+      </tbody></table></figure>
+      <p>只有五行时，模型很容易选出一个答案。如果有五千个场次，还包含价格、距离和儿童票限制呢？哪些信息适合模型理解，哪些条件可以由程序稳定执行？</p>
+      <figure class="matrix" tabindex="0" aria-label="能力、推荐执行者"><table>
+      <thead><tr><th scope="col">能力</th><th scope="col">推荐执行者</th></tr></thead><tbody>
+      <tr><th scope="row">理解意图、识别多个任务、提取条件、识别歧义</th><td>大模型</td></tr>
+      <tr><th scope="row">决定需要查询哪些信息</th><td>模型或 Agent</td></tr>
+      <tr><th scope="row">查询真实余票</th><td>业务服务</td></tr>
+      <tr><th scope="row">判断票数、日期计算、过滤和排序</th><td>业务规则</td></tr>
+      <tr><th scope="row">扣减库存、生成预约订单</th><td>票务系统</td></tr>
+      <tr><th scope="row">计算交通路线和时间</th><td>地图服务</td></tr>
+      <tr><th scope="row">将结果组织成自然语言</th><td>大模型</td></tr>
+      </tbody></table></figure>
+      <figure class="sample"><figcaption>示意代码 · 先满足硬条件，再按偏好排序</figcaption><pre tabindex="0"><code>// 已核实主题、日期范围和参观资格，用户确认日期优先
+candidates = slots
+    .filter(slot -&gt; slot.remaining &gt;= request.ticketCount)
+    .filter(slot -&gt; request.allowedPeriods.contains(slot.period))
+    .sortBy(slot -&gt; slot.date,
+            slot -&gt; slot.period == AFTERNOON ? 0 : 1,
+            slot -&gt; slot.startTime);
+
+return candidates.firstOrNone();</code></pre></figure>
+      <p>上表中 A 的下午场只有两张，直接排除。1 月 1 日还有 A 的上午场和 C 的下午场，因此按约定选择 <strong>C 展览，1 月 1 日下午，余票四张</strong>。能否成功订下三张，仍以实际提交结果为准。</p>
+      </section>
+      <section id="museum">
+      <h2><span>05</span> 博物馆 Agent 的外层流程和内层循环</h2>
+      <figure class="scheme" id="fig-fullMuseum"><figcaption><b>图 03　博物馆预约的完整混合编排</b><a href="assets/agent/fullMuseum.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/fullMuseum.svg" target="_blank" rel="noopener" aria-label="放大查看博物馆预约的完整混合编排"><img src="assets/agent/fullMuseum.svg" alt="缺少信息可以暂停，检索内部可以循环。无票、预约结果未知和明确失败分别走不同路径。"></a>
+      <p>缺少信息可以暂停，检索内部可以循环。无票、预约结果未知和明确失败分别走不同路径。</p></figure>
+      <figure class="matrix" tabindex="0" aria-label="节点类型、适合的任务、执行方式"><table>
+      <thead><tr><th scope="col">节点类型</th><th scope="col">适合的任务</th><th scope="col">执行方式</th></tr></thead><tbody>
+      <tr><th scope="row">普通模型节点</th><td>需求提取、结果总结</td><td>一次模型调用</td></tr>
+      <tr><th scope="row">Agent 节点</th><td>展览检索、复杂路线规划</td><td>内部可能运行多次 ReAct 循环</td></tr>
+      <tr><th scope="row">确定性业务节点</th><td>票数过滤、排序、鉴权、预约、订单查询</td><td>直接执行业务规则</td></tr>
+      </tbody></table></figure>
+      <h3>图如何保存这么多业务信息？</h3>
+      <p>任务状态保存原始请求、结构化需求、候选展览、场次列表、已选场次、失败场次、预约状态、订单、路线、重试次数和最终答复。每个节点读取需要的部分，交付自己的更新。</p>
+      <dl class="step">
+      <dt>用户输入</dt><dd>保留“预约恐龙展、三张、下午优先”的原话。</dd>
+      <dt>需求理解</dt><dd>提取主题、人数、日期和偏好。</dd>
+      <dt>展览检索</dt><dd>记录展览 101、102、103。</dd>
+      <dt>票务查询</dt><dd>记录各展览的候选场次和余票。</dd>
+      <dt>过滤排序</dt><dd>选中场次 501，查询时余票四张。</dd>
+      <dt>执行预约</dt><dd>确认成功，保存预约编号 BK001。</dd>
+      <dt>路线规划</dt><dd>根据实际预约的日期和场馆保存路线。</dd>
+      </dl>
+      <p><strong>State 是程序掌握的任务状态，Messages 是模型交互的消息历史。</strong> 两者可以同时存在。每轮只选择当前任务需要的上下文，避免把所有场次反复发送给模型。</p>
+      </section>
+      <section id="variations">
+      <h2><span>06</span> 难道要为每一种输入画一张图吗？</h2>
+      <figure class="matrix" tabindex="0" aria-label="用户、提出的需求"><table>
+      <thead><tr><th scope="col">用户</th><th scope="col">提出的需求</th></tr></thead><tbody>
+      <tr><th scope="row">A</th><td>帮我预约明天下午的恐龙展，三张票。</td></tr>
+      <tr><th scope="row">B</th><td>帮我查一下周末有什么适合六岁儿童的展览。</td></tr>
+      <tr><th scope="row">C</th><td>帮我看看故宫还有没有票，有的话告诉我，不要预约。</td></tr>
+      <tr><th scope="row">D</th><td>帮我把之前预约的展览取消掉，重新预约一个离家近的。</td></tr>
+      <tr><th scope="row">E</th><td>如果明天下雨，就预约室内博物馆，否则帮我安排去动物园。</td></tr>
+      <tr><th scope="row">F</th><td>帮我安排北京三日游，每天去两个博物馆，中间安排午餐，预算不超过 1000 元。</td></tr>
+      </tbody></table></figure>
+      <p>每句话都可能组合已有能力，又有不同的依赖和授权。接下来分别看四种组织方式。它们可以单独使用，也可以在同一个系统的不同层次上组合。</p>
+      </section>
+      <section id="react">
+      <h2><span>07</span> 方案一　完全自主的 ReAct Agent</h2>
+      <figure class="scheme" id="fig-reactAll"><figcaption><b>图 04　完全自主的 ReAct Agent</b><a href="assets/agent/reactAll.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/reactAll.svg" target="_blank" rel="noopener" aria-label="放大查看完全自主的 ReAct Agent"><img src="assets/agent/reactAll.svg" alt="七项能力都回到同一个决策节点，下一次调用什么由模型根据结果选择。"></a>
+      <p>七项能力都回到同一个决策节点，下一次调用什么由模型根据结果选择。</p></figure>
+      <p>提供足够的工具和合理的工具描述，至于执行顺序，由模型根据目标和实时结果决定。用户只想知道有没有票，查完就可以回答。用户需要路线，模型还可以继续获取地点和交通信息。</p>
+      <h3>优点</h3>
+      <ul><li>灵活性高，可以处理许多没有提前预设的组合需求。</li><li>初始开发成本低，新增独立工具比较方便。</li></ul>
+      <h3>缺点</h3>
+      <ul><li>容易遗漏约束，可能重复执行工具，难以保证严格顺序。</li><li>长任务容易产生上下文问题，模型调用成本和时间不稳定。</li><li>涉及真实订单时，仍然需要在工具执行前严格控制权限。</li></ul>
+      <p>适合查询助手、研究助手和低风险数据分析。</p>
+      </section>
+      <section id="workflow">
+      <h2><span>08</span> 方案二　固定 Graph 工作流</h2>
+      <figure class="scheme" id="fig-workflowAll"><figcaption><b>图 05　固定 Graph 工作流</b><a href="assets/agent/workflowAll.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/workflowAll.svg" target="_blank" rel="noopener" aria-label="放大查看固定 Graph 工作流"><img src="assets/agent/workflowAll.svg" alt="预先规定从理解需求到交付路线的主路径，各阶段可以包含条件分支。"></a>
+      <p>预先规定从理解需求到交付路线的主路径，各阶段可以包含条件分支。</p></figure>
+      <p>流程顺序和条件分支由开发人员提前定义。比如确认未成单后，排除失效场次，再按原规则尝试其他场次。程序也可以提前规定重试上限和转人工条件。</p>
+      <h3>优点</h3>
+      <ul><li>执行路径可预测，容易测试，业务规则清晰。</li><li>每个步骤的成本和失败行为相对容易控制。</li></ul>
+      <h3>缺点</h3>
+      <ul><li>新类型的任务可能需要修改流程。</li><li>用户偏好组合越来越多时，条件分支难以维护。</li></ul>
+      <p>适合业务边界明确的预约、退款、审批、报销系统。</p>
+      </section>
+      <section id="plan">
+      <h2><span>09</span> 方案三　Planner + Executor 动态规划</h2>
+      <p>这种模式也称为 Plan-and-Execute。先让模型将复杂任务拆解成一个执行计划，再由程序根据依赖关系调度执行。</p>
+      <figure class="scheme" id="fig-planner"><figcaption><b>图 06　Planner + Executor 动态规划</b><a href="assets/agent/planner.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/planner.svg" target="_blank" rel="noopener" aria-label="放大查看Planner + Executor 动态规划"><img src="assets/agent/planner.svg" alt="先生成任务计划，再校验、执行和更新状态。新信息使原计划失效时才重新规划。"></a>
+      <p>先生成任务计划，再校验、执行和更新状态。新信息使原计划失效时才重新规划。</p></figure>
+      <h3>同一句预约需求，可以形成怎样的计划？</h3>
+      <figure class="matrix" tabindex="0" aria-label="任务、动作与参数、依赖"><table>
+      <thead><tr><th scope="col">任务</th><th scope="col">动作与参数</th><th scope="col">依赖</th></tr></thead><tbody>
+      <tr><th scope="row">T1</th><td>检索北京恐龙展</td><td>无</td></tr>
+      <tr><th scope="row">T2</th><td>查询余票</td><td>T1</td></tr>
+      <tr><th scope="row">T3</th><td>选出最合适的场次，三张、下午优先</td><td>T2</td></tr>
+      <tr><th scope="row">T4</th><td>预约门票</td><td>T3</td></tr>
+      <tr><th scope="row">T5</th><td>规划路线</td><td>T4</td></tr>
+      <tr><th scope="row">T6</th><td>汇总订单和路线</td><td>T4、T5</td></tr>
+      </tbody></table></figure>
+      <p>如果用户说“先帮我查一下有没有票，不要预约”，计划就缩短为“搜索展览 → 查询票务 → 汇总结果”。如果用户说“帮我查一下天气，看看下周哪天适合去博物馆”，计划又会变化。</p>
+<figure class="scheme" id="fig-parallel"><figcaption><b>图 07　同一个调度器，不同的任务依赖</b><a href="assets/agent/parallel.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/parallel.svg" target="_blank" rel="noopener" aria-label="放大查看同一个调度器，不同的任务依赖"><img src="assets/agent/parallel.svg" alt="天气和开放时间可以并行获取。综合两项结果选定日期后再查余票。"></a>
+      <p>天气和开放时间可以并行获取。综合两项结果选定日期后再查余票。</p></figure>
+      <p><strong>开发人员预先定义系统可执行的任务类型及其规则，具体任务组合由模型在运行时生成。</strong> 程序必须校验任务类型、依赖关系是否存在环，以及是否获得授权。计划失效后，保留仍然有效的查询结果，重排受影响的部分。改写计划不会自动撤销订单。</p>
+      <p>适合跨多个地点、有时间或预算约束、存在并行任务的复杂规划。短查询要额外承担计划生成与校验的成本，计划频繁变化时还要维护依赖关系。</p>
+      </section>
+      <section id="hybrid">
+      <h2><span>10</span> 方案四　自主 Agent + 受控业务工作流</h2>
+      <p><strong>把复杂的业务工作流封装成 Agent 可以调用的工具。</strong> 主 Agent 负责自主决策和任务协调，内部流程负责具体的业务规则。</p>
+      <figure class="scheme" id="fig-mixed"><figcaption><b>图 08　主 Agent 自主调度多个业务子图</b><a href="assets/agent/mixed.svg" target="_blank" rel="noopener">放大查看 ↗</a></figcaption>
+      <a class="drawing" href="assets/agent/mixed.svg" target="_blank" rel="noopener" aria-label="放大查看主 Agent 自主调度多个业务子图"><img src="assets/agent/mixed.svg" alt="主 Agent 可以选择展览检索、预约、路线规划三个子图，也可以直接使用天气、取消预约和餐厅搜索能力。每次执行结果都回到主循环。"></a>
+      <p>主 Agent 可以选择展览检索、预约、路线规划三个子图，也可以直接使用天气、取消预约和餐厅搜索能力。每次执行结果都回到主循环。</p></figure>
+      <h3>这里有一个重要的设计转换</h3>
+      <p>原来暴露给大模型的是大量底层接口。</p>
+      <figure class="sample"><pre tabindex="0"><code>getMuseumById(museumId)        // 查询博物馆
+listExhibitions(museumId)      // 查询展览
+listSlots(exhibitionId)        // 查询场次
+getInventory(slotId)           // 查询库存
+lockInventory(slotId)          // 锁定库存
+createOrder(request)           // 创建订单
+updateOrderStatus(orderId)     // 更新订单
+releaseInventory(slotId)       // 释放库存</code></pre></figure>
+      <p>现在可以封装成几个更高层的业务能力。</p>
+      <figure class="sample"><pre tabindex="0"><code>findExhibitions(searchRequest)     // 找到匹配的展览
+findAvailableSessions(request)     // 查询符合条件的场次
+bookExhibition(bookingRequest)     // 办理一次预约
+cancelBooking(cancelRequest)       // 取消一笔预约
+planRoute(routeRequest)            // 规划行程</code></pre></figure>
+      <p>“寻找合适展览”内部可以是检索与筛选子图。“预约展览”可以是传统的事务服务或严格控制状态的预约工作流。“规划路线”也可以是一个独立的路线规划 Agent。</p>
+      <p>主 Agent 只需要知道这项能力能解决什么问题、需要什么参数、成功返回什么、失败后可以采取什么措施。这样可以动态组合业务流程，同时把库存、授权和订单这些必须遵守的规则留在原有系统中。</p>
+      <p><a href="自主 Agent 与受控业务工作流.html">阅读第四种模式专题，展开六层架构和七项核心设计 →</a></p>
+      </section>
+      <section id="failure">
+      <h2><span>11</span> 如果预约过程中出现异常，Agent 怎么处理？</h2>
+      <p>查询时下午场有四张，其他用户抢走两张，提交时只剩两张。业务系统确认未成单并返回余票不足，主 Agent 可以先查同日其他下午场，找不到时再尝试用户允许的上午场。</p>
+      <figure class="matrix" tabindex="0" aria-label="异常、应对策略"><table>
+      <thead><tr><th scope="col">异常</th><th scope="col">应对策略</th></tr></thead><tbody>
+      <tr><th scope="row">库存不足</th><td>更新候选场次，重新选择。</td></tr>
+      <tr><th scope="row">实名信息缺失</th><td>暂停，等待补充。</td></tr>
+      <tr><th scope="row">没有下午票</th><td>按用户偏好尝试上午。</td></tr>
+      <tr><th scope="row">完全没有票</th><td>询问是否扩大日期范围。</td></tr>
+      <tr><th scope="row">预约接口超时</th><td>按原提交标识核实订单，不能贸然另订。</td></tr>
+      <tr><th scope="row">预约成功但路线失败</th><td>保留预约，单独重试路线规划。</td></tr>
+      <tr><th scope="row">缺少出发地</th><td>询问出发位置。</td></tr>
+      <tr><th scope="row">需要额外付费</th><td>检查金额限制，超出授权时重新确认。</td></tr>
+      <tr><th scope="row">超过重试上限</th><td>停止并反馈当前进度。</td></tr>
+      </tbody></table></figure>
+      <h3>任务执行到一半需要询问用户怎么办？</h3>
+      <p>保存当前的目标、候选场次、待回答的问题和已执行结果，暂停任务。用户回答后，沿用同一任务恢复进度，重新校验选择与实时库存。恢复可能重复执行某些步骤，已经造成业务变化的动作要能识别重复请求。</p>
+      <div class="turn"><strong>接口超时不代表预约失败</strong>库存一致性、支付确认和订单幂等需要由业务系统保证。上一笔结果未明时，换另一个场次仍有可能给用户创建两笔订单。</div>
+      </section>
+      <section id="compare">
+      <h2><span>12</span> 从架构角度比较四种模式</h2>
+      <figure class="matrix wide" tabindex="0" aria-label="比较项、ReAct、固定 Workflow、Plan-and-Execute、Agent + Workflow"><table>
+      <thead><tr><th scope="col">比较项</th><th scope="col">ReAct</th><th scope="col">固定 Workflow</th><th scope="col">Plan-and-Execute</th><th scope="col">Agent + Workflow</th></tr></thead><tbody>
+      <tr><th scope="row">决策者</th><td>大模型</td><td>程序</td><td>模型规划、程序调度</td><td>模型与程序分层</td></tr>
+      <tr><th scope="row">执行路径</th><td>动态</td><td>预定义</td><td>动态生成计划</td><td>动态组合业务流程</td></tr>
+      <tr><th scope="row">灵活性</th><td>高</td><td>较低</td><td>很高</td><td>高</td></tr>
+      <tr><th scope="row">可控性</th><td>较低</td><td>很高</td><td>中等</td><td>高</td></tr>
+      <tr><th scope="row">可测试性</th><td>较弱</td><td>强</td><td>需校验计划与执行</td><td>可分层验证</td></tr>
+      <tr><th scope="row">复杂任务处理</th><td>受上下文影响</td><td>取决于预设流程</td><td>适合多重依赖</td><td>适合跨业务协作</td></tr>
+      <tr><th scope="row">模型成本</th><td>波动较大</td><td>通常较低</td><td>有额外规划开销</td><td>相对可控</td></tr>
+      <tr><th scope="row">实现复杂度</th><td>低</td><td>随分支增加</td><td>高</td><td>中高</td></tr>
+      <tr><th scope="row">交易类业务</th><td>需要额外约束</td><td>适合</td><td>需要严格校验</td><td>推荐</td></tr>
+      </tbody></table></figure>
+      <h3>哪些事情交给模型，哪些事情留在系统里？</h3>
+      <p>传统软件把执行路径写进业务逻辑。Agent 允许模型根据用户目标、当前状态和可用工具选择部分动作。图编排可以规定哪些节点允许自主判断、哪些节点必须执行指定逻辑、哪些能并行或循环、何时等待用户、如何保存和恢复进度。</p>
+      <figure class="sample"><figcaption>博物馆系统的职责划分</figcaption><pre tabindex="0"><code>用户目标
+    ↓
+Agent 自主决策层　　意图理解、目标拆分、工具选择、动态调整
+    ↓
+业务编排层　　　　　检索、预约、路线子图、条件分支、中断恢复
+    ↓
+工具层　　　　　　　查询展览、筛选场次、预约门票、规划路线
+    ↓
+原有业务系统　　　　领域服务、数据、事务、权限、库存</code></pre></figure>
+      <p>模型负责理解用户想完成什么，在允许的范围内决定下一步做什么。编排层管理任务如何推进。业务系统保证每一个操作的正确性。</p>
+      </section>
+      <footer><a href="#top">↑ 回到篇首</a><a href="#figures">图目录</a><a href="自主 Agent 与受控业务工作流.html">自主 Agent 与受控业务工作流 →</a></footer>
+    </article>
+  </div>
+</main>
+<script src="assets/reading.js"></script>
+<script src="assets/agent.js"></script>
+</body>
+</html>

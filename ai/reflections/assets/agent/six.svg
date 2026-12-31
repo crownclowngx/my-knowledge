@@ -1,0 +1,324 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="agent_six" width="959" class="flowchart" height="1059" viewBox="-6 5.499998092651367 959 1058.8330078125" role="graphics-document document" aria-roledescription="flowchart-v2" style="background-color: rgb(255, 255, 255);"><title>企业级 Agent 系统的六层架构</title><desc>从入口、交互、决策、执行控制到工作流、领域服务和基础设施。各层可以在同一应用中实现。</desc><style>#agent_six{font-family:Microsoft YaHei,sans-serif;font-size:17px;fill:#142e52;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#agent_six .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#agent_six .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#agent_six .error-icon{fill:#eff6ff;}#agent_six .error-text{fill:#100900;stroke:#100900;}#agent_six .edge-thickness-normal{stroke-width:1px;}#agent_six .edge-thickness-thick{stroke-width:3.5px;}#agent_six .edge-pattern-solid{stroke-dasharray:0;}#agent_six .edge-thickness-invisible{stroke-width:0;fill:none;}#agent_six .edge-pattern-dashed{stroke-dasharray:3;}#agent_six .edge-pattern-dotted{stroke-dasharray:2;}#agent_six .marker{fill:#526c8c;stroke:#526c8c;}#agent_six .marker.cross{stroke:#526c8c;}#agent_six svg{font-family:Microsoft YaHei,sans-serif;font-size:17px;}#agent_six p{margin:0;}#agent_six .label{font-family:Microsoft YaHei,sans-serif;color:#142e52;}#agent_six .cluster-label text{fill:#100900;}#agent_six .cluster-label span{color:#100900;}#agent_six .cluster-label span p{background-color:transparent;}#agent_six .label text,#agent_six span{fill:#142e52;color:#142e52;}#agent_six .node rect,#agent_six .node circle,#agent_six .node ellipse,#agent_six .node polygon,#agent_six .node path{fill:#f6f9ff;stroke:#809abf;stroke-width:1px;}#agent_six .rough-node .label text,#agent_six .node .label text,#agent_six .image-shape .label,#agent_six .icon-shape .label{text-anchor:middle;}#agent_six .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#agent_six .rough-node .label,#agent_six .node .label,#agent_six .image-shape .label,#agent_six .icon-shape .label{text-align:center;}#agent_six .node.clickable{cursor:pointer;}#agent_six .root .anchor path{fill:#526c8c!important;stroke-width:0;stroke:#526c8c;}#agent_six .arrowheadPath{fill:#0b0b0b;}#agent_six .edgePath .path{stroke:#526c8c;stroke-width:1px;}#agent_six .flowchart-link{stroke:#526c8c;fill:none;}#agent_six .edgeLabel{background-color:#ffffff;text-align:center;}#agent_six .edgeLabel p{background-color:#ffffff;}#agent_six .edgeLabel rect{opacity:0.5;background-color:#ffffff;fill:#ffffff;}#agent_six .labelBkg{background-color:rgba(255, 255, 255, 0.5);}#agent_six .cluster rect{fill:#f2f7ff;stroke:#9bb9e0;stroke-width:1px;}#agent_six .cluster text{fill:#100900;}#agent_six .cluster span{color:#100900;}#agent_six div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:Microsoft YaHei,sans-serif;font-size:12px;background:#eff6ff;border:1px solid hsl(213.75, 60%, 86.862745098%);border-radius:2px;pointer-events:none;z-index:100;}#agent_six .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#142e52;}#agent_six rect.text{fill:none;stroke-width:0;}#agent_six .icon-shape,#agent_six .image-shape{background-color:#ffffff;text-align:center;}#agent_six .icon-shape p,#agent_six .image-shape p{background-color:#ffffff;padding:2px;}#agent_six .icon-shape .label rect,#agent_six .image-shape .label rect{opacity:0.5;background-color:#ffffff;fill:#ffffff;}#agent_six .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#agent_six .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#agent_six .node .neo-node{stroke:#809abf;}#agent_six [data-look="neo"].node rect,#agent_six [data-look="neo"].cluster rect,#agent_six [data-look="neo"].node polygon{stroke:url(#agent_six-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#agent_six [data-look="neo"].swimlane.cluster rect{filter:none;}#agent_six [data-look="neo"].node path{stroke:url(#agent_six-gradient);stroke-width:1px;}#agent_six [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#agent_six [data-look="neo"].node .neo-line path{stroke:#809abf;filter:none;}#agent_six [data-look="neo"].node circle{stroke:url(#agent_six-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#agent_six [data-look="neo"].node circle .state-start{fill:#000000;}#agent_six [data-look="neo"].icon-shape .icon{fill:url(#agent_six-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#agent_six [data-look="neo"].icon-shape .icon-neo path{stroke:url(#agent_six-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#agent_six :root{--mermaid-font-family:Microsoft YaHei,sans-serif;}#agent_six .think rect{fill:rgb(223, 235, 255)!important;stroke:rgb(54, 116, 214)!important;color:rgb(18, 61, 135)!important;stroke-width:1.6px!important;}#agent_six .think polygon{fill:rgb(223, 235, 255)!important;stroke:rgb(54, 116, 214)!important;color:rgb(18, 61, 135)!important;stroke-width:1.6px!important;}#agent_six .think ellipse{fill:rgb(223, 235, 255)!important;stroke:rgb(54, 116, 214)!important;color:rgb(18, 61, 135)!important;stroke-width:1.6px!important;}#agent_six .think circle{fill:rgb(223, 235, 255)!important;stroke:rgb(54, 116, 214)!important;color:rgb(18, 61, 135)!important;stroke-width:1.6px!important;}#agent_six .think path{fill:rgb(223, 235, 255)!important;stroke:rgb(54, 116, 214)!important;color:rgb(18, 61, 135)!important;stroke-width:1.6px!important;}#agent_six .think tspan{fill:rgb(18, 61, 135)!important;}#agent_six .act rect{fill:rgb(220, 246, 239)!important;stroke:rgb(25, 153, 127)!important;color:rgb(10, 93, 80)!important;stroke-width:1.6px!important;}#agent_six .act polygon{fill:rgb(220, 246, 239)!important;stroke:rgb(25, 153, 127)!important;color:rgb(10, 93, 80)!important;stroke-width:1.6px!important;}#agent_six .act ellipse{fill:rgb(220, 246, 239)!important;stroke:rgb(25, 153, 127)!important;color:rgb(10, 93, 80)!important;stroke-width:1.6px!important;}#agent_six .act circle{fill:rgb(220, 246, 239)!important;stroke:rgb(25, 153, 127)!important;color:rgb(10, 93, 80)!important;stroke-width:1.6px!important;}#agent_six .act path{fill:rgb(220, 246, 239)!important;stroke:rgb(25, 153, 127)!important;color:rgb(10, 93, 80)!important;stroke-width:1.6px!important;}#agent_six .act tspan{fill:rgb(10, 93, 80)!important;}#agent_six .warn rect{fill:rgb(255, 241, 210)!important;stroke:rgb(193, 140, 38)!important;color:rgb(108, 69, 16)!important;stroke-width:1.6px!important;}#agent_six .warn polygon{fill:rgb(255, 241, 210)!important;stroke:rgb(193, 140, 38)!important;color:rgb(108, 69, 16)!important;stroke-width:1.6px!important;}#agent_six .warn ellipse{fill:rgb(255, 241, 210)!important;stroke:rgb(193, 140, 38)!important;color:rgb(108, 69, 16)!important;stroke-width:1.6px!important;}#agent_six .warn circle{fill:rgb(255, 241, 210)!important;stroke:rgb(193, 140, 38)!important;color:rgb(108, 69, 16)!important;stroke-width:1.6px!important;}#agent_six .warn path{fill:rgb(255, 241, 210)!important;stroke:rgb(193, 140, 38)!important;color:rgb(108, 69, 16)!important;stroke-width:1.6px!important;}#agent_six .warn tspan{fill:rgb(108, 69, 16)!important;}</style><g><marker id="agent_six_flowchart-v2-pointEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto">
+<path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-pointStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="4.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto">
+<path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-pointEnd-margin" class="marker flowchart-v2" viewBox="0 0 11.5 14" refX="11.5" refY="7" markerUnits="userSpaceOnUse" markerWidth="10.5" markerHeight="14" orient="auto">
+<path d="M 0 0 L 11.5 7 L 0 14 z" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-pointStart-margin" class="marker flowchart-v2" viewBox="0 0 11.5 14" refX="1" refY="7" markerUnits="userSpaceOnUse" markerWidth="11.5" markerHeight="14" orient="auto"><polygon points="0,7 11.5,14 11.5,0" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-circleEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="11" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-circleStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-1" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-circleEnd-margin" class="marker flowchart-v2" viewBox="0 0 10 10" refY="5" refX="12.25" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-circleStart-margin" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-2" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="12" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto">
+<path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="-1" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto">
+<path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"/></marker><marker id="agent_six_flowchart-v2-crossEnd-margin" class="marker cross flowchart-v2" viewBox="0 0 15 15" refX="17.7" refY="7.5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto">
+<path d="M 1,1 L 14,14 M 1,14 L 14,1" class="arrowMarkerPath" style="stroke-width: 2.5;"/></marker><marker id="agent_six_flowchart-v2-crossStart-margin" class="marker cross flowchart-v2" viewBox="0 0 15 15" refX="-3.5" refY="7.5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto">
+<path d="M 1,1 L 14,14 M 1,14 L 14,1" class="arrowMarkerPath" style="stroke-width: 2.5; stroke-dasharray: 1, 0;"/></marker>
+<g class="root">
+<g class="clusters"/>
+<g class="edgePaths">
+<path d="M473.5,82.2L473.5,85.867C473.5,89.533,473.5,96.867,473.5,103.533C473.5,110.2,473.5,116.2,473.5,119.2L473.5,122.2" id="agent_six-L_UI_L1_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_UI_L1_0" data-points="W3sieCI6NDczLjUsInkiOjgyLjIwMDAwMDc2MjkzOTQ1fSx7IngiOjQ3My41LCJ5IjoxMDQuMjAwMDAwNzYyOTM5NDV9LHsieCI6NDczLjUsInkiOjEyNi4yMDAwMDA3NjI5Mzk0NX1d" data-look="classic" marker-end="url(#agent_six_flowchart-v2-pointEnd)"/>
+<path d="M473.5,241.2L473.5,244.867C473.5,248.533,473.5,255.867,473.5,262.533C473.5,269.2,473.5,275.2,473.5,278.2L473.5,281.2" id="agent_six-L_L1_L2_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_L1_L2_0" data-points="W3sieCI6NDczLjUsInkiOjI0MS4yMDAwMDA3NjI5Mzk0NX0seyJ4Ijo0NzMuNSwieSI6MjYzLjIwMDAwMDc2MjkzOTQ1fSx7IngiOjQ3My41LCJ5IjoyODUuMjAwMDAwNzYyOTM5NDV9XQ==" data-look="classic" marker-end="url(#agent_six_flowchart-v2-pointEnd)"/>
+<path d="M473.5,400.2L473.5,403.867C473.5,407.533,473.5,414.867,473.5,421.533C473.5,428.2,473.5,434.2,473.5,437.2L473.5,440.2" id="agent_six-L_L2_L3_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_L2_L3_0" data-points="W3sieCI6NDczLjUsInkiOjQwMC4yMDAwMDA3NjI5Mzk0NX0seyJ4Ijo0NzMuNSwieSI6NDIyLjIwMDAwMDc2MjkzOTQ1fSx7IngiOjQ3My41LCJ5Ijo0NDQuMjAwMDAwNzYyOTM5NDV9XQ==" data-look="classic" marker-end="url(#agent_six_flowchart-v2-pointEnd)"/>
+<path d="M473.5,559.2L473.5,562.867C473.5,566.533,473.5,573.867,473.5,580.533C473.5,587.2,473.5,593.2,473.5,596.2L473.5,599.2" id="agent_six-L_L3_L4_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_L3_L4_0" data-points="W3sieCI6NDczLjUsInkiOjU1OS4yMDAwMDA3NjI5Mzk1fSx7IngiOjQ3My41LCJ5Ijo1ODEuMjAwMDAwNzYyOTM5NX0seyJ4Ijo0NzMuNSwieSI6NjAzLjIwMDAwMDc2MjkzOTV9XQ==" data-look="classic" marker-end="url(#agent_six_flowchart-v2-pointEnd)"/>
+<path d="M473.5,718.2L473.5,721.867C473.5,725.533,473.5,732.867,473.5,739.533C473.5,746.2,473.5,752.2,473.5,755.2L473.5,758.2" id="agent_six-L_L4_L5_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_L4_L5_0" data-points="W3sieCI6NDczLjUsInkiOjcxOC4yMDAwMDA3NjI5Mzk1fSx7IngiOjQ3My41LCJ5Ijo3NDAuMjAwMDAwNzYyOTM5NX0seyJ4Ijo0NzMuNSwieSI6NzYyLjIwMDAwMDc2MjkzOTV9XQ==" data-look="classic" marker-end="url(#agent_six_flowchart-v2-pointEnd)"/>
+<path d="M473.5,877.2L473.5,880.867C473.5,884.533,473.5,891.867,473.5,898.533C473.5,905.2,473.5,911.2,473.5,914.2L473.5,917.2" id="agent_six-L_L5_L6_0" class="edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_L5_L6_0" data-points="W3sieCI6NDczLjUsInkiOjg3Ny4yMDAwMDA3NjI5Mzk1fSx7IngiOjQ3My41LCJ5Ijo4OTkuMjAwMDAwNzYyOTM5NX0seyJ4Ijo0NzMuNSwieSI6OTIxLjIwMDAwMDc2MjkzOTV9XQ==" data-look="classic" marker-end="url(#agent_six_flowchart-v2-pointEnd)"/></g>
+<g class="edgeLabels">
+<g class="edgeLabel">
+<g class="label" data-id="L_UI_L1_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_L1_L2_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_L2_L3_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_L3_L4_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_L4_L5_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_L5_L6_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g></g>
+<g class="nodes">
+<g class="root" transform="translate(152.3046875, 924.7000007629395)">
+<g class="clusters">
+<g class="cluster" id="agent_six-L6" data-look="classic">
+<rect style="" x="8" y="-3.5" width="626.390625" height="129.13297653198242"/>
+<g class="cluster-label" transform="translate(245.6171875, 4.5)"><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">第六层</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 基础设施层</tspan></tspan></text></g></g></g></g>
+<g class="edgePaths">
+<path d="M105.5,72.566L111.25,72.566C117,72.566,128.5,72.566,140,72.566C151.5,72.566,163,72.566,168.75,72.566L174.5,72.566" id="agent_six-L_DB_CACHE_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_DB_CACHE_0" data-points="W3sieCI6MTA1LjUsInkiOjcyLjU2NjQ4ODI2NTk5MTIxfSx7IngiOjE0MCwieSI6NzIuNTY2NDg4MjY1OTkxMjF9LHsieCI6MTc0LjUsInkiOjcyLjU2NjQ4ODI2NTk5MTIxfV0=" data-look="classic"/>
+<path d="M220.5,72.566L226.25,72.566C232,72.566,243.5,72.566,255,72.566C266.5,72.566,278,72.566,283.75,72.566L289.5,72.566" id="agent_six-L_CACHE_MQ_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_CACHE_MQ_0" data-points="W3sieCI6MjIwLjUsInkiOjcyLjU2NjQ4ODI2NTk5MTIxfSx7IngiOjI1NSwieSI6NzIuNTY2NDg4MjY1OTkxMjF9LHsieCI6Mjg5LjUsInkiOjcyLjU2NjQ4ODI2NTk5MTIxfV0=" data-look="classic"/>
+<path d="M402.5,72.566L408.25,72.566C414,72.566,425.5,72.566,437,72.566C448.5,72.566,460,72.566,465.75,72.566L471.5,72.566" id="agent_six-L_MQ_EXT_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_MQ_EXT_0" data-points="W3sieCI6NDAyLjUsInkiOjcyLjU2NjQ4ODI2NTk5MTIxfSx7IngiOjQzNywieSI6NzIuNTY2NDg4MjY1OTkxMjF9LHsieCI6NDcxLjUsInkiOjcyLjU2NjQ4ODI2NTk5MTIxfV0=" data-look="classic"/></g>
+<g class="edgeLabels">
+<g class="edgeLabel">
+<g class="label" data-id="L_DB_CACHE_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_CACHE_MQ_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_MQ_EXT_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g></g>
+<g class="nodes">
+<g class="node default" id="agent_six-flowchart-DB-53" data-look="classic" transform="translate(74, 72.56648826599121)">
+<path d="M0,8.377659574468085 a31.5,8.377659574468085 0,0,0 63,0 a31.5,8.377659574468085 0,0,0 -63,0 l0,41.37765957446808 a31.5,8.377659574468085 0,0,0 63,0 l0,-41.37765957446808" class="basic label-container outer-path" style="" transform="translate(-31.5, -29.066489361702125)"/>
+<g class="label" style="" transform="translate(0.5, -2.666666666666667)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">数据库</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-CACHE-54" data-look="classic" transform="translate(197.5, 72.56648826599121)">
+<path d="M0,6.7251461988304095 a23,6.7251461988304095 0,0,0 46,0 a23,6.7251461988304095 0,0,0 -46,0 l0,39.72514619883041 a23,6.7251461988304095 0,0,0 46,0 l0,-39.72514619883041" class="basic label-container outer-path" style="" transform="translate(-23, -26.587719298245613)"/>
+<g class="label" style="" transform="translate(-0.5, -2.666666666666667)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">缓存</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-MQ-55" data-look="classic" transform="translate(346, 72.56648826599121)">
+<rect class="basic label-container" style="" x="-56.5" y="-22" width="113" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">消息队列</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-EXT-56" data-look="classic" transform="translate(535.6953125, 72.56648826599121)">
+<rect class="basic label-container" style="" x="-64.1953125" y="-22" width="128.390625" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">第三方</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> API</tspan></tspan></text></g></g></g></g></g>
+<g class="root" transform="translate(0, 765.7000007629395)">
+<g class="clusters">
+<g class="cluster" id="agent_six-L5" data-look="classic">
+<rect style="" x="8" y="-3.5" width="931" height="115"/>
+<g class="cluster-label" transform="translate(380.921875, 4.5)"><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">第五层</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 领域业务服务层</tspan></tspan></text></g></g></g></g>
+<g class="edgePaths">
+<path d="M173.5,65.5L179.25,65.5C185,65.5,196.5,65.5,208,65.5C219.5,65.5,231,65.5,236.75,65.5L242.5,65.5" id="agent_six-L_MS_TS_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_MS_TS_0" data-points="W3sieCI6MTczLjUsInkiOjY1LjV9LHsieCI6MjA4LCJ5Ijo2NS41fSx7IngiOjI0Mi41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M356.5,65.5L362.25,65.5C368,65.5,379.5,65.5,391,65.5C402.5,65.5,414,65.5,419.75,65.5L425.5,65.5" id="agent_six-L_TS_OS_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_TS_OS_0" data-points="W3sieCI6MzU2LjUsInkiOjY1LjV9LHsieCI6MzkxLCJ5Ijo2NS41fSx7IngiOjQyNS41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M539.5,65.5L545.25,65.5C551,65.5,562.5,65.5,574,65.5C585.5,65.5,597,65.5,602.75,65.5L608.5,65.5" id="agent_six-L_OS_US_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_OS_US_0" data-points="W3sieCI6NTM5LjUsInkiOjY1LjV9LHsieCI6NTc0LCJ5Ijo2NS41fSx7IngiOjYwOC41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M721.5,65.5L727.25,65.5C733,65.5,744.5,65.5,756,65.5C767.5,65.5,779,65.5,784.75,65.5L790.5,65.5" id="agent_six-L_US_MAP_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_US_MAP_0" data-points="W3sieCI6NzIxLjUsInkiOjY1LjV9LHsieCI6NzU2LCJ5Ijo2NS41fSx7IngiOjc5MC41LCJ5Ijo2NS41fV0=" data-look="classic"/></g>
+<g class="edgeLabels">
+<g class="edgeLabel">
+<g class="label" data-id="L_MS_TS_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_TS_OS_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_OS_US_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_US_MAP_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g></g>
+<g class="nodes">
+<g class="node default" id="agent_six-flowchart-MS-41" data-look="classic" transform="translate(108, 65.5)">
+<rect class="basic label-container" style="" x="-65.5" y="-22" width="131" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">博物馆服务</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-TS-42" data-look="classic" transform="translate(299.5, 65.5)">
+<rect class="basic label-container" style="" x="-57" y="-22" width="114" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">票务服务</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-OS-43" data-look="classic" transform="translate(482.5, 65.5)">
+<rect class="basic label-container" style="" x="-57" y="-22" width="114" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">订单服务</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-US-44" data-look="classic" transform="translate(665, 65.5)">
+<rect class="basic label-container" style="" x="-56.5" y="-22" width="113" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">用户服务</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-MAP-45" data-look="classic" transform="translate(847.5, 65.5)">
+<rect class="basic label-container" style="" x="-57" y="-22" width="114" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">地图服务</tspan></tspan></text></g></g></g></g></g>
+<g class="root" transform="translate(32.5, 606.7000007629395)">
+<g class="clusters">
+<g class="cluster" id="agent_six-L4" data-look="classic">
+<rect style="fill:#e0f6f1 !important;stroke:#258c77 !important" x="8" y="-3.5" width="866" height="115"/>
+<g class="cluster-label" transform="translate(339.921875, 4.5)"><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">第四层</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 受控业务工作流层</tspan></tspan></text></g></g></g></g>
+<g class="edgePaths">
+<path d="M207.5,65.5L213.25,65.5C219,65.5,230.5,65.5,242,65.5C253.5,65.5,265,65.5,270.75,65.5L276.5,65.5" id="agent_six-L_SEARCH_BOOK_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_SEARCH_BOOK_0" data-points="W3sieCI6MjA3LjUsInkiOjY1LjV9LHsieCI6MjQyLCJ5Ijo2NS41fSx7IngiOjI3Ni41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M406.5,65.5L412.25,65.5C418,65.5,429.5,65.5,441,65.5C452.5,65.5,464,65.5,469.75,65.5L475.5,65.5" id="agent_six-L_BOOK_CANCEL_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_BOOK_CANCEL_0" data-points="W3sieCI6NDA2LjUsInkiOjY1LjV9LHsieCI6NDQxLCJ5Ijo2NS41fSx7IngiOjQ3NS41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M606.5,65.5L612.25,65.5C618,65.5,629.5,65.5,641,65.5C652.5,65.5,664,65.5,669.75,65.5L675.5,65.5" id="agent_six-L_CANCEL_ROUTE_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_CANCEL_ROUTE_0" data-points="W3sieCI6NjA2LjUsInkiOjY1LjV9LHsieCI6NjQxLCJ5Ijo2NS41fSx7IngiOjY3NS41LCJ5Ijo2NS41fV0=" data-look="classic"/></g>
+<g class="edgeLabels">
+<g class="edgeLabel">
+<g class="label" data-id="L_SEARCH_BOOK_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_BOOK_CANCEL_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_CANCEL_ROUTE_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g></g>
+<g class="nodes">
+<g class="node default" id="agent_six-flowchart-SEARCH-31" data-look="classic" transform="translate(125, 65.5)">
+<rect class="basic label-container" style="" x="-82.5" y="-22" width="165" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">展览检索工作流</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-BOOK-32" data-look="classic" transform="translate(341.5, 65.5)">
+<rect class="basic label-container" style="" x="-65" y="-22" width="130" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">预约工作流</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-CANCEL-33" data-look="classic" transform="translate(541, 65.5)">
+<rect class="basic label-container" style="" x="-65.5" y="-22" width="131" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">取消工作流</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-ROUTE-34" data-look="classic" transform="translate(757.5, 65.5)">
+<rect class="basic label-container" style="" x="-82" y="-22" width="164" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">路线规划工作流</tspan></tspan></text></g></g></g></g></g>
+<g class="root" transform="translate(75.5, 447.70000076293945)">
+<g class="clusters">
+<g class="cluster" id="agent_six-L3" data-look="classic">
+<rect style="fill:#fff3dd !important;stroke:#d69c44 !important" x="8" y="-3.5" width="780" height="115"/>
+<g class="cluster-label" transform="translate(279.921875, 4.5)"><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">第三层</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 工具管理与执行控制层</tspan></tspan></text></g></g></g></g>
+<g class="edgePaths">
+<path d="M155.5,65.5L161.25,65.5C167,65.5,178.5,65.5,190,65.5C201.5,65.5,213,65.5,218.75,65.5L224.5,65.5" id="agent_six-L_REG_PERM_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_REG_PERM_0" data-points="W3sieCI6MTU1LjUsInkiOjY1LjV9LHsieCI6MTkwLCJ5Ijo2NS41fSx7IngiOjIyNC41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M338.5,65.5L344.25,65.5C350,65.5,361.5,65.5,373,65.5C384.5,65.5,396,65.5,401.75,65.5L407.5,65.5" id="agent_six-L_PERM_POLICY_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_PERM_POLICY_0" data-points="W3sieCI6MzM4LjUsInkiOjY1LjV9LHsieCI6MzczLCJ5Ijo2NS41fSx7IngiOjQwNy41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M521.5,65.5L527.25,65.5C533,65.5,544.5,65.5,556,65.5C567.5,65.5,579,65.5,584.75,65.5L590.5,65.5" id="agent_six-L_POLICY_LIMIT_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_POLICY_LIMIT_0" data-points="W3sieCI6NTIxLjUsInkiOjY1LjV9LHsieCI6NTU2LCJ5Ijo2NS41fSx7IngiOjU5MC41LCJ5Ijo2NS41fV0=" data-look="classic"/></g>
+<g class="edgeLabels">
+<g class="edgeLabel">
+<g class="label" data-id="L_REG_PERM_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_PERM_POLICY_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_POLICY_LIMIT_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g></g>
+<g class="nodes">
+<g class="node default" id="agent_six-flowchart-REG-21" data-look="classic" transform="translate(99, 65.5)">
+<rect class="basic label-container" style="" x="-56.5" y="-22" width="113" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">工具注册</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-PERM-22" data-look="classic" transform="translate(281.5, 65.5)">
+<rect class="basic label-container" style="" x="-57" y="-22" width="114" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">权限校验</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-POLICY-23" data-look="classic" transform="translate(464.5, 65.5)">
+<rect class="basic label-container" style="" x="-57" y="-22" width="114" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">执行策略</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-LIMIT-24" data-look="classic" transform="translate(672, 65.5)">
+<rect class="basic label-container" style="" x="-81.5" y="-22" width="163" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">预算与重试限制</tspan></tspan></text></g></g></g></g></g>
+<g class="root" transform="translate(59, 288.70000076293945)">
+<g class="clusters">
+<g class="cluster" id="agent_six-L2" data-look="classic">
+<rect style="fill:#e5efff !important;stroke:#3674d6 !important" x="8" y="-3.5" width="813" height="115"/>
+<g class="cluster-label" transform="translate(326.2421875, 4.5)"><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">第二层</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 自主</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> Agent</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 层</tspan></tspan></text></g></g></g></g>
+<g class="edgePaths">
+<path d="M155.5,65.5L161.25,65.5C167,65.5,178.5,65.5,190,65.5C201.5,65.5,213,65.5,218.75,65.5L224.5,65.5" id="agent_six-L_GOAL_PLAN_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_GOAL_PLAN_0" data-points="W3sieCI6MTU1LjUsInkiOjY1LjV9LHsieCI6MTkwLCJ5Ijo2NS41fSx7IngiOjIyNC41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M337.5,65.5L343.25,65.5C349,65.5,360.5,65.5,372,65.5C383.5,65.5,395,65.5,400.75,65.5L406.5,65.5" id="agent_six-L_PLAN_DECIDE_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_PLAN_DECIDE_0" data-points="W3sieCI6MzM3LjUsInkiOjY1LjV9LHsieCI6MzcyLCJ5Ijo2NS41fSx7IngiOjQwNi41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M604.5,65.5L610.25,65.5C616,65.5,627.5,65.5,639,65.5C650.5,65.5,662,65.5,667.75,65.5L673.5,65.5" id="agent_six-L_DECIDE_EVAL_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_DECIDE_EVAL_0" data-points="W3sieCI6NjA0LjUsInkiOjY1LjV9LHsieCI6NjM5LCJ5Ijo2NS41fSx7IngiOjY3My41LCJ5Ijo2NS41fV0=" data-look="classic"/></g>
+<g class="edgeLabels">
+<g class="edgeLabel">
+<g class="label" data-id="L_GOAL_PLAN_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_PLAN_DECIDE_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_DECIDE_EVAL_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g></g>
+<g class="nodes">
+<g class="node default" id="agent_six-flowchart-GOAL-11" data-look="classic" transform="translate(99, 65.5)">
+<rect class="basic label-container" style="" x="-56.5" y="-22" width="113" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">目标理解</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-PLAN-12" data-look="classic" transform="translate(281, 65.5)">
+<rect class="basic label-container" style="" x="-56.5" y="-22" width="113" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">任务规划</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-DECIDE-13" data-look="classic" transform="translate(505.5, 65.5)">
+<rect class="basic label-container" style="" x="-99" y="-22" width="198" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">工具选择与动态决策</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-EVAL-14" data-look="classic" transform="translate(730, 65.5)">
+<rect class="basic label-container" style="" x="-56.5" y="-22" width="113" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">结果评估</tspan></tspan></text></g></g></g></g></g>
+<g class="root" transform="translate(167.5, 129.70000076293945)">
+<g class="clusters">
+<g class="cluster" id="agent_six-L1" data-look="classic">
+<rect style="" x="8" y="-3.5" width="596" height="115"/>
+<g class="cluster-label" transform="translate(230.421875, 4.5)"><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">第一层</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> ·</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 用户交互层</tspan></tspan></text></g></g></g></g>
+<g class="edgePaths">
+<path d="M155.5,65.5L161.25,65.5C167,65.5,178.5,65.5,190,65.5C201.5,65.5,213,65.5,218.75,65.5L224.5,65.5" id="agent_six-L_SESSION_INPUT_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_SESSION_INPUT_0" data-points="W3sieCI6MTU1LjUsInkiOjY1LjV9LHsieCI6MTkwLCJ5Ijo2NS41fSx7IngiOjIyNC41LCJ5Ijo2NS41fV0=" data-look="classic"/>
+<path d="M336.5,65.5L342.25,65.5C348,65.5,359.5,65.5,371,65.5C382.5,65.5,394,65.5,399.75,65.5L405.5,65.5" id="agent_six-L_INPUT_CONFIRM_0" class="edge-thickness-invisible edge-pattern-solid" style=";" data-edge="true" data-et="edge" data-id="L_INPUT_CONFIRM_0" data-points="W3sieCI6MzM2LjUsInkiOjY1LjV9LHsieCI6MzcxLCJ5Ijo2NS41fSx7IngiOjQwNS41LCJ5Ijo2NS41fV0=" data-look="classic"/></g>
+<g class="edgeLabels">
+<g class="edgeLabel">
+<g class="label" data-id="L_SESSION_INPUT_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g>
+<g class="edgeLabel">
+<g class="label" data-id="L_INPUT_CONFIRM_0" transform="translate(0, 0)"><text y="-10.1" text-anchor="middle"><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em" text-anchor="middle"/></text></g></g><g>
+<rect class="background" style="stroke: none"/></g></g>
+<g class="nodes">
+<g class="node default" id="agent_six-flowchart-SESSION-3" data-look="classic" transform="translate(99, 65.5)">
+<rect class="basic label-container" style="" x="-56.5" y="-22" width="113" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">会话管理</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-INPUT-4" data-look="classic" transform="translate(280.5, 65.5)">
+<rect class="basic label-container" style="" x="-56" y="-22" width="112" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">用户输入</tspan></tspan></text></g></g></g>
+<g class="node default" id="agent_six-flowchart-CONFIRM-5" data-look="classic" transform="translate(487.5, 65.5)">
+<rect class="basic label-container" style="" x="-82" y="-22" width="164" height="44"/>
+<g class="label" style="" transform="translate(0, -11)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">用户确认与补充</tspan></tspan></text></g></g></g></g></g>
+<g class="node default" id="agent_six-flowchart-UI-0" data-look="classic" transform="translate(473.5, 50.85000038146973)">
+<rect class="basic label-container" style="" x="-114.703125" y="-31.350000381469727" width="229.40625" height="62.70000076293945"/>
+<g class="label" style="" transform="translate(0, -20.350000381469727)"><rect/><g>
+<rect class="background" style="stroke: none"/><text y="-10.1" style=""><tspan class="text-outer-tspan row" x="0" y="-0.1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">用户入口</tspan></tspan><tspan class="text-outer-tspan row" x="0" y="1em" dy="1.1em"><tspan font-style="normal" class="text-inner-tspan" font-weight="normal">App</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> /</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> Web</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> /</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> 微信</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> /</tspan><tspan font-style="normal" class="text-inner-tspan" font-weight="normal"> API</tspan></tspan></text></g></g></g></g></g></g><defs><filter id="agent_six-drop-shadow" height="130%" width="130%"><feDropShadow dx="4" dy="4" stdDeviation="0" flood-opacity="0.06" flood-color="#000000"/></filter></defs><defs><filter id="agent_six-drop-shadow-small" height="150%" width="150%"><feDropShadow dx="2" dy="2" stdDeviation="0" flood-opacity="0.06" flood-color="#000000"/></filter></defs><linearGradient id="agent_six-gradient" gradientUnits="objectBoundingBox" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#809abf" stop-opacity="1"/><stop offset="100%" stop-color="hsl(212.5, 60%, 85.2941176471%)" stop-opacity="1"/></linearGradient>
+<metadata>
+flowchart TB
+    UI["用户入口&lt;br/&gt;App / Web / 微信 / API"]
+    UI --&gt; L1
+    subgraph L1[第一层 · 用户交互层]
+        direction LR
+        SESSION[会话管理]
+        INPUT[用户输入]
+        CONFIRM[用户确认与补充]
+        SESSION ~~~ INPUT ~~~ CONFIRM
+    end
+    L1 --&gt; L2
+    subgraph L2[第二层 · 自主 Agent 层]
+        direction LR
+        GOAL[目标理解]
+        PLAN[任务规划]
+        DECIDE[工具选择与动态决策]
+        EVAL[结果评估]
+        GOAL ~~~ PLAN ~~~ DECIDE ~~~ EVAL
+    end
+    L2 --&gt; L3
+    subgraph L3[第三层 · 工具管理与执行控制层]
+        direction LR
+        REG[工具注册]
+        PERM[权限校验]
+        POLICY[执行策略]
+        LIMIT[预算与重试限制]
+        REG ~~~ PERM ~~~ POLICY ~~~ LIMIT
+    end
+    L3 --&gt; L4
+    subgraph L4[第四层 · 受控业务工作流层]
+        direction LR
+        SEARCH[展览检索工作流]
+        BOOK[预约工作流]
+        CANCEL[取消工作流]
+        ROUTE[路线规划工作流]
+        SEARCH ~~~ BOOK ~~~ CANCEL ~~~ ROUTE
+    end
+    L4 --&gt; L5
+    subgraph L5[第五层 · 领域业务服务层]
+        direction LR
+        MS[博物馆服务]
+        TS[票务服务]
+        OS[订单服务]
+        US[用户服务]
+        MAP[地图服务]
+        MS ~~~ TS ~~~ OS ~~~ US ~~~ MAP
+    end
+    L5 --&gt; L6
+    subgraph L6[第六层 · 基础设施层]
+        direction LR
+        DB[(数据库)]
+        CACHE[(缓存)]
+        MQ[消息队列]
+        EXT[第三方 API]
+        DB ~~~ CACHE ~~~ MQ ~~~ EXT
+    end
+    style L2 fill:#e5efff,stroke:#3674d6
+    style L3 fill:#fff3dd,stroke:#d69c44
+    style L4 fill:#e0f6f1,stroke:#258c77
+</metadata></svg>
